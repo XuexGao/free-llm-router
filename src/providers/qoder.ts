@@ -444,9 +444,22 @@ export function buildQoderHistory(
     const toolCallId = typeof message.tool_call_id === 'string' ? message.tool_call_id : undefined
     const isEmpty = parts === undefined ? content.length === 0 : parts.length === 0
     if (isEmpty && toolCalls === undefined && toolCallId === undefined) continue
+    // ## ⚠️ **system 消息也必须洗**（真实漏洞，2026-11-28）
+    //
+    // 上方的 `systemText` 只覆盖「顶层 `system` 字段」这一个入口，而
+    // OpenAI 兼容客户端（含 DSH）经常把系统提示词作为 `messages` 里的
+    // **一条 `role:'system'` 消息**下发 —— 那条会走这里进 history，
+    // 完全绕过改写 ⇒ 队列陷阱照样命中。
+    //
+    // ⚠️ 这正是本项目反复出现的「同一个问题有两个入口、只堵了一个」。
+    // 实测确认：我只改 `systemText` 后，用 messages 携带 DSH 开场白的请求
+    // 仍然挂满 90 秒（正常应在 2 秒内回 `code=112`）。
+    const finalContent = message.role === 'system' && typeof content === 'string'
+      ? defuseQoderQueueTraps(content)
+      : content
     history.push({
       role: message.role,
-      content,
+      content: finalContent,
       ...(toolCalls === undefined ? {} : { tool_calls: toolCalls }),
       ...(toolCallId === undefined ? {} : { tool_call_id: toolCallId }),
     })

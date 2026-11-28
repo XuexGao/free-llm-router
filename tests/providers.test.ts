@@ -2713,3 +2713,34 @@ test('🔴 Qoder 必须**实际调用**这个改写（定义了但没用等于�
   assert.ok(/const systemText = defuseQoderQueueTraps\(/.test(src),
     '🔴 systemText 的构造必须经过 defuseQoderQueueTraps')
 })
+
+test('🔴 Qoder 的 system 文本有两个入口：顶层字段 **与** messages 里的 system 消息', async () => {
+  // ## 真实漏洞（2026-11-28，我自己第一次只堵了一个入口）
+  //
+  // 我先把改写加在 `systemText`（来自顶层 `system` / `system_prompt` 字段），
+  // 单测也过了。但线上用 **messages 里放一条 `role:'system'` 消息** 测时，
+  // 请求仍然挂满 90 秒（正常应在 2 秒内回 `code=112`）—— 因为那条消息
+  // 走的是 `buildQoderHistory`，**完全绕过** `systemText`。
+  //
+  // ⇒ 两个入口都必须洗：
+  //   ① 顶层 `system` / `system_prompt` → `systemText`；
+  //   ② `messages[].role === 'system'` → `buildQoderHistory`。
+  //
+  // ⚠️ 这是本项目反复出现的「同一个问题有两个入口、只堵了一个」。
+  return import('../src/providers/qoder.ts').then((m) => {
+    const dsh = 'You are an AI agent powered by DeepSeek Harness.'
+
+    // 入口 ②：history 里的 system 消息必须被改写
+    const history = m.buildQoderHistory([{ role: 'system', content: dsh }])
+    assert.equal(history.length, 1)
+    const done = history[0]!.content
+    assert.equal(typeof done, 'string', 'system 消息的 content 应为字符串')
+    assert.ok(!/agent powered by/.test(done as string),
+      '🔴 messages 里的 system 消息也必须洗掉队列陷阱（否则照样挂死）')
+    assert.ok((done as string).includes('agent, powered by'), '应补逗号而不是删掉连接词')
+
+    // ⚠️ 用户消息**不得**被改写（那是用户要对模型说的话）
+    const userHist = m.buildQoderHistory([{ role: 'user', content: dsh }])
+    assert.equal(userHist[0]!.content, dsh, '⚠️ 用户消息必须原样保留，不得顺手改写')
+  })
+})
