@@ -1036,6 +1036,34 @@ test('⚠️ loomy 面板必须走短信两步流程（不能进轮询逻辑）'
   assert.ok(/LOGIN_KIND_LABEL[\s\S]{0,120}loomy:/.test(js), '要有「短信验证码登录」标签')
 })
 
+test('✅ CodeArts 新版 OAuth 必须接入通用「粘贴回调链接」流程', () => {
+  // 新版华为 IAM OAuth 的回调固定是 127.0.0.1，浏览器打不开但地址栏保留
+  // 完整 code URL。上游已有通用手动回调 UI，CodeArts 不应另写一套。
+  const js = panelAsset('/panel/app.js')?.body ?? ''
+  const set = /const MANUAL_CALLBACK_PROVIDERS = new Set\(\[([^\]]*)\]\)/.exec(js)
+  assert.ok(set !== null, '应有 MANUAL_CALLBACK_PROVIDERS')
+  assert.ok(set[1].includes('codearts'), 'CodeArts 必须走通用手动回调流程')
+  assert.ok(
+    js.includes("codearts: 'http://127.0.0.1:端口/oauth/callback?code=…'"),
+    '必须有 CodeArts 的 code URL 占位提示',
+  )
+
+  const index = readFileSync('src/index.ts', 'utf8')
+  const endpoint = index.indexOf("path === '/admin/providers/login/submit-callback'")
+  assert.ok(endpoint >= 0, '应有通用提交回调端点')
+  const block = index.slice(endpoint, endpoint + 14000)
+  assert.ok(block.includes("kind === 'codearts-oauth'"), '提交端点必须处理 codearts-oauth 会话')
+  assert.ok(
+    block.includes('exchangeCodeArtsAuthorizationCode'),
+    '必须复用授权码换凭据的实现（不要另写一份）',
+  )
+
+  const provider = readFileSync('src/providers/codearts.ts', 'utf8')
+  assert.ok(/startCodeArtsBrowserLogin/.test(provider), '必须能生成新版 OAuth 授权 URL')
+  assert.ok(/codeVerifier/.test(provider) && /dpopPrivateKeyJwk/.test(provider),
+    '登录会话必须保存 PKCE verifier 与 DPoP 私钥')
+})
+
 test('🔴 供应商拖动必须用 Pointer Events（iOS Safari 不支持普通元素的 HTML5 拖放）', () => {
   // ## 用户实测反馈
   //

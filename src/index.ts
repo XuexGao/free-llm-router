@@ -195,9 +195,13 @@ import {
   codeArtsTicketCredentialToProvider,
   CODEARTS_LOGIN_CALLBACK_PATH,
   CODEARTS_LOGIN_STATE_TTL_MS,
+  CODEARTS_OAUTH_REDIRECT_PATH,
+  exchangeCodeArtsAuthorizationCode,
+  extractCodeArtsAuthorizationCode,
   fetchCodeArtsTicket,
   generateCodeArtsLoginState,
   pollCodeArtsTicket,
+  startCodeArtsBrowserLogin,
 } from './providers/codearts.js'
 import {
   buildTraeCallbackUrl,
@@ -1712,56 +1716,55 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       await pool.saveLoginSession(state, { provider: 'zcode', kind: 'zcode', flow }, Date.now() + 15 * 60 * 1000)
       return json({ ok: true, provider: 'zcode', state, authUrl: flow.authorizeUrl })
     }
-    // ── codearts（华为云码道）：浏览器回跳式 ticket 流程 ──
+    // ── codearts（华为云码道）：新版 IAM OAuth + **粘贴回调 URL** ──
     //
-    // ⚠️ 与其它家**不同**的地方（也是本分支存在的理由）：回调不是本机端口，
-    // 而是**本服务自己的 URL**（`auth_callback_url` 是通用参数，
-    // 参考实现 `login.ts:26` 填的是 `http://127.0.0.1:<port>/authentication`）。
-    // ⚠️ **未实测**：华为是否接受非 localhost 的 callback。见 codearts.ts 文件头。
+    // ⚠️ 不在 Worker 上监听 127.0.0.1（做不到），也不要求用户本机跑回调服务：
+    // 授权页会把浏览器 307 到 `http://127.0.0.1:<port>/oauth/callback`，
+    // 页面打不开是**预期的**，但地址栏里那条带 `?code=…` 的 URL 是完整的。
+    // 面板让用户把它粘回来，由通用的 `/login/submit-callback` 换凭据。
     //
-    // `state` 用 32 字节 CSPRNG（不是 randomUUID）：它是这条免鉴权路径上
-    // **唯一**的能力凭证 —— 谁拿到 state，谁就能把浏览器的回跳绑到该会话。
-    // 它同时用于「回调 URL 的路径段」与「登录会话主键」，两者必须是**同一个值**。
-    // ## ⚠️ 2026-11-21：本分支**已不可达**（用户要求关掉华为登录）
-    //
-    // 上方 `capabilities.login` 已翻成 `false`，而本端点开头有一道
-    // 「不支持登录的供应商」拦截 ⇒ 走不到这里。
-    //
-    // **代码保留**的理由：协议实现本身是对的（URL 构造 + ticket 契约 +
-    // 三种回传形态的解析 + 续期），只是上游不允许把回调放到远程。
-    // 若华为将来支持设备码或远程回调，把 `capabilities.login` 翻回 `true`
-    // 即可恢复，不需要重写。
+    // `state` 是登录会话主键（32 字节 CSPRNG）。PKCE verifier 与 DPoP 私钥
+    // 只存进会话，**绝不回给前端**。
     if (providerId === 'codearts') {
-      const ticketId = crypto.randomUUID()
-      const state = generateCodeArtsLoginState()
-      // 回调地址取**本次请求的 origin** —— 自定义域与 workers.dev 都自动正确。
-      const callbackUrl = buildCodeArtsCallbackUrl(url.origin, state)
-      const { loginUrl } = buildCodeArtsLoginUrl(callbackUrl, ticketId)
-      const expiresAt = Date.now() + CODEARTS_LOGIN_STATE_TTL_MS
-      // ⚠️ `expiresAt` 也存进载荷：回调回写 secret 时要沿用它（否则每次回跳
-      // 都会把窗口续满，`getLoginSession` 不回传 expires_at，见 store/db.ts:128）。
-      await pool.saveLoginSession(
-        state,
-        {
+      try {
+        const started = await startCodeArtsBrowserLogin()
+        await pool.saveLoginSession(
+          started.state,
+          {
+            provider: 'codearts',
+            kind: 'codearts-oauth',
+            realm: loginRealm,
+            port: started.port,
+            codeVerifier: started.codeVerifier,
+            dpopPrivateKeyJwk: started.dpopPrivateKeyJwk,
+            createdAt: Date.now(),
+            expiresAt: started.expiresAt,
+          },
+          started.expiresAt,
+        )
+        return json({
+          ok: true,
           provider: 'codearts',
-          kind: 'codearts',
+          state: started.state,
+          authUrl: started.authUrl,
+          // 面板据此告诉用户「浏览器会跳到这里、打不开是正常的」
+          callbackUrl: `http://127.0.0.1:${started.port}${CODEARTS_OAUTH_REDIRECT_PATH}`,
+          port: started.port,
+          mode: 'paste-callback',
           realm: loginRealm,
-          ticketId,
-          callbackUrl,
-          createdAt: Date.now(),
-          expiresAt,
-        },
-        expiresAt,
-      )
-      return json({
-        ok: true,
-        provider: 'codearts',
-        state,
-        authUrl: loginUrl,
-        callbackUrl,
-        realm: loginRealm,
-        expiresInMs: CODEARTS_LOGIN_STATE_TTL_MS,
-      })
+          expiresInMs: started.expiresAt - Date.now(),
+        })
+      } catch (error) {
+        return json(
+          {
+            error: {
+              message: error instanceof Error ? error.message : String(error),
+              type: 'login_start_failed',
+            },
+          },
+          502,
+        )
+      }
     }
     // ── trae（字节 TRAE）：浏览器回跳 + ExchangeToken ──
     //
@@ -2473,7 +2476,56 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       return json({ ok: true, status: 'accepted', message: '已收到回调材料，正在换取凭据…' })
     }
 
-    // ── codearts（华为云码道）──
+    // ── codearts（新版 IAM OAuth：授权码 + PKCE + DPoP）──
+    //
+    // 回调形态：`http://127.0.0.1:<port>/oauth/callback?code=…`
+    // （浏览器打不开是正常的；地址栏里保留完整 code URL）。
+    //
+    // ⚠️ 与旧 ticket 的 `kind === 'codearts'` **不是同一套协议**：
+    // 新版用授权码 + 服务端保存的 PKCE verifier / DPoP 私钥换 STS 凭据。
+    // 授权码一次性，故这里立刻换；换到的凭据写回会话，由 poll 统一落盘
+    //（与其它供应商「提交材料 → 轮询落盘」同一条路，避免两个写入口）。
+    if (kind === 'codearts-oauth') {
+      const port = sessionNumber(saved.payload, 'port')
+      const codeVerifier = sessionString(saved.payload, 'codeVerifier')
+      const dpopPrivateKeyJwk = sessionString(saved.payload, 'dpopPrivateKeyJwk')
+      if (port === undefined || codeVerifier === '' || dpopPrivateKeyJwk === '') {
+        return json(
+          { ok: false, status: 'failed', message: '登录会话缺少 PKCE/DPoP 材料，请重新发起浏览器登录' },
+          400,
+        )
+      }
+      let code: string
+      try {
+        code = extractCodeArtsAuthorizationCode(callbackUrl)
+      } catch (error) {
+        return json(
+          { ok: false, status: 'failed', message: error instanceof Error ? error.message : String(error) },
+          400,
+        )
+      }
+      try {
+        const credential = await exchangeCodeArtsAuthorizationCode({
+          code,
+          codeVerifier,
+          dpopPrivateKeyJwk,
+          port,
+        })
+        await pool.saveLoginSession(
+          state,
+          { ...saved.payload, credential, credentialAt: Date.now() },
+          expiresAt,
+        )
+        return json({ ok: true, status: 'accepted', message: '已收到授权码，正在换取凭据…' })
+      } catch (error) {
+        return json(
+          { ok: false, status: 'failed', message: error instanceof Error ? error.message : String(error) },
+          502,
+        )
+      }
+    }
+
+    // ── codearts（旧 ticket 流程，历史协议）──
     //
     // 回调形态：`/login/codearts/callback/<state>?secret=…`（也可能带
     // `fingerprint` 或直接回传 `token`）。
@@ -2631,6 +2683,24 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
     const now = Date.now()
     try {
+      // ── codearts（新版 IAM OAuth）：提交回调后由这里统一落盘 ──
+      //
+      // `submit-callback` 已经用一次性授权码换到了凭据并写回会话；
+      // 这里只负责落盘与清会话 —— 与其它供应商「提交材料 → 轮询落盘」
+      // 同一条路，避免两个写入口。
+      if (saved.payload['kind'] === 'codearts-oauth') {
+        const credential = saved.payload['credential']
+        if (credential === undefined || typeof credential !== 'object' || credential === null) {
+          return json({
+            done: false,
+            status: 'waiting_callback',
+            message: '请在面板粘贴登录完成后的回调 URL',
+          })
+        }
+        const result = await persistProviderCredential(env, credential as ProviderCredential, now)
+        await saved.pool.removeLoginSession(state)
+        return json(result)
+      }
       if (saved.payload['kind'] === 'buddy') {
         // ── 设备码登录（buddy 国内版 / workbuddy 国际版），与 `/admin/login/poll` 同口径 ──
         const realm = typeof saved.payload['realm'] === 'string' ? saved.payload['realm'] : saved.realm
