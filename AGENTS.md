@@ -30,7 +30,8 @@
 > 新增「**手动粘贴回调链接**」登录（trae / lobsterai / gemini / raccoon）；
 > raccoon 修 `/login/mp` 404；移植 3 个上游已修的真实缺陷
 > （qoder 额度码 112、workbuddy 国际版签到误判、buddy 保活续期）。详见 §9.1c。
-> **codearts 登录入口已关掉**（用户实测两次走不通，「粘贴回调」也救不了 —— 见 §9.1d）。
+> **codearts 登录已改用新版 IAM OAuth**（授权码 + PKCE + DPoP，走通用「粘贴回调链接」；
+> 旧 ticket 流程仍不可用 —— 见 §9.1d 的更正）。
 
 **第 1–8 步的实施记录、实测结论与踩过的坑，全部在 [§9 实施进度与实测发现](#九实施进度与实测发现)。**
 原先 `docs/` 下的 8 份分步文档已并入该节，`docs/` 目录已删除。
@@ -2034,6 +2035,14 @@ else out.textContent = r.body.message   // ← 元凶
 它们本身是对的，只是上游不允许远程回调。已导入的 codearts 账号**照常可用**
 （对话/签到/余额/续期），用单测钉住「能力不随登录入口一起关」。
 
+> **2026-12-03 更正**：上面关掉的是**旧 ticket 流程**（`auth_callback_url` +
+> `devcloud → authui/login`）。新版 IAM OAuth **不是同一套协议**：
+> `client_id=codearts-agent` + 授权码 + PKCE S256 + DPoP，回调固定为
+> `http://127.0.0.1:<port>/oauth/callback?code=…`，**地址栏里确实有可粘的
+> code URL**。故 `login` 已重新打开，并接入通用「粘贴回调链接」：
+> 发起登录时 Worker 保存 PKCE verifier / DPoP 私钥；用户粘回 code URL 后
+> 在 `submit-callback` 换 STS 凭据，由 poll 统一落盘。
+
 ### 9.1e 第 11 轮审计：逐家对比参考实现，修 7 个真实缺陷（2026-11-21）
 
 **测试基线：653 条单测通过。**
@@ -2811,7 +2820,10 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
    - **codearts**：登录跳转链在**服务端会死循环**（浏览器被反复送回登录页），
      且其回调**只认本机 `127.0.0.1` 端口** —— Worker 收不到；
    - **trae**：**强制**回调 `127.0.0.1`（本机端口）—— Worker 收不到。
-   ⇒ 两家都只能**导入凭据**。这与旧文档「可以指向本服务 URL」的乐观判断相反，**以本节为准**。
+   ⇒ 两家都只能**导入凭据**。这与旧文档「可以指向本服务 URL」的乐观判断相反。
+   > **2026-12-03 更正**：codearts 已改用**新版 IAM OAuth**（授权码 + PKCE + DPoP，
+   > 回调 `127.0.0.1` + 粘贴 code URL），`login` 已重新打开；上面这段只保留
+   > **旧 ticket 流程**的历史结论。trae 仍为 `login:false`。
 5. **cline 设备码登录已接线**（提交 `12df087`，RFC 8628 风格 WorkOS **用户码**式：
    `/admin/providers/login/{start,poll}` 三步 + `/api/v1/auth/register`）。
    ⚠️ 轮询状态（`intervalMs` / `nextPollAt` / `deadline`）**必须持久化在登录会话载荷里** ——
@@ -2863,7 +2875,7 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
 | `workbuddy`（腾讯国际版） | ✓ | ✓ | ✕ |
 | `cline` | ✓ | ✓ | ✕ |
 | `minimax` | ✕ | ✓ | ✓ |
-| `codearts` | ✕ | ✓ | ✓ |
+| `codearts` | ✓ | ✓ | ✓ |
 | `lobsterai` | ✕ | ✓ | ✓ |
 | `trae` | ✕ | ✓ | ✓ |
 | `qoder` | ✓ | ✓ | ✓ |
@@ -2874,8 +2886,9 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
 **每个 `✕` 都有可操作的具体原因**（`/admin/providers` 返回 `loginBlockedReason` /
 `checkinBlockedReason`），不用「不支持」这种无信息量文案（有单测强制原因 ≥10 字且可指导行动）：
 
-- **codearts**：登录跳转链在服务端死循环，且回调只认本机 `127.0.0.1` 端口 —— 上游协议限制，
-  只能从码道 IDE / 桌面端导出凭据后粘贴导入。
+- **codearts**：已支持新版 IAM OAuth 浏览器登录（授权码 + PKCE + DPoP）。
+  回调固定为 `http://127.0.0.1:<port>/oauth/callback`，页面打不开是正常的；
+  把地址栏里带 `code=` 的完整 URL 粘回面板即可。旧 ticket 流程仍不可用。
 - **trae**：**强制**回调 `127.0.0.1`（本机端口），Worker 收不到 —— 上游协议限制，只能导入凭据。
 - **lobsterai**：登录把授权回调打回本机 `127.0.0.1` 的临时端口，Workers 无法监听本地端口，
   也没有设备码轮询之类的替代流程；需在桌面客户端完成登录后导出凭据 JSON
@@ -2946,7 +2959,7 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
 | **流内换号（trae / lobsterai）** | 需先消费整个 SSE 才能决定重发，与逐帧透传（10ms CPU 铁律）冲突 | ❌ 未实现（流内错误转成错误帧；换号由 HTTP 状态驱动） |
 | **lobsterai 的登录发起** | 它的登录是 browser-redirect + 本机回调组合，**未接线** | ❌ 未接线（已如实声明 `login:false`） |
 | **opencode 的登录发起** | **本就没有登录流程**（只能用 API key） | ✅ 无需接线（如实声明 `login:false`） |
-| **codearts / trae 的登录** | 上游协议限制（codearts 服务端死循环；trae 强制 `127.0.0.1` 回调），**架构上不可行** | ❌ 已如实声明 `login:false`，只能导入凭据 |
+| **trae 的登录** | 上游协议限制（强制 `127.0.0.1` 回调），**架构上不可行** | ❌ 已如实声明 `login:false`，只能导入凭据（CodeArts 已用新版 OAuth 修复） |
 | **连登兑换 / 抽奖 / 旅行未接入计划表** | — | ✅ **已修**，见下方更新记录 |
 | **会话粘性** | — | ✅ **已修**，见下方更新记录 |
 | **图片入站** | — | ✅ **实测可用**（见下），旧文档的「未实现」是过时信息 |
@@ -3614,7 +3627,7 @@ auth server could not be reached`。**不是登录失效**（凭据未变），�
 |---|---|
 | **带真实凭据的高频请求未验证过 WAF** | 前置验证只测了**无凭据只读**请求。IP 级护栏已实现（60 秒内 2 个不同账号接连 403 即 fail-fast），但触发条件本身未被真实命中过 |
 | **流内换号未实现**（trae / lobsterai） | 需先消费整个 SSE 才能决定重发，与逐帧透传（10ms CPU 铁律）冲突 |
-| **codearts / trae / lobsterai 的登录** | 上游**强制**回调 `127.0.0.1`（codearts 还会在服务端死循环），Workers 收不到 ⇒ 只能导入凭据 |
+| **trae / lobsterai 的登录** | 上游**强制**回调 `127.0.0.1`，Workers 收不到 ⇒ 只能导入凭据；CodeArts 已支持「粘贴回调链接」 |
 | **Gemini 的登录** | 上游是浏览器回调式 OAuth，回调**必须是** `http://localhost:<端口>/oauth-callback`（Google 对原生应用只允许 loopback 重定向，RFC 8252）。Workers 没有监听 socket ⇒ 只能导入凭据 |
 | **opencode 每账号代理** | Workers `fetch` 不接受 `dispatcher` ⇒ 多个匿名槽共享同一出口 IP，免费额度**不再能通过多开扩容** |
 | **zcode 签到** | 需 headful Chromium 过阿里云 captcha（推理不受影响） |

@@ -12,37 +12,27 @@
  *    （`llm-adapter.ts:1147-1160`）。
  * 4. 有**每日签到**（`/v1/ops/delivery` → `/v1/ops/claim` → `/v1/ops/confirm`）。
  *
- * ## 登录：浏览器回跳式 ticket 流程（可在 Worker 内完成，**有一处未实测**）
+ * ## 登录：新版 IAM OAuth（授权码 + PKCE + DPoP，粘贴回调 URL）
  *
- * 参考实现里有两套登录流程（`login.ts`），**只有第一套可用于 Worker**：
+ * 参考实现里有**两套**登录流程，本文件两套都保留了：
  *
- * 1. ✅ **legacy ticket + `auth_callback_url`**（`login.ts:11-30` 构造 URL、
- *    `login.ts:77-113` 轮询换凭据、`login.ts:201-213` 接住回跳的 `secret`）
- *    —— 本次采用它。关键点是 `auth_callback_url` 是**通用参数**：参考实现填
- *    `http://127.0.0.1:<port>/authentication`（`login.ts:26`），而本服务填
- *    **自己的 Worker URL**（`/login/codearts/callback/<state>`，见
- *    {@link buildCodeArtsCallbackUrl}），由 Worker 自己接住浏览器回跳。
- * 2. ❌ **portal / PKCE OAuth**（`login.ts:244-271`）：portal 只认 `port` 参数并
- *    **自己**拼 `http://127.0.0.1:<port>` 回调 —— `login.ts:268` 的原注释
- *    「真实插件 URL 不含 auth_callback_url——portal 仅凭 port 参数构造回调」。
- *    Worker 收不到打到用户 localhost 的请求，**此路不通，不要尝试**。
+ * 1. ✅ **新版 portal OAuth**（`login.go:11-45,247-271`）——**当前入口**。
+ *    授权页参数 `client_id=codearts-agent` / `port=<≥10000>` / PKCE S256；
+ *    华为把浏览器 307 到 `http://127.0.0.1:<port>/oauth/callback`。
+ *    Worker 收不到这个本机请求，但**地址栏里的 URL 是完整的**：
+ *    面板让用户把带 `code=` 的最终 URL 粘回来，Worker 用
+ *    `exchangeCodeArtsAuthorizationCode` 换 STS 凭据。
+ *    详见 {@link startCodeArtsBrowserLogin} 与
+ *    {@link exchangeCodeArtsAuthorizationCode}。
+ * 2. ⚠️ **旧 ticket + `auth_callback_url`**（`login.ts:11-30`）——**历史协议**，
+ *    已不再作为登录入口。它依赖华为接受非 localhost 的回调，实测会死循环；
+ *    相关原语（`buildCodeArtsLoginUrl` / `pollCodeArtsTicket`）保留只为
+ *    兼容与测试，**不要**把它接回面板。
  *
- * ⚠️ **唯一未实测的一环**：**华为是否接受非 localhost 的 `auth_callback_url`**。
- * 没有真人登录就无法验证。已实测的只是「URL 能按契约构造出来」「ticket 端点的
- * 请求/响应契约来自参考实现的实测代码」；**未实测华为会不会拒绝或改写该
- * callback**。若被拒，现象是浏览器侧报错、本服务的会话永远停在
- * 「等待浏览器完成授权」—— 那时请回到「粘贴凭据导入」。
+ * 新版流程换到的凭据仍带 `refresh_token` / `code_verifier` / DPoP 私钥，
+ * 因此**可以自动续期**；`refresh()` 直接复用同一套 STS OAuth2 协议。
  *
- * ⚠️ **产出的凭据通常不可续期（已知代价，不是缺陷）**：ticket 响应只有
- * AK/SK/security_token 三元组 —— 参考 `types.ts:5-22` 的
- * `CodeArtsCredentialResponse` **没有** refresh_token / code_verifier / DPoP 私钥。
- * 故浏览器登录进来的账号**不能静默续期**（`refresh()` 会如实报「材料不全，
- * 请重新登录」），到期后需重新发起一次浏览器登录。
- * 反过来这正是我们要的效果：本服务**绝不消费**用户那份单次使用的
- * refresh_token，因此不会再出现「服务端一续期就把本地客户端踢掉 / 被本地
- * 客户端踢掉」的互毁。
- *
- * 另：非 localhost 不可用的旧结论仍然适用于**另外几家**（lobsterai / trae），
+ * 另：非 localhost 不可用的结论仍适用于**另外几家**（lobsterai / trae），
  * 它们的回调参数由上游**自己**拼成本机地址，没有通用的 callback 参数可用。
  *
  * ## 模型目录为什么是「实时拉取 + 静态兜底」而不是纯静态表
@@ -508,6 +498,22 @@ async function signedGet(
 export function parseCredential(input: unknown): ProviderCredential {
   const root = unwrapCredentialRoot(input)
 
+  // ⚠️ CodeArts CLI 的 auth.json 是**另一套凭据族**，且其令牌被 Windows DPAPI
+  // 加密（Worker 无法解密）。必须在「缺 security_token」之前拦下，否则用户只会
+  // 看到一句「缺 security_token」，猜不到真正原因是「拿错了文件」。
+  if (isCodeArtsCliAuthFile(root)) {
+    throw new ProviderError({
+      provider: 'codearts',
+      message:
+        '这是 CodeArts CLI 的登录态文件（auth.json 的 `inferhub-provider`）：'
+        + '`access` / `refresh` 是 Windows DPAPI 加密块，只有创建它的同一台 Windows 用户/机器能解密；'
+        + 'Cloudflare Worker 无法解密，直接发给华为网关也只会得到 `401 APIG.0301 decrypt token fail`。'
+        + ' 本服务需要华为 STS 三元组 `access_key_id` / `secret_access_key` / `security_token`。'
+        + ' 请在 Windows 上运行 CodeArts2API 的 `-export-session`（或从 CodeArts 桌面端导出会话 JSON），'
+        + '再把导出的 session JSON 粘贴到本服务的「粘贴凭据导入」。',
+    })
+  }
+
   // ── security_token（必填） ──
   const securityToken = pickString(root, [
     'security_token', 'securityToken', 'securitytoken', 'access_token', 'accessToken', 'access', 'token',
@@ -545,7 +551,12 @@ export function parseCredential(input: unknown): ProviderCredential {
   // AK 与账号一一对应且长期不变，是这里唯一稳定的标识（security_token 会轮换，
   // 拿它当主键会导致续期后账号池多出一条「新账号」）。
   const uid = pickString(root, ['uid', 'user_id', 'userId', 'domain_id', 'domainId']) || `ak:${ak}`
-  const nickname = pickString(root, ['nickname', 'user_name', 'userName', 'name']) || 'CodeArts'
+  // CodeArts2API 导出的 session JSON 把展示名放在 `account.label`。
+  const account = readRecord(root, 'account')
+  const nickname =
+    pickString(root, ['nickname', 'user_name', 'userName', 'name'])
+    || pickString(account, ['label', 'name', 'id'])
+    || 'CodeArts'
   const expiresAt = pickExpiresAt(root)
 
   /**
@@ -559,9 +570,23 @@ export function parseCredential(input: unknown): ProviderCredential {
    * 的 `isCodeArtsRefreshable` 就是这三样缺一不可）。
    */
   const extras: Record<string, string> = { ak, sk }
-  const codeVerifier = pickString(root, ['code_verifier', 'codeVerifier'])
+  // ⚠️ CodeArts2API 导出的 session JSON 把续期材料放在 `loginContext` 里：
+  // `pkcePair.codeVerifier` 与 `dpopKeyPair.privateKeyJwk`。只认顶层字段会让
+  // 导入「成功」但**丢掉自动续期材料** —— 2 小时后凭据过期，表现为
+  // 「导进来了却突然不能用」，而错误信息只说「材料不全」。
+  const loginContext = readRecord(root, 'loginContext')
+  const pkcePair = readRecord(loginContext, 'pkcePair')
+  const dpopKeyPair = readRecord(loginContext, 'dpopKeyPair')
+  const codeVerifier =
+    pickString(root, ['code_verifier', 'codeVerifier'])
+    || pickString(pkcePair, ['codeVerifier', 'code_verifier'])
   if (codeVerifier !== '') extras[EXTRA_CODE_VERIFIER] = codeVerifier
-  const dpopJwk = asJwk(root['dpop_private_key_jwk'] ?? root['dpopPrivateKeyJwk'])
+  const dpopJwk = asJwk(
+    root['dpop_private_key_jwk']
+    ?? root['dpopPrivateKeyJwk']
+    ?? dpopKeyPair['privateKeyJwk']
+    ?? dpopKeyPair['private_key_jwk'],
+  )
   if (dpopJwk !== undefined) extras[EXTRA_DPOP_JWK] = JSON.stringify(dpopJwk)
 
   return {
@@ -594,6 +619,49 @@ function asJwk(value: unknown): DpopPrivateJwk | undefined {
   if (kty !== 'EC' || crv !== 'P-256') return undefined
   if (typeof x !== 'string' || typeof y !== 'string' || typeof d !== 'string') return undefined
   return { kty, crv, x, y, d }
+}
+
+/** Windows DPAPI blob 的固定文件头（base64 后以 `AQAAANCM…` 开头）。 */
+const DPAPI_BLOB_PREFIX_HEX = '01000000d08c9ddf0115d1118c7a00c04fc297eb'
+
+/** 判断一个字符串是否是 Windows DPAPI 加密块（只看文件头，不尝试解密）。 */
+function looksLikeDpapiBlob(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length < 24) return false
+  try {
+    const decoded = atob(value.slice(0, 48))
+    let hex = ''
+    for (let i = 0; i < decoded.length; i += 1) {
+      hex += decoded.charCodeAt(i).toString(16).padStart(2, '0')
+    }
+    return hex.startsWith(DPAPI_BLOB_PREFIX_HEX)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 识别 CodeArts CLI 的 `auth.json`（键 `inferhub-provider`）。
+ *
+ * ⚠️ 这不是本服务能用的凭据族：`access` / `refresh` 是 **Windows DPAPI 加密块**
+ * （实测 base64 解码后以 `01000000d08c9ddf…c04fc297eb` 开头），只有创建它的
+ * 同一台 Windows 用户/机器能解密。直接把它当 Bearer 发给华为网关，实测得到
+ * `401 APIG.0301 decrypt token fail`。
+ *
+ * 单独识别它的目的：给出**可操作**的错误，而不是笼统的「缺 security_token」。
+ */
+function isCodeArtsCliAuthFile(root: Record<string, unknown>): boolean {
+  const nested = root['inferhub-provider']
+  const candidate =
+    typeof nested === 'object' && nested !== null && !Array.isArray(nested)
+      ? (nested as Record<string, unknown>)
+      : root
+  if (candidate === root && typeof root['type'] !== 'string') return false
+  return (
+    typeof candidate['access'] === 'string'
+    && typeof candidate['refresh'] === 'string'
+    && typeof candidate['accountId'] === 'string'
+    && (candidate['type'] === 'oauth' || looksLikeDpapiBlob(candidate['access']))
+  )
 }
 
 /**
@@ -1794,6 +1862,297 @@ async function refresh(credential: ProviderCredential, signal: AbortSignal): Pro
   }
 }
 
+// ── 新版浏览器 OAuth 登录（授权码 + PKCE + DPoP；粘贴回调） ──
+
+/**
+ * 新版 IAM OAuth 授权页。
+ *
+ * ⚠️ 与旧的 `CODEARTS_LOGIN_BASE`（devcloud ticket 流程）**完全不同**：
+ * 旧流程的回调在华为侧会死循环，新版流程的 client_id 是 `codearts-agent`，
+ * 回调固定为 `http://127.0.0.1:<port>/oauth/callback`。
+ */
+export const CODEARTS_OAUTH_PORTAL = 'https://codearts.huaweicloud.com/portal'
+export const CODEARTS_OAUTH_REDIRECT_PATH = '/oauth/callback'
+export const CODEARTS_OAUTH_PLUGIN_NAME = 'snap_AIIDE'
+/** 参考实现 `client.go:45` 的 `PluginVersion`。 */
+export const CODEARTS_OAUTH_PLUGIN_VERSION = '26.9.902'
+/** 门户要求回调端口 ≥ 10000（`login.go:55`）。 */
+export const CODEARTS_OAUTH_MIN_PORT = 10_000
+/** 授权码登录会话的有效期（与旧 ticket 流程同量级）。 */
+export const CODEARTS_OAUTH_STATE_TTL_MS = 10 * 60 * 1000
+
+/** 一次浏览器登录发起后、**只应存在服务端**的材料。 */
+export interface CodeArtsBrowserLoginStart {
+  state: string
+  authUrl: string
+  port: number
+  codeVerifier: string
+  /** ES256 私钥 JWK（JSON 字符串）；必须与 verifier 一起持久化，不能回给前端。 */
+  dpopPrivateKeyJwk: string
+  expiresAt: number
+}
+
+/** 生成一个 [10000, 65535) 的回调端口。 */
+function randomCallbackPort(): number {
+  const value = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0
+  return CODEARTS_OAUTH_MIN_PORT + (value % (65_535 - CODEARTS_OAUTH_MIN_PORT))
+}
+
+/** 生成 ES256（P-256）DPoP 私钥 JWK。 */
+async function generateDpopPrivateJwk(): Promise<DpopPrivateJwk> {
+  const pair = (await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify'],
+  )) as CryptoKeyPair
+  const exported = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as JsonWebKey
+  const jwk = asJwk(exported)
+  if (jwk === undefined) {
+    throw new ProviderError({
+      provider: 'codearts',
+      message: 'CodeArts 浏览器登录失败：生成的 DPoP 私钥 JWK 形状不合法',
+    })
+  }
+  return jwk
+}
+
+/**
+ * 发起一次 CodeArts 浏览器登录（**不在服务端监听 127.0.0.1**）。
+ *
+ * 回调地址固定是 `http://127.0.0.1:<port>/oauth/callback`，因此浏览器完成
+ * 登录后一定会停在「无法访问此网站」——**地址栏里的 URL 是完整的**。
+ * 面板让用户把那条 URL 粘回来，由 Worker 用存好的 PKCE/DPoP 材料换凭据。
+ *
+ * ⚠️ `codeVerifier` / `dpopPrivateKeyJwk` **绝不能**出现在响应里：
+ * 它们与授权码一起才能换到凭据，等同于「一次性账号登录态」。
+ */
+export async function startCodeArtsBrowserLogin(): Promise<CodeArtsBrowserLoginStart> {
+  const codeVerifier = toHex(crypto.getRandomValues(new Uint8Array(32)))
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier))
+  const codeChallenge = base64UrlEncode(new Uint8Array(digest))
+  const dpopPrivateKeyJwk = JSON.stringify(await generateDpopPrivateJwk())
+  const port = randomCallbackPort()
+  const params = new URLSearchParams()
+  params.set('theme', '2')
+  params.set('locale', 'zh-cn')
+  params.set('uri_scheme', CODEARTS_OAUTH_CLIENT_ID)
+  params.set('client_id', CODEARTS_OAUTH_CLIENT_ID)
+  params.set('port', String(port))
+  params.set('code_challenge', codeChallenge)
+  params.set('code_challenge_method', 'SHA-256')
+  params.set('ticket_id', toHex(crypto.getRandomValues(new Uint8Array(32))))
+  params.set('plugin-name', CODEARTS_OAUTH_PLUGIN_NAME)
+  params.set('plugin-version', CODEARTS_OAUTH_PLUGIN_VERSION)
+  return {
+    state: toHex(crypto.getRandomValues(new Uint8Array(32))),
+    authUrl: `${CODEARTS_OAUTH_PORTAL}/authorize?${params.toString()}`,
+    port,
+    codeVerifier,
+    dpopPrivateKeyJwk,
+    expiresAt: Date.now() + CODEARTS_OAUTH_STATE_TTL_MS,
+  }
+}
+
+/**
+ * 从用户粘贴的回调 URL（或裸授权码）里取 `code`。
+ *
+ * ⚠️ 只做字符串解析，**不对粘贴的 URL 发请求** —— 那会引入 SSRF。
+ * 浏览器没监听时最终地址栏就是完整的 code URL；若用户复制的是第一跳
+ *（只有 `secret` + `redirect`），提示他再复制最终那条。
+ */
+export function extractCodeArtsAuthorizationCode(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    throw new ProviderError({ provider: 'codearts', message: '请粘贴登录完成后浏览器地址栏里的完整回调 URL' })
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    // 允许用户直接粘贴裸授权码（有些浏览器会把 query 显示得很难复制）。
+    if (/^[A-Za-z0-9._~-]{8,}$/.test(trimmed)) return trimmed
+    throw new ProviderError({
+      provider: 'codearts',
+      message: '回调地址格式不对：请粘贴以 http://127.0.0.1: 开头的完整 URL，或直接粘贴授权码',
+    })
+  }
+  const code = parsed.searchParams.get('code') ?? ''
+  if (code !== '') return code
+  if (parsed.searchParams.get('secret') !== null || parsed.searchParams.get('redirect') !== null) {
+    throw new ProviderError({
+      provider: 'codearts',
+      message: '这是登录流程的第一跳（只有 secret/redirect）。请等浏览器跳到最终地址（含 code=）后，再复制那条 URL',
+    })
+  }
+  const upstreamError = parsed.searchParams.get('error_description') ?? parsed.searchParams.get('error') ?? ''
+  throw new ProviderError({
+    provider: 'codearts',
+    message: upstreamError === ''
+      ? '回调 URL 里没有 code 参数，请重新完成一次登录'
+      : `华为登录失败：${upstreamError}`,
+  })
+}
+
+/** 浏览器登录换凭据的输入；全部来自服务端登录会话（不回前端）。 */
+export interface CodeArtsAuthorizationExchangeInput {
+  code: string
+  codeVerifier: string
+  dpopPrivateKeyJwk: string
+  port: number
+}
+
+/** 换凭据测试时可注入 fetcher（生产不传，用全局 fetch）。 */
+export interface CodeArtsAuthorizationExchangeOptions {
+  fetcher?: typeof fetch
+  signal?: AbortSignal
+}
+
+/** 用 STS 凭据查账号信息（best-effort；失败不影响凭据可用）。 */
+async function fetchCallerIdentity(
+  ak: string,
+  sk: string,
+  securityToken: string,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+): Promise<{ id: string; name: string; domainId: string } | undefined> {
+  const url = 'https://sts.cn-north-4.myhuaweicloud.com/v5/caller-identity'
+  const signed = await signRequestHuawei(ak, sk, securityToken, 'GET', url, new Uint8Array())
+  const res = await fetcher(url, { method: 'GET', headers: signedHeadersToHeaders(signed), signal })
+  if (!res.ok) return undefined
+  const parsed = (await res.json()) as unknown
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const user = readRecord(parsed as Record<string, unknown>, 'user')
+  return {
+    id: readString(user, 'id'),
+    name: readString(user, 'name'),
+    domainId: readString(user, 'domain_id'),
+  }
+}
+
+/**
+ * 用授权码 + PKCE + DPoP 换 STS 凭据，并落成本项目的 `ProviderCredential`。
+ *
+ * 协议逐字对齐参考实现 `login.go:552-625`：
+ * `POST https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens`
+ * form: `client_id=codearts-agent&code=…&code_verifier=…&grant_type=authorization_code&redirect_uri=http://127.0.0.1:<port>/oauth/callback`
+ * header: `DPoP: <ES256 JWS>`。
+ */
+export async function exchangeCodeArtsAuthorizationCode(
+  input: CodeArtsAuthorizationExchangeInput,
+  options: CodeArtsAuthorizationExchangeOptions = {},
+): Promise<ProviderCredential> {
+  const jwk = asJwk(input.dpopPrivateKeyJwk)
+  if (jwk === undefined) {
+    throw new ProviderError({
+      provider: 'codearts',
+      message: 'CodeArts 登录会话里的 DPoP 私钥已损坏，请重新发起浏览器登录',
+    })
+  }
+  if (!Number.isInteger(input.port) || input.port < CODEARTS_OAUTH_MIN_PORT) {
+    throw new ProviderError({
+      provider: 'codearts',
+      message: `CodeArts 登录会话里的回调端口不合法（${input.port}），请重新发起浏览器登录`,
+    })
+  }
+  const fetcher = options.fetcher ?? fetch
+  const timeout = AbortSignal.timeout(60_000)
+  const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+
+  let dpop: string
+  try {
+    dpop = await signDpopJws(jwk, 'POST', CODEARTS_STS_TOKEN_ENDPOINT)
+  } catch (error) {
+    throw new ProviderError({
+      provider: 'codearts',
+      message: `CodeArts DPoP 签名失败（登录会话里的私钥可能损坏）：${error instanceof Error ? error.message : String(error)}`,
+    })
+  }
+
+  const form = new URLSearchParams({
+    client_id: CODEARTS_OAUTH_CLIENT_ID,
+    code: input.code,
+    code_verifier: input.codeVerifier,
+    grant_type: 'authorization_code',
+    redirect_uri: `http://127.0.0.1:${input.port}${CODEARTS_OAUTH_REDIRECT_PATH}`,
+  })
+
+  let res: Response
+  try {
+    res = await fetcher(CODEARTS_STS_TOKEN_ENDPOINT, {
+      method: 'POST',
+      headers: { DPoP: dpop, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      signal,
+    })
+  } catch (error) {
+    throw new ProviderError({
+      provider: 'codearts',
+      retryable: true,
+      message: `CodeArts 授权码换取凭据网络失败：${error instanceof Error ? error.message : String(error)}`,
+    })
+  }
+
+  const text = await res.text().catch(() => '')
+  let parsed: Record<string, unknown> = {}
+  try {
+    const candidate = JSON.parse(text) as unknown
+    if (typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)) {
+      parsed = candidate as Record<string, unknown>
+    }
+  } catch {
+    // 非 JSON（网关 HTML 错误页）：保持空对象，由下方按状态码归类。
+  }
+  const result = readRecord(parsed, 'result')
+  const topCredentials = readRecord(parsed, 'credentials')
+  const credentials = Object.keys(topCredentials).length > 0
+    ? topCredentials
+    : readRecord(result, 'credentials')
+  const ak = readString(credentials, 'access_key_id')
+  const sk = readString(credentials, 'secret_access_key')
+  const securityToken = readString(credentials, 'security_token')
+  const refreshToken = readString(parsed, 'refresh_token') || readString(result, 'refresh_token')
+  if (!res.ok || ak === '' || sk === '' || securityToken === '') {
+    const code = readString(parsed, 'error') || readString(parsed, 'error_code')
+    const desc = readString(parsed, 'error_description') || readString(parsed, 'error_msg')
+    const detail = [code, desc].filter((part) => part !== '').join('：')
+    throw new ProviderError({
+      provider: 'codearts',
+      httpStatus: res.status,
+      retryable: res.status >= 500 || res.status === 429,
+      message: `CodeArts 授权码换取凭据失败（HTTP ${res.status}）：${detail || text.trim().slice(0, 300) || '(空响应)'}`,
+    })
+  }
+
+  const expiresAt = pickExpiresAt(credentials)
+  let uid = `ak:${ak}`
+  let nickname = 'CodeArts'
+  try {
+    const identity = await fetchCallerIdentity(ak, sk, securityToken, fetcher, signal)
+    if (identity !== undefined) {
+      if (identity.domainId !== '' || identity.id !== '') uid = identity.domainId || identity.id
+      if (identity.name !== '') nickname = identity.name
+    }
+  } catch {
+    // best-effort：账号信息查不到时仍用 AK 作为稳定 uid，不影响对话。
+  }
+
+  return {
+    provider: 'codearts',
+    uid,
+    accessToken: securityToken,
+    refreshToken,
+    expiresAt,
+    nickname,
+    extras: {
+      ak,
+      sk,
+      [EXTRA_CODE_VERIFIER]: input.codeVerifier,
+      [EXTRA_DPOP_JWK]: JSON.stringify(jwk),
+      realm: 'cn',
+    },
+  }
+}
+
 // ── 供应商实例 ──
 
 export const codeartsProvider: Provider = {
@@ -1803,85 +2162,45 @@ export const codeartsProvider: Provider = {
    * 有 `access_key_id` + `secret_access_key` 就一定是它。
    */
   matchesShape(input) {
-    return (
+    // ① 本项目扁平形 / 华为 IAM `result` 形：snake_case 或 camelCase 的 AK/SK 对。
+    if (
       typeof input['access_key_id'] === 'string'
       && typeof input['secret_access_key'] === 'string'
+    ) return true
+    // ② CodeArts2API 导出的 session JSON：`accessKey` / `secretKey` / `securitytoken`
+    // 放在顶层。若不认它，自动识别会跳过 codearts，最终被 buddy 兜底抢走。
+    return (
+      typeof input['accessKey'] === 'string'
+      && typeof input['secretKey'] === 'string'
+      && (typeof input['securitytoken'] === 'string' || typeof input['securityToken'] === 'string')
     )
   },
   id: 'codearts',
   name: 'CodeArts（华为云码道）',
   capabilities: {
     /**
-     * ❌ **不可用**：华为的登录链路在服务端就是个**死循环**，远程回调收不到。
+     * ✅ **可用：新版 IAM OAuth（授权码 + PKCE + DPoP）**。
      *
-     * ## 实测结论（用户两次真实登录，地址栏取证）
+     * ## 旧 ticket 流程确实不可用（历史结论）
      *
-     * 用户登录后被送到**华为自己的中间页**（不是我们的回调）：
-     * ```
-     * https://devcloud.cn-north-4.huaweicloud.com/doer/login?ticket_id=…
-     *   &auth_callback_url=<我们的回调>&fingerprint=<base64(该URL自身)>
-     * ```
-     * 其中 `fingerprint` 解码后**只是它自己**，**不含 token** ⇒ 登录尚未完成。
+     * 旧的 `auth_callback_url` + `doer/redirect` 链路在华为侧会死循环，
+     * 且回调只认 `127.0.0.1` —— 这条老路**仍然不可用**。
      *
-     * 而该页返回的是一段跳转脚本，它把浏览器**又送回登录页**：
-     * ```js
-     * if (uri.host === window.location.host) href = targethref   // 只有同 host 才跳
-     * location.replace('https://auth.huaweicloud.com/authui/login?service=' + href)
-     * ```
-     * ⇒ 登录页 → 登录 → `/doer/login` → 又回登录页，**无限循环**。
+     * ## 新流程为什么不需要 Worker 监听本机端口
      *
-     * 实测排除了「回调地址不合法」这一可能：对
-     * `127.0.0.1` / 我们的 URL / `evil.example.com` / **完全不带该参数**，
-     * 该页返回的响应**逐字节相同** —— 即它**根本不读** `auth_callback_url`。
+     * 新版 `client_id=codearts-agent` 的授权页会把浏览器 307 到
+     * `http://127.0.0.1:<port>/oauth/callback`。Worker 当然收不到这个请求，
+     * 但**浏览器地址栏里会保留完整的 `?code=…` URL**：
      *
-     * ## 为什么参考实现能成
-     * 它的 `auth_callback_url` 是 `http://127.0.0.1:<port>/authentication` ——
-     * 浏览器**直连用户本机端口**，不经过 `authui/login` 这条链的二次跳转。
-     * Worker 收不到本机端口，故这条路**架构上不成立**。
+     * 1. 面板发起登录，Worker 生成 PKCE verifier + DPoP 私钥，只存在登录会话里；
+     * 2. 用户在自己的浏览器完成华为登录，浏览器跳到本机回调（页面打不开）；
+     * 3. 用户把地址栏里的完整 URL 粘回面板；
+     * 4. Worker 用授权码 + 存好的 verifier/DPoP 私钥换 STS 凭据。
      *
-     * ⚠️ **不要靠「换个 callback 地址」或「补 fingerprint 分支」来修** ——
-     * 那些都试过了，问题在华为侧的跳转链，不在我们这边。
-     * 除非华为支持设备码或远程回调，否则只能「粘贴凭据导入」。
+     * ⚠️ 换到的凭据含 `refresh_token` / `code_verifier` / DPoP 私钥，
+     * 因此**登录后仍可自动续期**，不是只能活 2 小时。
      */
-    /**
-     * ❌ **不可用** —— 用户实测两次都走不通，已按要求关掉入口（2026-11-21）。
-     *
-     * ## 用户原话
-     *
-     * > 「而且华为还是不行，去掉吧」
-     *
-     * ## 为什么「手动粘贴回调链接」对它也不行
-     *
-     * 那条路在别的家能用，前提是**登录会在浏览器里真正完成一次**
-     * （用户随后能从地址栏取到 `?secret=` / `?code=`）。华为不满足这个前提：
-     *
-     * 1. 它的回调**只认** `127.0.0.1:<port>/authentication`；
-     * 2. 而 `devcloud → authui/login` 的跳转链**不读** `auth_callback_url`
-     *    （对 `127.0.0.1` / 我们的 URL / `evil.example.com` / 完全不带该参数，
-     *    响应**逐字节相同** —— 这是实测结论，不是推断）；
-     * 3. 于是浏览器被**反复送回登录页**，永远走不到那一步。
-     *
-     * ⇒ 地址栏里始终是**登录页**而不是回调页，用户没有可粘的东西。
-     * 「粘回来」救不了一条**根本到不了回调**的链。
-     *
-     * ## ⚠️ 关掉的是「入口」，不是这个供应商
-     *
-     * 协议实现（URL 构造、ticket 契约、三种回传形态的解析、续期）**全部保留**
-     * —— 它们本身是对的，只是上游不允许我们把回调放到远程。
-     * 所以：
-     * - 已导入的 codearts 账号**照常可用**（对话 / 签到 / 余额 / 续期）；
-     * - 用户仍可从码道 IDE 导出凭据后**粘贴导入**。
-     *
-     * 这也是 `src/index.ts` 的 codearts 登录分支**保留、但不可达**的原因
-     * —— 若华为将来支持设备码或远程回调，把本项翻回 `true` 即可。
-     */
-    login: false,
-    loginBlockedReason:
-      '华为的登录跳转链在服务端就是死循环（浏览器被反复送回登录页），'
-      + '而它的回调只认本机 127.0.0.1 端口 —— Worker 收不到，'
-      + '「粘贴回调链接」也救不了（地址栏里始终是登录页，拿不到 secret）。'
-      + '这是上游的协议限制，不是本服务的缺失。'
-      + '请从码道 IDE / 桌面端导出凭据后粘贴导入；已导入的账号照常可用。',
+    login: true,
     listModels: true,
     chat: true,
     balance: true,

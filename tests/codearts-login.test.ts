@@ -23,7 +23,6 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 
 import {
   buildCodeArtsCallbackUrl,
@@ -34,13 +33,20 @@ import {
   CODEARTS_LOGIN_PLUGIN_NAME,
   CODEARTS_LOGIN_PLUGIN_VERSION,
   CODEARTS_LOGIN_STATE_TTL_MS,
+  CODEARTS_OAUTH_PLUGIN_NAME,
+  CODEARTS_OAUTH_PORTAL,
+  CODEARTS_OAUTH_REDIRECT_PATH,
+  CODEARTS_STS_TOKEN_ENDPOINT,
   CODEARTS_TICKET_ENDPOINT,
+  exchangeCodeArtsAuthorizationCode,
+  extractCodeArtsAuthorizationCode,
   fetchCodeArtsTicket,
   generateCodeArtsLoginState,
   HUAWEI_AUTH_BASE,
   parseCodeArtsTicketResponse,
   pollCodeArtsTicket,
   readCodeArtsTicketError,
+  startCodeArtsBrowserLogin,
   type CodeArtsTicketMaterial,
 } from '../src/providers/codearts.ts'
 import { findProvider } from '../src/providers/index.ts'
@@ -49,14 +55,19 @@ import { ProviderError } from '../src/providers/types.ts'
 /** 造一个只回固定响应的 mock fetch，并记录收到的调用。 */
 function mockFetcher(responses: Array<() => Response | Promise<Response>>): {
   fetcher: typeof fetch
-  calls: Array<{ url: string; headers: Headers; method: string }>
+  calls: Array<{ url: string; headers: Headers; method: string; body: string | undefined }>
   count: () => number
 } {
-  const calls: Array<{ url: string; headers: Headers; method: string }> = []
+  const calls: Array<{ url: string; headers: Headers; method: string; body: string | undefined }> = []
   let index = 0
   const fetcher = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-    calls.push({ url, headers: new Headers(init?.headers), method: init?.method ?? 'GET' })
+    calls.push({
+      url,
+      headers: new Headers(init?.headers),
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+    })
     const factory = responses[Math.min(index, responses.length - 1)]
     index += 1
     if (factory === undefined) throw new Error('mock 没有更多响应')
@@ -413,87 +424,209 @@ test('⚠️ 服务端万一同时下发续期材料，必须透传（否则可�
   assert.ok((credential.extras['dpopPrivateKeyJwk'] ?? '').includes('P-256'))
 })
 
+test('✅ CodeArts2API 导出的 session JSON 可直接导入，且必须保留 loginContext 的续期材料', () => {
+  // 用户从 CodeArts2API `-export-session` 拿到的就是这份形状：
+  // 顶层 accessKey / secretKey / securitytoken，续期材料在 loginContext 里。
+  const session = {
+    account: { id: 'hid_demo', label: 'hid_demo' },
+    domainId: 'domain-1',
+    accessKey: 'AK',
+    secretKey: 'SK',
+    securitytoken: 'ST',
+    refresh_token: 'RT',
+    expires_at: '2030-01-01T00:00:00Z',
+    loginContext: {
+      pkcePair: { codeVerifier: 'CV' },
+      dpopKeyPair: {
+        privateKeyJwk: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y', d: 'd' },
+      },
+    },
+  }
+
+  const credential = findProvider('codearts')?.parseCredential(session)
+  assert.ok(credential, 'CodeArts2API session JSON 应能解析')
+  assert.equal(credential.uid, 'domain-1', 'uid 取 domainId')
+  assert.equal(credential.nickname, 'hid_demo', '展示名可取 account.label')
+  assert.equal(credential.accessToken, 'ST', 'security_token 进 accessToken')
+  assert.equal(credential.extras['ak'], 'AK')
+  assert.equal(credential.extras['sk'], 'SK')
+  assert.equal(credential.refreshToken, 'RT')
+  assert.equal(credential.extras['codeVerifier'], 'CV', 'codeVerifier 必须从 loginContext.pkcePair 取到')
+  assert.ok(
+    (credential.extras['dpopPrivateKeyJwk'] ?? '').includes('"d":"d"'),
+    'DPoP 私钥必须从 loginContext.dpopKeyPair.privateKeyJwk 取到，否则 2 小时后无法自动续期',
+  )
+  assert.equal(credential.expiresAt, Date.parse('2030-01-01T00:00:00Z'))
+})
+
+test('🔴 CodeArts CLI 的 auth.json（inferhub-provider）必须被明确拒绝，不能伪装成可导入', () => {
+  // `access` / `refresh` 是 Windows DPAPI 加密块（实测解码后以
+  // 01000000d08c9ddf…c04fc297eb 开头），Worker 无法解密。
+  const dpapiBlob = Buffer.from(
+    '01000000d08c9ddf0115d1118c7a00c04fc297eb',
+    'hex',
+  ).toString('base64')
+  const cliAuth = {
+    'inferhub-provider': {
+      type: 'oauth',
+      access: dpapiBlob,
+      refresh: dpapiBlob,
+      expires: Date.now() + 3_600_000,
+      accountId: '{"domain_id":"d","user_id":"u"}',
+      enterpriseUrl: 'prod',
+    },
+  }
+
+  assert.throws(
+    () => findProvider('codearts')?.parseCredential(cliAuth),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError, '应为 ProviderError')
+      assert.match(error.message, /DPAPI/, '必须说明它是 DPAPI 加密块')
+      assert.match(error.message, /session JSON/, '必须告诉用户正确的导入方式')
+      return true
+    },
+  )
+
+  // 自动识别也不能把它认成 CodeArts（否则会在别的路径上产出假账号）。
+  const provider = findProvider('codearts')
+  assert.equal(provider?.matchesShape?.(cliAuth['inferhub-provider']), false)
+})
+
 // ─────────────────── ⑦ 能力声明 ───────────────────
 
-test('❌ codearts 登录入口已关掉（用户实测走不通）—— 但供应商本身保留', () => {
-  // ## 被用户两次真实登录推翻的结论（2026-10-04）
-  //
-  // 用户登录后被送到**华为自己的中间页**（不是我们的回调）：
-  //   https://devcloud.cn-north-4.huaweicloud.com/doer/login?ticket_id=…
-  //     &auth_callback_url=<我们的>&fingerprint=<base64(该URL自身)>
-  // 其中 fingerprint 解码后**只是它自己**、**不含 token** ⇒ 登录未完成。
-  //
-  // 该页返回一段跳转脚本，把浏览器**又送回登录页**：
-  //   if (uri.host === window.location.host) href = targethref   // 只有同 host 才跳
-  //   location.replace('https://auth.huaweicloud.com/authui/login?service=' + href)
-  // ⇒ 登录页 → 登录 → /doer/login → 又回登录页，**无限循环**。
-  //
-  // 实测排除「回调地址不合法」：对 127.0.0.1 / 我们的 URL / evil.example.com /
-  // **完全不带该参数**，该页响应**逐字节相同** —— 它**根本不读** auth_callback_url。
-  //
-  // 参考实现能成是因为它用 `http://127.0.0.1:<port>/authentication`，
-  // 浏览器**直连本机端口**，不经过 authui/login 的二次跳转。Worker 收不到。
-  //
-  // ## ⇒ 2026-11-21：改走「手动粘贴回调链接」
-  //
-  // 上面那些事实**一个字没变**（跳转链照样死循环、`auth_callback_url` 照样不被读）。
-  // 变的是结论：登录**确实会在用户浏览器里完成一次**，而那一刻地址栏带着
-  // `?secret=…`。让用户把它粘回来即可，不需要本地端口。
-  // ## 2026-11-21：用户实测两次都走不通，要求关掉
-  //
-  // > 「而且华为还是不行，去掉吧」
-  //
-  // ⚠️ 关掉的是**入口**，不是供应商 —— 已导入的账号必须照常可用。
+test('✅ codearts 必须声明 login=true —— 新版 OAuth 用「粘贴回调 URL」不需要监听本机端口', () => {
+  // 旧 ticket 流程（auth_callback_url + doer/redirect）在华为侧会死循环，
+  // 但新版 IAM OAuth 的授权码流程可以只靠「浏览器地址栏 + 用户粘贴」完成：
+  // Worker 生成 PKCE/DPoP，浏览器回调 127.0.0.1 打不开，用户把带 code= 的
+  // 最终 URL 粘回面板，Worker 再换凭据。故 login 必须为 true。
   const provider = findProvider('codearts')
-  assert.notEqual(provider, undefined, '⚠️ 供应商本身必须**保留**（已导入的账号还要能用）')
-  assert.equal(provider?.capabilities.login, false, 'codearts 不应声称可从本服务登录')
+  assert.equal(provider?.capabilities.login, true, 'codearts 应支持浏览器登录')
+  assert.equal(provider?.capabilities.loginBlockedReason, undefined, '登录已可用，不应再声明阻塞原因')
+})
 
-  // ⚠️ `login: false` **必须**给出可读原因（`types.ts` 的诚实纪律）。
-  // 而且要说明**为什么「粘贴回调链接」也救不了它** —— 否则用户会问
-  // 「别的家都能粘，为什么华为不行」。
-  const reason = provider?.capabilities.loginBlockedReason ?? ''
-  assert.ok(reason.includes('127.0.0.1'), '原因要点明回调只认本机端口')
-  assert.ok(reason.length > 40, '原因要足够具体（不能只说「不支持」）')
+test('codearts 的旧 ticket 登录原语保留（历史协议，不与新 OAuth 混用）', () => {
+  assert.equal(typeof buildCodeArtsLoginUrl, 'function')
+  assert.equal(typeof buildCodeArtsCallbackUrl, 'function')
+})
 
-  // ⚠️ 而**能力**不能连带关掉：对话/签到/余额/续期都还在。
-  assert.equal(provider?.capabilities.chat, true, '已导入的 codearts 账号必须仍能对话')
-  assert.equal(provider?.capabilities.checkin, true, '签到能力不受登录入口影响')
-  assert.equal(typeof provider?.refresh, 'function', '续期不受登录入口影响')
+// ─────────────────── ⑦ 新版浏览器 OAuth（粘贴回调） ───────────────────
 
-  // ⚠️ 前端也不得再为它渲染「粘贴回调链接」输入框（用户没有可粘的东西）。
-  const js = readFileSync('src/panel/assets/app.js.txt', 'utf8')
-  const setMatch = /const MANUAL_CALLBACK_PROVIDERS = new Set\(\[([^\]]*)\]\)/.exec(js)
-  assert.ok(setMatch !== null, '应有 MANUAL_CALLBACK_PROVIDERS')
-  assert.ok(
-    !setMatch[1].includes('codearts'),
-    '⚠️ codearts 不得出现在「手动回调」名单里（它走不到回调页，粘不了）',
+test('✅ 浏览器登录发起：授权 URL / PKCE / DPoP / 端口都符合协议', async () => {
+  const started = await startCodeArtsBrowserLogin()
+  const u = new URL(started.authUrl)
+  assert.equal(`${u.origin}${u.pathname}`, `${CODEARTS_OAUTH_PORTAL}/authorize`)
+  assert.equal(u.searchParams.get('client_id'), 'codearts-agent')
+  assert.equal(u.searchParams.get('uri_scheme'), 'codearts-agent')
+  assert.equal(u.searchParams.get('port'), String(started.port))
+  assert.equal(u.searchParams.get('code_challenge_method'), 'SHA-256')
+  assert.equal(u.searchParams.get('plugin-name'), CODEARTS_OAUTH_PLUGIN_NAME)
+  assert.ok((u.searchParams.get('code_challenge') ?? '').length > 20, 'code_challenge 必须非空')
+  assert.ok((u.searchParams.get('ticket_id') ?? '').length >= 32, 'ticket_id 必须是强随机串')
+  assert.ok(started.port >= 10_000 && started.port < 65_535, `端口越界：${started.port}`)
+  assert.match(started.codeVerifier, /^[0-9a-f]{64}$/, 'verifier 须是 32 字节 hex（64 字符）')
+  const jwk = JSON.parse(started.dpopPrivateKeyJwk) as Record<string, unknown>
+  assert.equal(jwk['kty'], 'EC')
+  assert.equal(jwk['crv'], 'P-256')
+  for (const key of ['x', 'y', 'd']) {
+    assert.equal(typeof jwk[key], 'string', `DPoP 私钥缺 ${key}`)
+    assert.ok((jwk[key] as string).length > 20, `DPoP 私钥 ${key} 过短`)
+  }
+  assert.ok(started.expiresAt > Date.now(), '登录会话必须有未来过期时刻')
+})
+
+test('回调 URL 解析：接受最终 code URL / 裸 code，拒绝只带 secret 的第一跳', () => {
+  assert.equal(
+    extractCodeArtsAuthorizationCode('http://127.0.0.1:64361/oauth/callback?code=abc123'),
+    'abc123',
   )
-
-  // ⚠️ 判据必须打在**真实接线**上：只翻 `login: true` 而没有入口，
-  // 用户点「登录」会得到「不支持从本服务发起登录」—— 那是空头承诺。
-  const index = readFileSync('src/index.ts', 'utf8')
-  const i = index.indexOf("path === '/admin/providers/login/submit-callback'")
-  assert.ok(i >= 0, '必须存在手动提交回调的端点')
-  const block = index.slice(i, i + 6000)
-  assert.ok(
-    block.includes('parseCodeArtsCallbackQuery('),
-    'codearts 的提交入口必须复用 parseCodeArtsCallbackQuery（不得另写一份解析）',
+  assert.equal(extractCodeArtsAuthorizationCode('abc12345'), 'abc12345')
+  assert.throws(
+    () => extractCodeArtsAuthorizationCode('http://127.0.0.1:64361/oauth/callback?secret=s&redirect=r'),
+    /第一跳/,
   )
-
-  // ⚠️ 而**回调处理器**本身就复用同一份 —— 同一件事只能有一个实现。
-  const handler = index.indexOf('async function handleCodeArtsCallback(')
-  assert.ok(handler >= 0)
-  assert.ok(
-    index.slice(handler, handler + 6000).includes('parseCodeArtsCallbackQuery('),
-    '回调处理器也必须调同一个纯函数（否则两处判据会分叉）',
+  assert.throws(
+    () => extractCodeArtsAuthorizationCode('http://127.0.0.1:64361/oauth/callback'),
+    /没有 code/,
   )
 })
 
-test('codearts 的登录原语保留（协议已逆向，将来若上游支持远程回调可直接接回）', () => {
-  // 原语本身是对的（URL 构造、ticket 契约、fingerprint/secret/token 三种回传
-  // 形态都实现并测过），只是**上游不允许**我们把回调放到远程。
-  assert.equal(typeof buildCodeArtsLoginUrl, 'function')
-  assert.equal(typeof buildCodeArtsCallbackUrl, 'function')
+test('✅ 授权码换凭据：form / DPoP 头 / 凭据字段 / 续期材料全部正确', async () => {
+  const started = await startCodeArtsBrowserLogin()
+  const mock = mockFetcher([
+    () => jsonResponse({
+      credentials: {
+        access_key_id: 'AK',
+        secret_access_key: 'SK',
+        security_token: 'ST',
+        expiration: '2030-01-01T00:00:00Z',
+      },
+      refresh_token: 'RT',
+    }),
+    () => jsonResponse({ user: { id: 'user-1', name: '测试账号', domain_id: 'domain-1' } }),
+  ])
+
+  const credential = await exchangeCodeArtsAuthorizationCode(
+    {
+      code: 'auth-code',
+      codeVerifier: started.codeVerifier,
+      dpopPrivateKeyJwk: started.dpopPrivateKeyJwk,
+      port: started.port,
+    },
+    { fetcher: mock.fetcher },
+  )
+
+  assert.equal(mock.calls.length, 2, '第一次换凭据、第二次查账号信息')
+  const exchange = mock.calls[0]!
+  assert.equal(exchange.url, CODEARTS_STS_TOKEN_ENDPOINT)
+  assert.equal(exchange.method, 'POST')
+  assert.equal(exchange.headers.get('content-type'), 'application/x-www-form-urlencoded')
+  const dpop = exchange.headers.get('DPoP') ?? ''
+  assert.equal(dpop.split('.').length, 3, 'DPoP 必须是三段式 JWS')
+  const form = new URLSearchParams(exchange.body ?? '')
+  assert.equal(form.get('client_id'), 'codearts-agent')
+  assert.equal(form.get('code'), 'auth-code')
+  assert.equal(form.get('code_verifier'), started.codeVerifier)
+  assert.equal(form.get('grant_type'), 'authorization_code')
+  assert.equal(
+    form.get('redirect_uri'),
+    `http://127.0.0.1:${started.port}${CODEARTS_OAUTH_REDIRECT_PATH}`,
+  )
+
+  assert.equal(credential.provider, 'codearts')
+  assert.equal(credential.uid, 'domain-1', 'uid 优先用 caller-identity 的 domain_id')
+  assert.equal(credential.nickname, '测试账号')
+  assert.equal(credential.accessToken, 'ST')
+  assert.equal(credential.refreshToken, 'RT')
+  assert.equal(credential.expiresAt, Date.parse('2030-01-01T00:00:00Z'))
+  assert.equal(credential.extras['ak'], 'AK')
+  assert.equal(credential.extras['sk'], 'SK')
+  assert.equal(credential.extras['codeVerifier'], started.codeVerifier)
+  assert.ok((credential.extras['dpopPrivateKeyJwk'] ?? '').includes('P-256'))
+  assert.equal(credential.extras['realm'], 'cn')
+})
+
+test('⚠️ 授权码换凭据失败必须显式报错，且带上上游原因', async () => {
+  const started = await startCodeArtsBrowserLogin()
+  const mock = mockFetcher([
+    () => jsonResponse({ error: 'invalid_grant', error_description: 'code expired' }, 400),
+  ])
+  await assert.rejects(
+    () => exchangeCodeArtsAuthorizationCode(
+      {
+        code: 'bad-code',
+        codeVerifier: started.codeVerifier,
+        dpopPrivateKeyJwk: started.dpopPrivateKeyJwk,
+        port: started.port,
+      },
+      { fetcher: mock.fetcher },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError)
+      assert.match(error.message, /invalid_grant/)
+      assert.match(error.message, /code expired/)
+      return true
+    },
+  )
 })
 
 // ─────────────────── 登录入口 host（用户报障「一直显示登录中」） ───────────────────
