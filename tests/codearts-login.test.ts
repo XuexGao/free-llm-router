@@ -23,6 +23,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import {
   buildCodeArtsCallbackUrl,
@@ -663,4 +664,39 @@ test('⚠️ 登录 URL 必须把我们的 callback 原样带上', () => {
   // loginUrl 必须把整个 redirectUrl 作为 service 参数
   assert.ok(loginUrl.startsWith(`${HUAWEI_AUTH_BASE}?service=`), 'service 必须指向 redirectUrl')
   assert.ok(loginUrl.includes(encodeURIComponent(redirectUrl)), 'redirectUrl 必须整体编码进 service')
+})
+
+test('🔴 caller-identity 的真实响应没有 `user` 对象，用户名在 principal_urn 尾段', () => {
+  // ## 真实缺陷（用户报「华为的账号名好像还是不行」，2026-12-07）
+  //
+  // 我用真实 STS 凭据实测 `GET /v5/caller-identity`，返回是：
+  //
+  // ```
+  // {"account_id":"a63bd8…","principal_urn":"iam::a63bd8…:user:gao13395683360",
+  //  "principal_id":"8afba8…"}
+  // ```
+  //
+  // ⚠️ **没有 `user` 对象**！而原实现只读 `parsed.user.id` / `parsed.user.name`
+  // ⇒ 两字段恒为空 ⇒ 昵称退化到写死的 `'CodeArts'`（线上实测该账号昵称就是
+  // `'CodeArts'`）⇒ 用户看到「账号名不显示」。
+  //
+  // ⇒ 用户名在 `principal_urn` 的**最后一段**（`…:user:<名字>`）。
+  //
+  // ⚠️ 这个缺陷极难自查：请求**成功**（200）、代码路径**执行了**、
+  //   异常也被 `try/catch` 吞成「best-effort 降级」—— 三处都「看起来正常」，
+  //   只有核对**实际响应形状**才能发现字段名对不上。
+  const src = readFileSync('src/providers/codearts.ts', 'utf8')
+  const i = src.indexOf('async function fetchCallerIdentity')
+  assert.ok(i > 0, '应有 fetchCallerIdentity')
+  const block = src.slice(i, i + 2200)
+
+  assert.ok(/principal_urn/.test(block), '🔴 必须读 principal_urn（真实响应没有 user 对象）')
+  assert.ok(/principal_id/.test(block), '⚠️ 应退回 principal_id 作为 id')
+  assert.ok(/account_id/.test(block), '⚠️ 应退回 account_id 作为 domainId')
+  // 用户名取 urn 尾段
+  assert.ok(/split\(':'\)\.at\(-1\)|split\(':'\)\.pop\(\)/.test(block),
+    '⚠️ 用户名应从 principal_urn 的「:」分段取最后一段')
+  // ⚠️ 仍保留 user 形状的读取（上游将来若改回也不坏）
+  assert.ok(/readRecord\(root, 'user'\)/.test(block),
+    '⚠️ 应保留 user 形状兜底（两种形状都认）')
 })

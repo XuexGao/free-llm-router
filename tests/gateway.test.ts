@@ -2399,3 +2399,44 @@ test('🔴 带流式响应的推理路径不得裸用 AbortSignal.timeout', () =
   assert.ok(/bounded\.stop\(\)/.test(q),
     '🔴 qoder 拿到响应头后必须 stop()，否则 30s 后切断长回答')
 })
+
+// ═══════════ CPU 占用优化（2026-12-07） ═══════════
+
+test('🔴 peekModel 不得对 clone 的 reader 调 cancel()（会永久挂住）', () => {
+  // ## 我踩到的真实坑
+  //
+  // 我把 `peekModel` 从「`clone().json()` 解析整个 body」改成「只读前 64 KiB」
+  // 以省 CPU —— 方向对，但第一版在 finally 里写了 `await reader.cancel()`。
+  //
+  // 实测：`request.clone()` 的 reader 只读了一部分后调 `cancel()`，
+  // 这个 Promise **永不 resolve**（Node 上 3 秒超时实测挂住）。
+  // 后果不是「多占点内存」，而是**每个对话请求直接卡死** ——
+  // 比原来那个 CPU 问题严重得多。
+  //
+  // ⇒ 读够就 `break`，**不 cancel**：tee 的另一半由下游完整消费。
+  const src = srcNoComments(readFileSync('src/index.ts', 'utf8'))
+  const i = src.indexOf('async function peekModel')
+  assert.ok(i > 0, '应有 peekModel')
+  const end = src.indexOf('\nasync function', i + 10)
+  const block = src.slice(i, end > 0 ? end : i + 3000)
+
+  assert.ok(!/reader\.cancel\(\)/.test(block),
+    '🔴 不得调 reader.cancel()（实测会永久挂住 ⇒ 请求卡死）')
+  // 必须是轻量读取而不是整包解析
+  assert.ok(!/clone\(\)\.json\(\)/.test(block),
+    '🔴 不得再 clone().json() 整包解析（1 MiB ≈ 4.8ms，吃掉一半 CPU 预算）')
+  assert.ok(/PEEK_BYTES/.test(block), '应有读取上限常量')
+  assert.ok(/scanModelField/.test(block), '应走轻量字段扫描')
+})
+
+test('⚠️ readJsonCapped 不得无条件为「量长度」编码整个 body', () => {
+  // 原写法 `new TextEncoder().encode(text).length` 把整个 body 再编码一遍
+  // 只为取长度 —— 对 1 MiB 中文正文与 JSON.parse 同量级，且发生在每个对话请求上。
+  // ⇒ 先用 UTF-16 长度做廉价判定（≤ limit/3 时不编码），超了才精确复核。
+  const src = srcNoComments(readFileSync('src/gateway/http.ts', 'utf8'))
+  const i = src.indexOf('export async function readJsonCapped')
+  const block = src.slice(i, i + 3000)
+  assert.ok(/cheapSafe/.test(block), '应有廉价判定（避免无条件全量编码）')
+  assert.ok(/Math\.floor\(limit \/ 3\)/.test(block),
+    '⚠️ 廉价判定阈值应为 limit/3（一个 UTF-16 码元最多 3 字节，偏保守是安全的）')
+})

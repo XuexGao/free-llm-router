@@ -2021,11 +2021,28 @@ async function fetchCallerIdentity(
   if (!res.ok) return undefined
   const parsed = (await res.json()) as unknown
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
-  const user = readRecord(parsed as Record<string, unknown>, 'user')
+  const root = parsed as Record<string, unknown>
+
+  // ## 🔴 实测响应形状（2026-12-07，真实 STS 凭据）
+  //
+  // ```
+  // {"account_id":"a63bd8…","principal_urn":"iam::a63bd8…:user:gao13395683360",
+  //  "principal_id":"8afba8…"}
+  // ```
+  //
+  // ⚠️ **没有 `user` 对象**！而原实现只读 `user.id` / `user.name` ——
+  // 于是两个字段恒为空 ⇒ 昵称退化到写死的 `'CodeArts'`，
+  // 表现为「华为账号名不显示」（用户 2026-12-07 报障）。
+  //
+  // ⇒ 用户名在 `principal_urn` 的**最后一段**（`…:user:<名字>`）。
+  const urn = readString(root, 'principal_urn')
+  const urnName = urn === '' ? '' : (urn.split(':').at(-1) ?? '')
+  const user = readRecord(root, 'user')
   return {
-    id: readString(user, 'id'),
-    name: readString(user, 'name'),
-    domainId: readString(user, 'domain_id'),
+    // 先用 `user` 形状（若上游将来改回），再退回实测字段。
+    id: readString(user, 'id') || readString(root, 'principal_id'),
+    name: readString(user, 'name') || urnName,
+    domainId: readString(user, 'domain_id') || readString(root, 'account_id'),
   }
 }
 

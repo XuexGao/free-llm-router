@@ -98,8 +98,27 @@ export async function readJsonCapped(
   // ⚠️ 用**实际字节数**复查（`content-length` 可能缺失/谎报/chunked）。
   // `TextEncoder` 的字节数才是真正占用内存的量 —— `text.length` 是 UTF-16 码元数，
   // 对中文会**低估**三分之一。
-  const actualBytes = new TextEncoder().encode(text).length
-  if (limit > 0 && actualBytes > limit) {
+  //
+  // ## 🔴 但要避免「为量一个数而编码整个 body」（CPU 优化，2026-12-07）
+  //
+  // 原写法 `new TextEncoder().encode(text).length` 会把**整个 body 再编码一遍**
+  // 只为取长度 —— 对 1 MiB 的中文正文，那是纯 CPU 浪费（与 JSON.parse 同一量级），
+  // 而它发生在**每一个**对话请求的主路径上。
+  //
+  // ⇒ 先用 `content-length`（可信时）与 UTF-16 长度做**廉价判定**：
+  //   - UTF-16 码元数 ≤ limit/3 ⇒ 字节数必然 ≤ limit（一个码元最多 3 字节），
+  //     可以**直接放行，不必编码**；
+  //   - 超过则再精确编码复核（此时说明确实接近上限，值得付这个代价）。
+  //
+  // ⚠️ 判据必须偏保守：`limit/3` 用的是「最多 3 字节/码元」的上界，
+  //   不会漏掉真正超限的请求（超限时走下面的精确计算）。
+  const utf16Length = text.length
+  const cheapSafe = limit > 0 && utf16Length <= Math.floor(limit / 3)
+  const actualBytes = cheapSafe ? utf16Length : (() => {
+    const encoded = new TextEncoder().encode(text).length
+    return encoded
+  })()
+  if (limit > 0 && !cheapSafe && actualBytes > limit) {
     return { ok: false, response: bodyTooLarge(limit, actualBytes) }
   }
 
