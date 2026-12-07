@@ -743,3 +743,32 @@ test('⚠️ resolveNickname 失败必须返回 undefined 而不是抛错或返�
   const out = await provider.resolveNickname(bare, AbortSignal.timeout(1000))
   assert.equal(out, undefined, '缺 ak/sk 时应返回 undefined（静默降级）')
 })
+
+test('🔴 上游权威昵称必须**无条件覆盖**，不能走保守判据', () => {
+  // ## 真实缺陷（2026-12-07，我第一版就这样，补了等于没补）
+  //
+  // 我让 `resolveNickname` 查到真名后走 `createAccount` 的昵称补全路径。
+  // 但那里用 `nicknameWorthUpdating` 做**保守**判定 —— 它只认
+  // 「空串 / 等于 uid / uuid 形状」，因为那条路径要防
+  // 「导入一个更差的昵称把好名字冲掉」。
+  //
+  // ⚠️ 而 CodeArts 的现值是写死的 `'CodeArts'` —— 它是个「像样的词」，
+  // 保守判据认为它有信息量、**不该替换** ⇒ 补昵称完全没生效。
+  // 表现为：代码改了、日志没错、测试也过，但用户看到的昵称一直不变。
+  //
+  // ⇒ `resolveNickname` 拿到的是**上游权威值**，优先级高于任何本地推测，
+  //   必须无条件覆盖（走专门的 `setNickname`）。
+  const idx = readFileSync('src/index.ts', 'utf8')
+  assert.ok(/pool\.setNickname\(storageUid, real/.test(idx),
+    '🔴 上游真名必须走 setNickname 无条件覆盖，不能走 createAccount 的保守补全')
+
+  // 池上必须有这个方法
+  const pool = readFileSync('src/pool/AccountPoolDO.ts', 'utf8')
+  assert.ok(/async setNickname\(uid: string, nickname: string, now: number\)/.test(pool),
+    '⚠️ AccountPoolDO 应有 setNickname')
+  // 它必须**不**依赖 nicknameWorthUpdating
+  const i = pool.indexOf('async setNickname(')
+  const block = pool.slice(i, i + 900)
+  assert.ok(!/nicknameWorthUpdating/.test(block),
+    '⚠️ setNickname 不得复用保守判据（那正是它存在的原因）')
+})

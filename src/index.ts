@@ -3873,11 +3873,16 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           const real = await provider.resolveNickname!(credential, AbortSignal.timeout(15_000))
             .catch(() => undefined)
           if (real === undefined || real === credential.nickname) return
-          // 用 createAccount 的昵称补全路径写回去（它对「已存在的账号」只补昵称）
-          await pool.createAccount(
-            { uid: storageUid, nickname: real, realm: realmOf, provider: providerId },
-            Date.now(),
-          )
+          // ⚠️ **不能只靠 `createAccount` 的昵称补全**（我第一版就是这样，没生效）
+          //
+          // `createAccount` 内部用 `nicknameWorthUpdating` 判定，而那套判据是
+          // 为「导入一个可能更差的昵称」设计的保守规则：它只认「空串 / 等于 uid /
+          // uuid 形状」。而这里有问题的现值是 `'CodeArts'` 这种**写死的兜底名** ——
+          // 它有「信息量」（是个词），于是判据认为不该替换 ⇒ **补了等于没补**。
+          //
+          // ⇒ `resolveNickname` 拿到的是**上游权威值**，优先级高于任何本地推测，
+          //   直接覆盖（它只在「查到了真名」时才到这里，已排除 undefined/相同值）。
+          await pool.setNickname(storageUid, real, Date.now())
         })().catch(() => {})
         ctx.waitUntil(nicknameTask)
       }

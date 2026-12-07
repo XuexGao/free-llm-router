@@ -788,6 +788,36 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   /**
+   * 直接设置账号昵称（**上游权威值**专用）。
+   *
+   * ## 与 `createAccount` 的昵称补全有什么不同
+   *
+   * `createAccount` 用 `nicknameWorthUpdating` 做**保守**判定（只在现值看起来
+   * 像 uuid / 空串时才换），因为那条路径要防「导入一个更差的昵称把好名字冲掉」。
+   *
+   * 但有些场景拿到的是**上游权威值**（如 `provider.resolveNickname` 查到的
+   * 真实用户名），它比任何本地推测都准 ⇒ 应当**无条件覆盖**。
+   *
+   * ⚠️ 真实缺陷（2026-12-07）：我第一版让 `resolveNickname` 走 `createAccount`，
+   * 结果补昵称**完全没生效** —— 因为现值 `'CodeArts'` 是个「像样的词」，
+   * 保守判据认为它有信息量、不该替换。表现为「代码改了、日志也没错，
+   * 但用户看到的昵称一直不变」。
+   *
+   * @returns 账号不存在时返回 false（不抛错 —— 昵称只影响展示）
+   */
+  async setNickname(uid: string, nickname: string, now: number): Promise<boolean> {
+    const raw = readAccount(this.ctx.storage.sql, uid)
+    if (raw === undefined) return false
+    const state = normalizeAccountState(JSON.parse(raw))
+    if (state === undefined) return false
+    const trimmed = nickname.trim()
+    if (trimmed === '' || trimmed === state.nickname) return false
+    state.nickname = trimmed
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    return true
+  }
+
+  /**
    * 创建账号（供导入 / 登录流程调用）。
    *
    * ## 已存在时：**只补昵称，运行状态一律保留**
