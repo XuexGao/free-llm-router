@@ -2241,6 +2241,34 @@ export const codeartsProvider: Provider = {
    */
   refresh,
   /**
+   * 用 `GET /v5/caller-identity` 查真实账号名（**导入路径补昵称用**）。
+   *
+   * ⚠️ 为什么单独有这个（真实缺陷，2026-12-07）：`parseCredential` 是**同步**的，
+   * 无法联网，故「粘贴凭据导入」的账号永远拿不到真名 —— 线上两个华为账号
+   * 昵称都是写死的 `'CodeArts'`。登录（OAuth）那条路能查，因为它本身就是异步的。
+   *
+   * ⚠️ 失败一律返回 `undefined`（**不抛**）：昵称只影响展示，查不到就保留
+   * parseCredential 解析出的值，绝不能让导入失败。
+   */
+  async resolveNickname(credential: ProviderCredential, signal: AbortSignal) {
+    const ak = credential.extras['ak'] ?? ''
+    const sk = credential.extras['sk'] ?? ''
+    if (ak === '' || sk === '') return undefined
+    try {
+      const identity = await fetchCallerIdentity(
+        ak,
+        sk,
+        credential.accessToken,
+        fetch,
+        signal,
+      )
+      // `name` 为空说明上游没给（或形状又变了）—— 返回 undefined 让调用方保留原值。
+      return identity !== undefined && identity.name !== '' ? identity.name : undefined
+    } catch {
+      return undefined
+    }
+  },
+  /**
    * 换号判据：429（限流）与 402（额度耗尽）值得换号；
    * **401/403 也值得换号** —— CodeArts 经 APIG 网关鉴权，SecurityToken
    * 被提前吊销或 AK 无权限时正是这两个状态码，另一个账号可能仍有效

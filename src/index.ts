@@ -3859,6 +3859,29 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
 
+      // ## ⚠️ 导入的账号也要尝试补真实昵称（真实缺陷，2026-12-07）
+      //
+      // `parseCredential` 是**同步**的，拿不到需要联网查的账号名
+      //（如 CodeArts 的 `/v5/caller-identity`）⇒ 导入路径此前只能落到
+      // 写死的兜底值（线上两个华为账号昵称都是 `'CodeArts'`）。
+      //
+      // ⇒ 这里有 `provider.resolveNickname` 就**异步**补一次，用 `ctx.waitUntil`
+      //   托住、不阻塞导入响应。失败静默（昵称只影响展示）。
+      const provider = findProvider(providerId)
+      if (provider?.resolveNickname !== undefined) {
+        const nicknameTask = (async () => {
+          const real = await provider.resolveNickname!(credential, AbortSignal.timeout(15_000))
+            .catch(() => undefined)
+          if (real === undefined || real === credential.nickname) return
+          // 用 createAccount 的昵称补全路径写回去（它对「已存在的账号」只补昵称）
+          await pool.createAccount(
+            { uid: storageUid, nickname: real, realm: realmOf, provider: providerId },
+            Date.now(),
+          )
+        })().catch(() => {})
+        ctx.waitUntil(nicknameTask)
+      }
+
       imported.push({
         uid: storageUid,
         provider: providerId,

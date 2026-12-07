@@ -189,6 +189,24 @@ export interface Provider {
   checkin?(credential: ProviderCredential, signal: AbortSignal): Promise<CheckinResult>
 
   /**
+   * 用凭据**查一次真实账号名**（可选能力）。
+   *
+   * ## 为什么需要（真实缺陷，2026-12-07）
+   *
+   * `parseCredential` 是**同步**的（接口签名如此），而有些家的账号名
+   * 只能**联网查**（如 CodeArts 的 `GET /v5/caller-identity`）。
+   * 于是「粘贴凭据导入」这条路永远拿不到真实名字 ——
+   * 用户看到的是 `'CodeArts'` 这种写死的兜底值（线上实测两个华为账号都是）。
+   *
+   * ⚠️ 与 `refresh` 的区别：这只影响**展示**，失败必须**静默降级**
+   *（保留解析出的昵称），绝不能让导入失败。
+   *
+   * @returns 真实昵称；查不到返回 `undefined`（**不要**返回兜底值，
+   *          调用方要能区分「查到了」与「没查到」）
+   */
+  resolveNickname?(credential: ProviderCredential, signal: AbortSignal): Promise<string | undefined>
+
+  /**
    * 续期凭据（用 `refreshToken` 换新的 `accessToken`）。
    *
    * ## ⚠️ 为什么这是个必须补的缺口（实测踩到）

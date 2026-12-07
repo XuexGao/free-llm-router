@@ -700,3 +700,46 @@ test('🔴 caller-identity 的真实响应没有 `user` 对象，用户名在 pr
   assert.ok(/readRecord\(root, 'user'\)/.test(block),
     '⚠️ 应保留 user 形状兜底（两种形状都认）')
 })
+
+test('🔴 导入路径必须尝试补真实昵称（parseCredential 是同步的，拿不到联网查的名字）', () => {
+  // ## 真实缺陷（用户 2026-12-07 报「华为的账号名好像还是不行」）
+  //
+  // 我先把 `fetchCallerIdentity` 的字段解析修对了（`user` → `principal_urn`），
+  // 重新导入后昵称**仍是 `'CodeArts'`** —— 因为那条解析只在
+  // **OAuth 登录**路径里调用，而「粘贴凭据导入」走的是 `parseCredential`
+  // （**同步**接口，无法联网）。
+  //
+  // ⇒ 两条路都得能拿到真名：
+  //   ① OAuth 登录：`exchangeCodeArtsAuthorizationCode` 里直接查（原本就有）；
+  //   ② 粘贴导入：新增可选的 `resolveNickname` 能力，导入后异步补一次。
+  //
+  // ⚠️ 缺了 ② 的症状是「修了代码但用户看不到任何变化」—— 最令人困惑的形态。
+  const provider = findProvider('codearts')
+  assert.ok(provider !== undefined)
+  assert.equal(typeof provider.resolveNickname, 'function',
+    '🔴 codearts 必须实现 resolveNickname（否则导入的账号永远叫 CodeArts）')
+
+  // 导入端点必须真的调用它
+  const idx = readFileSync('src/index.ts', 'utf8')
+  assert.ok(/provider\?\.resolveNickname !== undefined/.test(idx),
+    '⚠️ 导入路径应检查 resolveNickname 能力')
+  assert.ok(/provider\.resolveNickname!\(credential/.test(idx),
+    '🔴 导入路径必须实际调用 resolveNickname')
+  // ⚠️ 必须异步（waitUntil），不能阻塞导入响应
+  assert.ok(/ctx\.waitUntil\(nicknameTask\)/.test(idx),
+    '⚠️ 补昵称必须 waitUntil 异步做，不能拖慢导入响应')
+})
+
+test('⚠️ resolveNickname 失败必须返回 undefined 而不是抛错或返回兜底值', async () => {
+  // 昵称只影响展示：查不到时要让调用方**保留** parseCredential 解析出的值，
+  // 绝不能因为一次网络失败让整个导入失败。
+  const provider = findProvider('codearts')
+  assert.ok(provider?.resolveNickname !== undefined)
+  // 缺 ak/sk 的凭据 ⇒ 直接 undefined（不去打无效请求）
+  const bare = {
+    provider: 'codearts', uid: 'x', accessToken: 't', refreshToken: '', expiresAt: 0,
+    nickname: 'CodeArts', extras: {},
+  }
+  const out = await provider.resolveNickname(bare, AbortSignal.timeout(1000))
+  assert.equal(out, undefined, '缺 ak/sk 时应返回 undefined（静默降级）')
+})
