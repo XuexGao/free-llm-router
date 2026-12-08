@@ -734,13 +734,20 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
       // 编造数值会让客户端算出错误的预算。
       maxOutput: 0,
       supportsImage: readInputModalities(entry).includes('image'),
-      // ## 🔴 倍率必须从**展示名**里抽出来（用户要求）
+      // ## 🔴 倍率从**展示名**里抽（有就显示，没有就是未知）
       //
-      // Loomy 的倍率**没有独立字段**，就写在名字末尾的括号里
+      // Loomy 的倍率**没有独立字段**，早期是写在名字末尾的括号里的
       //（`MiniMax M3 （x4.0）` / `Qwen 3.8 Max (x12.0)` / `GLM 5.3 Flash(x0.8)`）。
-      // `loomyDisplayName` 已把它规范化成 ` · x0.8` 后缀，
-      // 而 `priceFactorFromName` 正好认这个形态 —— 两处一直都在，
-      // **只是这里没接上** ⇒ 面板倍率列恒空白。
+      // `loomyDisplayName` 会规范化成 ` · x0.8` 后缀，`priceFactorFromName` 认得它。
+      //
+      // ⚠️ **2026-12-08 实测：上游现在完全不下发倍率** ——
+      // `GET /models` 的条目字段只有 id/name/context_length/capabilities/…，
+      // 既没有 `credit`/`ratio`/`multiplier`，名字里也不再带 `（x0.8）` 后缀
+      //（现在叫 `GLM 5.3 Flash`、`Spark X2.6`，早期版本才是 `GLM 5.3 Flash(x0.8)`）。
+      //
+      // ⇒ 这段代码**保留**（上游若恢复下发就自动生效），但当前结果是
+      //   `priceFactor: undefined`（= 未知，面板留空）—— 这是**如实的**，
+      //   而不是「我们没解析」。不要为了「让列有数字」去猜倍率。
       //
       // ⚠️ 解析不到时 `priceFactorFromName` 返回 `Infinity`，
       // 而 `ProviderModel.priceFactor` 用 `undefined` 表示「未知」

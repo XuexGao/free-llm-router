@@ -2773,10 +2773,17 @@ test('🔴 loomy 的倍率写在模型名里，必须从展示名抽出来', () 
   const src = readFileSync('src/providers/loomy.ts', 'utf8')
   const i = src.indexOf('const rateFactor')
   assert.ok(i > 0, '🔴 应从展示名算出 rateFactor')
-  const block = src.slice(i, i + 900)
+  // ⚠️ 窗口要够长：这段插了很长的实测说明注释（记录「上游现在不下发倍率」），
+  // 固定 900 字符会切不到真正使用它的那一行，造成假红。
+  // 取到 `models.push({` 之后 1200 字符更稳。
+  const pushIdx = src.indexOf('models.push({', i)
+  const block = src.slice(i, pushIdx > 0 ? pushIdx + 1200 : i + 3000)
   assert.ok(/priceFactorFromName\(/.test(block), '必须用 priceFactorFromName 解析')
   assert.ok(/Number\.isFinite\(rateFactor\)/.test(block),
     '⚠️ 解析不到返回 Infinity，必须转成 undefined（= 未知），不能当成一个值参与排序')
+  // ⚠️ **不能**断言「一定解析出倍率」：2026-12-08 实测上游已完全不下发
+  //（字段没有 credit/ratio，名字也不再带 `（x0.8）` 后缀）⇒ 当前恒为 undefined。
+  // 这条代码是「上游恢复下发时自动生效」的保险，不是当前的有值保证。
 })
 
 test('🔴 codearts 必须解析上游的消耗系数，且 benefit 模型**不是**免费', async () => {
