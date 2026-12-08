@@ -2746,3 +2746,61 @@ test('🔴 Qoder 的 system 文本有两个入口：顶层字段 **与** message
     assert.equal(userHist[0]!.content, dsh, '⚠️ 用户消息必须原样保留，不得顺手改写')
   })
 })
+
+// ═══════════ 计费倍率（2026-12-08，用户报「倍率不显示 / codearts 全免费」） ═══════════
+
+test('🔴 qoder 的静态目录表有 priceFactor，映射时必须传递出去', () => {
+  // 用户报「支持一下两个 qoder 的模型计费倍率显示」。
+  //
+  // 根因：`QODER_MODELS` 静态表里**本来就有** `priceFactor`
+  //（`qfmodel` 是 `0`、`qmodel_38max` 是 `0.2`），但 `toProviderModels` 映射时
+  // **只传了 id/name/contextWindow/isFree，漏了它** ⇒ 面板倍率列恒空白。
+  // 数据一直有，只是没传出去 —— 典型的「映射层丢字段」。
+  const src = readFileSync('src/providers/qoder.ts', 'utf8')
+  const i = src.indexOf('return models.map((m) => ({')
+  assert.ok(i > 0, '应能找到 toProviderModels 的映射')
+  const block = src.slice(i, i + 1600)
+  assert.ok(/priceFactor/.test(block),
+    '🔴 映射必须带 priceFactor（静态表里有，漏传则面板恒空白）')
+})
+
+test('🔴 loomy 的倍率写在模型名里，必须从展示名抽出来', () => {
+  // Loomy 的倍率**没有独立字段**，就在名字末尾的括号里：
+  // `MiniMax M3 （x4.0）` / `Qwen 3.8 Max (x12.0)` / `GLM 5.3 Flash(x0.8)`。
+  //
+  // `loomyDisplayName` 会规范化成 ` · x0.8` 后缀，`priceFactorFromName` 正好认它
+  // —— 两个函数一直都在，只是 `listModels` 没接上 ⇒ 倍率列恒空白。
+  const src = readFileSync('src/providers/loomy.ts', 'utf8')
+  const i = src.indexOf('const rateFactor')
+  assert.ok(i > 0, '🔴 应从展示名算出 rateFactor')
+  const block = src.slice(i, i + 900)
+  assert.ok(/priceFactorFromName\(/.test(block), '必须用 priceFactorFromName 解析')
+  assert.ok(/Number\.isFinite\(rateFactor\)/.test(block),
+    '⚠️ 解析不到返回 Infinity，必须转成 undefined（= 未知），不能当成一个值参与排序')
+})
+
+test('🔴 codearts 必须解析上游的消耗系数，且 benefit 模型**不是**免费', async () => {
+  // 用户报「这个 codearts 的计费全都是免费，不太对吧」—— **用户是对的**。
+  //
+  // 根因：`isFree` 被算成 `isCodeArtsBenefitModel(id)`，而那判的是
+  // 「属于**赠送额度**模型」。赠送额度**用完就没了**，与「免费」是两回事：
+  //
+  // | 概念 | 含义 |
+  // |---|---|
+  // | isFree | 不消耗任何额度 |
+  // | benefit 模型 | 消耗赠送额度（会用完）⇒ **不是免费** |
+  //
+  // 而面板**优先显示 isFree** ⇒ 整列变成「免费」，用户会以为可以无限调用。
+  //
+  // 真实的倍率在上游目录的 `credit.ratio_display`（如 `"1.50x"`），
+  // 我们此前完全没解析它。
+  const src = readFileSync('src/providers/codearts.ts', 'utf8')
+  assert.ok(/function creditRateOf/.test(src), '应有 creditRateOf 解析消耗系数')
+  assert.ok(/ratio_display/.test(src), '⚠️ 必须读上游的 ratio_display 字段')
+  // isFree 不得再由 benefit 判据决定
+  const i = src.indexOf('isFree: entry.priceFactor === 0')
+  assert.ok(i > 0,
+    '🔴 isFree 必须由「真实倍率是否为 0」决定，不能用 benefit 判据（那会把赠送额度当免费）')
+  assert.ok(!/isFree: isCodeArtsBenefitModel\(/.test(src),
+    '🔴 不得再写 isFree: isCodeArtsBenefitModel(...)')
+})

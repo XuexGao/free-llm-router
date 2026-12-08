@@ -46,6 +46,7 @@ import {
   type ProviderModel,
 } from './types.js'
 import { md5Base64, md5Hex } from './md5.js'
+import { priceFactorFromName } from './canonical-models.js'
 
 // ── 协议常量 ────────────────────────────────────────────────────────
 
@@ -723,6 +724,8 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
     const id = String(entry.id)
     const rawName = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id
     const contextWindow = Number(entry.context_length)
+    // 从展示名抽倍率（` · x0.8` 形态，见下方注释）
+    const rateFactor = priceFactorFromName(loomyDisplayName(rawName))
     models.push({
       id,
       name: loomyDisplayName(rawName),
@@ -731,6 +734,18 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
       // 编造数值会让客户端算出错误的预算。
       maxOutput: 0,
       supportsImage: readInputModalities(entry).includes('image'),
+      // ## 🔴 倍率必须从**展示名**里抽出来（用户要求）
+      //
+      // Loomy 的倍率**没有独立字段**，就写在名字末尾的括号里
+      //（`MiniMax M3 （x4.0）` / `Qwen 3.8 Max (x12.0)` / `GLM 5.3 Flash(x0.8)`）。
+      // `loomyDisplayName` 已把它规范化成 ` · x0.8` 后缀，
+      // 而 `priceFactorFromName` 正好认这个形态 —— 两处一直都在，
+      // **只是这里没接上** ⇒ 面板倍率列恒空白。
+      //
+      // ⚠️ 解析不到时 `priceFactorFromName` 返回 `Infinity`，
+      // 而 `ProviderModel.priceFactor` 用 `undefined` 表示「未知」
+      // ⇒ 必须转换，否则面板会把 Infinity 当成一个「值」参与排序。
+      ...(Number.isFinite(rateFactor) ? { priceFactor: rateFactor } : {}),
       // ⚠️ 恒 false：Loomy 没有「免费模型」概念，只有**倍率**
       //（`GLM 5.3 Flash · x0.8` 是便宜，不是免费）。编造 isFree 会误导面板。
       isFree: false,

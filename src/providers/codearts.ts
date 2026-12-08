@@ -410,7 +410,10 @@ export function normalizeModelId(id: string): string {
  * ⚠️ 过滤视觉（VL）模型：id 含 `-VL-` 或以 `-VL` 结尾的条目上下文小、
  * 不支持工具调用，不适合当 agent 主模型（源实现同样剔除）。
  */
-function parseModelEntry(entry: Record<string, unknown>, seen: Set<string>): { id: string; name: string } | undefined {
+function parseModelEntry(
+  entry: Record<string, unknown>,
+  seen: Set<string>,
+): { id: string; name: string; priceFactor: number | undefined } | undefined {
   const rawId = readString(entry, 'model_id')
   if (rawId.length === 0) return undefined
   const id = normalizeModelId(rawId)
@@ -419,7 +422,38 @@ function parseModelEntry(entry: Record<string, unknown>, seen: Set<string>): { i
   const name = rawName.length > 0 ? normalizeModelId(rawName) : id
   if (seen.has(id)) return undefined
   seen.add(id)
-  return { id, name }
+  return { id, name, priceFactor: creditRateOf(entry['credit']) }
+}
+
+/**
+ * 解析上游的**消耗系数**（官方叫「消耗系数」，界面显示成 `1.50x`）。
+ *
+ * ## 🔴 为什么必须有（用户报「codearts 的计费全都是免费，不太对吧」）
+ *
+ * 上游模型目录里每个条目带 `credit`（一个价格档或档列表），其中的
+ * `ratio_display` 就是真实倍率（如 `"1.50x"`）。我们此前**完全没解析它**，
+ * 于是这些模型的 `priceFactor` 恒为 `undefined`。
+ *
+ * 而 `isFree` 又被算成「是否属于赠送额度模型」—— 这两件事**不是一回事**：
+ *
+ * | 概念 | 含义 |
+ * |---|---|
+ * | `isFree` | 不消耗任何额度 |
+ * | benefit 模型 | **消耗赠送额度**（额度用完就没了）⇒ **不是免费** |
+ *
+ * ⚠️ 把 benefit 当免费会让用户以为可以无限调用，实际在烧赠送额度。
+ * 面板优先显示 `isFree`，于是整列变成「免费」—— 正是用户看到的现象。
+ *
+ * @returns 倍率（`> 0` 的有限数）；上游没给时 `undefined`（= 未知，**不是免费**）
+ */
+function creditRateOf(credit: unknown): number | undefined {
+  const tier = (Array.isArray(credit) ? credit[0] : credit)
+  if (typeof tier !== 'object' || tier === null) return undefined
+  const record = tier as Record<string, unknown>
+  const raw = record['ratio_display'] ?? record['ratioDisplay']
+  if (typeof raw !== 'string' && typeof raw !== 'number') return undefined
+  const n = Number.parseFloat(String(raw))
+  return Number.isFinite(n) && n > 0 ? n : undefined
 }
 
 /** 沿路径取数组（解析失败返回 undefined）。 */
@@ -1203,7 +1237,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
   if (cachedModels !== undefined && now - cachedModelsAt < MODEL_CACHE_TTL_MS) return cachedModels
 
   const seen = new Set<string>()
-  const entries: Array<{ id: string; name: string }> = []
+  const entries: Array<{ id: string; name: string; priceFactor: number | undefined }> = []
   const benefitIds: string[] = []
 
   const gateway = await signedGet(CODEARTS_GATEWAY_CONFIG_URL, credential, signal)
@@ -1234,7 +1268,11 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
   // （`models.ts:219-224` 同款取舍）。
   if (benefitIds.length > 0) remoteBenefitIds = benefitIds
 
-  const source = entries.length > 0 ? entries : FALLBACK_MODELS.map((id) => ({ id, name: id }))
+  // ⚠️ 兜底条目**没有倍率**（ = 未知，不是免费），
+  // 与「网络失败时回落到兜底表」的语义一致。
+  const source = entries.length > 0
+    ? entries
+    : FALLBACK_MODELS.map((id) => ({ id, name: id, priceFactor: undefined }))
   const models: ProviderModel[] = source.map((entry) => ({
     id: entry.id,
     name: entry.name,
@@ -1245,7 +1283,15 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
     // VL 多模态条目已在 parseModelEntry 里被剔除（源实现的同一策略），
     // 故这里恒 false —— 而非「猜」某个模型支持图片。
     supportsImage: false,
-    isFree: isCodeArtsBenefitModel(entry.id),
+    // ## ⚠️ `isFree` 必须看「是否真的不消耗额度」
+    //
+    // 原来这里是 `isCodeArtsBenefitModel(entry.id)` —— 那判的是「属于赠送额度
+    // 模型」，而赠送额度**用完就没了**，与「免费」是两回事。
+    // 面板优先显示 `isFree`，于是整列变成「免费」（用户报的现象）。
+    //
+    // ⇒ 有真实倍率时以倍率为准；没有倍率时**不再假定免费**（未知就是未知）。
+    ...(entry.priceFactor === undefined ? {} : { priceFactor: entry.priceFactor }),
+    isFree: entry.priceFactor === 0,
   }))
 
   cachedModels = models

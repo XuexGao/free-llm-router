@@ -97,6 +97,7 @@ function openInfo(title, nodes) {
     body.appendChild(p)
   } else for (const n of nodes) body.appendChild(n)
   $('info-modal').hidden = false
+  syncScrollLock()
 }
 
 /** 把毫秒剩余时长说成人话。 */
@@ -1966,6 +1967,7 @@ async function openProviderModal(providerId) {
   const tabs = document.querySelector('.modal-tabs')
   if (tabs) tabs.style.display = ''
   $('modal').hidden = false
+  syncScrollLock()
   switchModalTab('accounts')
 }
 
@@ -2039,7 +2041,7 @@ async function loadModalAccounts() {
     // ⚠️ **每个账号单独显示积分**（用户要求）。
     // 数据来自 `/admin/packages`（逐账号实时查上游），**不是** `a.credits`
     //（那个字段永远是 0，见本函数开头的说明）。
-    const cr = document.createElement('span'); cr.className = 'acct-credits'
+    const cr = document.createElement('span'); cr.className = 'acct-credits muted'
     // ⚠️ 先占位「查询中…」—— 积分是**异步补**的（见本函数开头说明）。
     // 不用「—」占位：那会让用户以为「查不到」，而其实只是**还没查到**。
     cr.textContent = '查询中…'
@@ -2105,22 +2107,25 @@ async function loadModalAccounts() {
       const p = byUid.get(uid)
       const total = p === undefined ? undefined : p.total
       const err = p === undefined ? undefined : p.error
+      // ⚠️ 三态用**同一个类名 + 修饰类**（`.acct-credits.ok/.bad/.muted`），
+      // 不用内联 `el.style.color` —— 用户要求「统一查询中的字体样式」，
+      // 内联样式会让颜色绕过主题变量（浅色模式下仍是深色主题的红色）。
+      const setState = (text, title, tone) => {
+        el.textContent = text
+        el.title = title
+        el.className = 'acct-credits' + (tone === '' ? '' : ' ' + tone)
+      }
       if (typeof total === 'number' && total > 0) {
-        el.textContent = total.toLocaleString('zh-CN') + ' 积分'
-        el.title = '该账号剩余积分（实时查上游）'
+        setState(total.toLocaleString('zh-CN') + ' 积分', '该账号剩余积分（实时查上游）', 'ok')
       } else if (typeof err === 'string' && err !== '') {
         // ⚠️ 查失败要说**原因**，不能只显示 `—` —— 否则用户以为「这家没额度」，
         // 而真实原因可能是「登录态过期」（该重新登录）或「上游不支持查余额」。
-        el.textContent = '查询失败'
-        el.title = err
-        el.style.color = 'var(--err)'
+        setState('查询失败', err, 'bad')
       } else if (p !== undefined && p.skipped === true) {
         // 后端用它标记「该供应商不支持查余额」—— 不该显示成「查询失败」
-        el.textContent = '不支持查余额'
-        el.title = typeof p.reason === 'string' ? p.reason : '该供应商不支持查余额'
+        setState('不支持查余额', typeof p.reason === 'string' ? p.reason : '该供应商不支持查余额', 'muted')
       } else {
-        el.textContent = '—'
-        el.title = '未查到积分（该账号可能在冷却，或上游未返回额度）'
+        setState('—', '未查到积分（该账号可能在冷却，或上游未返回额度）', 'muted')
       }
     }
   })()
@@ -2165,6 +2170,17 @@ async function loadModalModels() {
   const applySwitchVisual = (btn, disabled) => {
     btn.className = 'switch' + (disabled ? '' : ' on')
     btn.title = disabled ? '已关闭，点击打开' : '已打开，点击关闭'
+    // ## 🔴 必须**同时**更新所在行的 `off` 类（用户报「关闭后模型名没被划掉」）
+    //
+    // 划掉样式（`text-decoration: line-through`）挂在 `.model-row.off` 上，
+    // 而 `off` 类**只在渲染时**按 `m.disabled` 设过一次。
+    // 我上一轮做「就地更新」时只改了开关按钮的类，漏了行 ——
+    // 于是开关看起来关了、名字却还是正常的，必须关掉弹窗重开才生效。
+    //
+    // ⚠️ 这正是「就地更新」的固有风险：**一处数据对应多个 DOM 表现**，
+    //   漏一个就出现半新半旧的状态。故所有视觉更新都收在这一个函数里。
+    const row = btn.closest('.model-row')
+    if (row !== null) row.classList.toggle('off', disabled)
   }
   // 批量操作后按数组重刷**所有**已渲染的开关。
   // ⚠️ 用按钮上记的模型 id 反查，不依赖 DOM 顺序 —— 顺序一旦与数组错位，
@@ -2635,6 +2651,24 @@ async function startModalLogin(providerId, out) {
  * 就不会恢复 —— 下次打开供应商弹窗时，用户会看不到「账号/模型/添加账号」
  * 三个标签（而且刷新才恢复，极难归因）。
  */
+/**
+ * 弹窗开关时**锁/解锁背景滚动**（用户报「弹窗打开了背景还能滑动」）。
+ *
+ * ⚠️ 用 `body.modal-open`（CSS `overflow: hidden`）而不是在 body 上设
+ * `position: fixed`：后者在 iOS Safari 会把页面**滚回顶部**，
+ * 用户关掉弹窗后会丢掉原来的位置。
+ *
+ * ⚠️ 必须**集中判定**「还有没有别的弹窗开着」：本服务有两个覆盖层
+ *（供应商弹窗 `modal` 与信息弹窗 `info-modal`），info 可能叠在 modal 之上。
+ * 若各自无条件 `remove`，关掉上面那个会把下面那个的锁也解掉。
+ */
+function syncScrollLock() {
+  const main = $('modal')
+  const info = $('info-modal')
+  const anyOpen = (main !== null && !main.hidden) || (info !== null && !info.hidden)
+  document.body.classList.toggle('modal-open', anyOpen)
+}
+
 function closeModal() {
   $('modal').hidden = true
   // 恢复标签条（API Key 编辑时被隐藏）+ 回到「账号」页
@@ -2643,10 +2677,13 @@ function closeModal() {
   $('modal-accounts').hidden = false
   $('modal-models').hidden = true
   $('modal-add').hidden = true
+  syncScrollLock()
 }
 $('modal-close').onclick = closeModal
-$('info-close').onclick = () => { $('info-modal').hidden = true }
-$('info-modal').onclick = (e) => { if (e.target === $('info-modal')) $('info-modal').hidden = true }
+$('info-close').onclick = () => { $('info-modal').hidden = true; syncScrollLock() }
+$('info-modal').onclick = (e) => {
+  if (e.target === $('info-modal')) { $('info-modal').hidden = true; syncScrollLock() }
+}
 $('modal').onclick = (e) => { if (e.target === $('modal')) closeModal() }
 for (const b of document.querySelectorAll('.mtab')) b.onclick = () => switchModalTab(b.dataset.mtab)
 
@@ -2670,7 +2707,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return
   const info = $('info-modal')
   const main = $('modal')
-  if (info && !info.hidden) { info.hidden = true; return }
+  if (info && !info.hidden) { info.hidden = true; syncScrollLock(); return }
   // ⚠️ 走 closeModal()（不是直接 `hidden = true`）——它还要恢复标签条，
   // 否则 Esc 关闭 API Key 编辑后，供应商弹窗的标签页会一直失踪。
   if (main && !main.hidden) closeModal()

@@ -404,6 +404,16 @@ export function toProviderModels(models: readonly QoderFallbackModel[]): Provide
     // 错误的输出预算（与 `workbuddy.ts:97-99` 同款纪律）。
     maxOutput: 0,
     supportsImage: m.supportsImage === true,
+    // ## 🔴 必须带上 `priceFactor`（用户报「两个 qoder 的倍率不显示」）
+    //
+    // 静态目录表里**本来就有** `priceFactor`（如 `qfmodel` 是 `0`、
+    // `qmodel_38max` 是 `0.2`），但这里映射时**漏掉了它**
+    // ⇒ 面板倍率列恒空白。数据一直有，只是没传出去。
+    //
+    // ⚠️ 与 `isFree` 的关系：两者不冲突但语义不同 —— `isFree` = 不消耗额度，
+    // `priceFactor` = 相对计费系数。`0` 倍率必然免费，但免费不一定
+    // 只靠 `priceFactor` 表达（见面板的三态约定）。
+    ...(m.priceFactor === undefined ? {} : { priceFactor: m.priceFactor }),
     isFree: m.isFree === true,
   }))
 }

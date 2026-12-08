@@ -657,6 +657,18 @@ html[data-theme='light'] .trend-track { background: #e8ebf0; }
 }
 .modal[hidden] { display: none !important; }
 /*
+ * ## 🔴 弹窗打开时**锁住背景滚动**（用户报「点开弹窗背景还能滑动」）
+ *
+ * 弹窗是 `position: fixed` 覆盖层，但 `<body>` 仍然可滚 ——
+ * 手机上滑弹窗会带动后面的列表，既难看又容易误触。
+ *
+ * ⚠️ 用 `overflow: hidden` 而不是 `position: fixed` 在 body 上：
+ * 后者在 iOS 上会把页面滚回顶部（用户会丢掉当前位置）。
+ * ⚠️ 这条规则由 JS 在开/关弹窗时加/移除 `modal-open` 类控制
+ *（见 `openProviderModal` / `closeModal`）。
+ */
+body.modal-open { overflow: hidden; }
+/*
  * 弹窗（主弹窗与二级弹窗共用）。
  *
  * ⚠️ 圆角与阴影**与 `.panel` / `.kpi` 同一套**（16px + 柔和阴影）——
@@ -751,7 +763,20 @@ html[data-theme='light'] textarea,
 html[data-theme='light'] button.ghost { background: #ffffff; }
 html[data-theme='light'] .out { background: #f8f9fb; }
 html[data-theme='light'] .bar-track { background: #e8ebf0; }
+/*
+ * ## 🔴 浅色模式：必须**同时**覆盖 `.switch.on`（用户报「启用按钮都是白色的」）
+ *
+ * 原规则只有 `html[data-theme='light'] .switch { background: #e8ebf0 }`。
+ * 它的选择器权重与 `.switch.on`（0,2,0）相同、而**位置在文件更后面**，
+ * 于是浅色模式下 `.switch.on` 的绿色背景被覆盖成灰白 ⇒
+ * 「已启用」和「未启用」看起来一样（都是白底）。
+ *
+ * ⇒ 显式补上 `.on` 与 `::after` 的浅色值，两者不能被基础规则压掉。
+ */
 html[data-theme='light'] .switch { background: #e8ebf0; }
+html[data-theme='light'] .switch::after { background: #98a2b3; }
+html[data-theme='light'] .switch.on { background: #1e8a52; border-color: #1e8a52; }
+html[data-theme='light'] .switch.on::after { background: #fff; left: 20px; }
 html[data-theme='light'] .tag.ok { border-color: #86c79a; background: #e7f5ec; }
 html[data-theme='light'] .tag.warn { border-color: #e0b878; }
 html[data-theme='light'] .tag.err { border-color: #f0a0a0; }
@@ -943,6 +968,10 @@ html[data-theme='light'] .prov-card .prov-credits { background: #e7f5ec; border-
   html:not([data-theme]) .bar-track,
   html:not([data-theme]) .trend-track,
   html:not([data-theme]) .switch { background: #e8ebf0; }
+  /* ⚠️ 与显式浅色同一问题：`.on` 必须一起覆盖（见上方说明） */
+  html:not([data-theme]) .switch::after { background: #98a2b3; }
+  html:not([data-theme]) .switch.on { background: #1e8a52; border-color: #1e8a52; }
+  html:not([data-theme]) .switch.on::after { background: #fff; left: 20px; }
   html:not([data-theme]) .credits-pill,
   html:not([data-theme]) .prov-credits { background: #e7f5ec; border-color: #86c79a; }
   /* ⚠️ 免费徽章：与 `html[data-theme='light'] .tag.ok` **成对** ——
@@ -1298,6 +1327,22 @@ html[data-theme='light'] button.prov-sw { background: #ffffff; }
 
 /* ⚠️ 手机断点：账号卡片元素变多（积分 + 停用 + 删除），
    让积分单独占一行，否则会把 uid/昵称挤成一条竖线。 */
+/*
+ * ## 账号卡片里的积分文案（用户要求「统一查询中的字体样式」）
+ *
+ * ⚠️ 这个元素此前**完全没有基础样式**（只在手机断点里有一条 `flex-basis`）
+ * ⇒ 它会用浏览器默认的 16px + 黑色，与卡片里其它 12px 的元信息明显不是一套。
+ *
+ * 三态共用同一套字体，只换颜色：查询中（暗）、成功（正常）、失败（红）。
+ */
+.acct-credits {
+  font-size: 12px; line-height: 1.4; color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+.acct-credits.ok { color: var(--text); }
+.acct-credits.bad { color: var(--err); }
+.acct-credits.muted { color: var(--dim); }
+
 @media (max-width: 720px) {
   .card .acct-credits { flex-basis: 100%; }
   /* ⚠️ 用量「按小时」在窄屏要收窄：三列（78+132+78=288px）+ 轨道

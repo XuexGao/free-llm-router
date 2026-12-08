@@ -904,7 +904,17 @@ test('⚠️ 每个账号卡片必须单独显示积分，且**不得阻塞账�
   // ⑤ 三种终态都要有：有额度 / 查询失败（带原因）/ 不支持查余额
   assert.ok(/查询失败/.test(js), '查询失败要显示（不是静默 0）')
   assert.ok(/不支持查余额/.test(js), '后端标 skipped 时应显示「不支持查余额」而非「查询失败」')
-  assert.ok(js.includes("el.textContent = '—'"), '未查到应显示破折号而非 0')
+  // ⚠️ 2026-12-08：三态文案改由 `setState(text, title, tone)` 统一设置
+  //（用户要求「统一查询中的字体样式」），故不再有裸的 `el.textContent = '—'`。
+  // 断言跟着挪到「setState 的第一个实参」上。
+  assert.ok(/setState\('—'/.test(js), '未查到应显示破折号而非 0')
+  // ⚠️ 三态必须走**类名**而不是内联 style；内联颜色会绕过主题变量，
+  // 浅色模式下仍是深色主题的红/灰。
+  assert.ok(!/el\.style\.color/.test(js),
+    '🔴 不得用内联 el.style.color（会绕过主题变量，浅色模式下颜色不对）')
+  for (const tone of ["'ok'", "'bad'", "'muted'"]) {
+    assert.ok(js.includes(tone), `⚠️ 三态应有 ${tone} 修饰类`)
+  }
 })
 
 test('🔴 供应商关闭必须真的关掉（服务端状态 + 双向拦截）', () => {
@@ -2429,4 +2439,92 @@ test('🔴 图标：两个页面都有 <link>，且与 FAVICON_DATA_URI 逐字�
   for (const csp of [CSP, CSP_LOGIN]) {
     assert.ok(/img-src[^;]*\bdata:/.test(csp), '⚠️ CSP 的 img-src 必须允许 data:')
   }
+})
+
+// ═══════════ 界面修复（2026-12-08，用户逐条报障） ═══════════
+
+test('🔴 浅色模式必须同时覆盖 `.switch.on`（否则「已启用」看起来是白的）', () => {
+  // 用户原话：「管理供应商弹窗中的启用按钮都是白色的，看不见」。
+  //
+  // 根因：`html[data-theme='light'] .switch { background: #e8ebf0 }` 的
+  // **选择器权重与 `.switch.on` 相同**，但位置在文件更后面 ⇒ 覆盖掉了
+  // `.on` 的绿色背景 ⇒ 已启用/未启用看起来一样（都是白底）。
+  //
+  // ⚠️ 这类缺陷的特点是「功能正常、只是看不出状态」—— 点一下仍然生效，
+  // 所以用户会以为「按钮坏了」，而实际是视觉层被压掉。
+  const css = panelAsset('/panel/style.css')?.body ?? ''
+  // ⚠️ 必须用**带规则的**正则，不能只 `includes(选择器名)` ——
+  // 那样「auto 那处恰好也含同一串」时断言会假通过（我第一版就这样，
+  // 反向验证把显式 light 的规则删掉，测试仍全绿）。
+  for (const sel of [
+    "html\\[data-theme='light'\\] \\.switch\\.on \\{",
+    "html\\[data-theme='light'\\] \\.switch\\.on::after \\{",
+    "html\\[data-theme='light'\\] \\.switch::after \\{",
+  ]) {
+    assert.ok(new RegExp(sel).test(css), `⚠️ 浅色模式必须覆盖该规则（否则开关状态不可辨）：${sel}`)
+  }
+  // ⚠️ 「跟随系统」那套浅色是**另一处独立规则**，必须一起补齐 ——
+  // 只写一处会在 auto 模式下漏掉（本项目记录过同型缺陷）。
+  assert.ok(/html:not\(\[data-theme\]\) \.switch\.on \{/.test(css),
+    '⚠️ 跟随系统（auto）的浅色也要覆盖 .switch.on')
+  assert.ok(/html:not\(\[data-theme\]\) \.switch\.on::after/.test(css),
+    '⚠️ auto 模式还要覆盖 ::after（滑块的白色圆点）')
+})
+
+test('🔴 弹窗打开时必须锁住背景滚动', () => {
+  // 用户原话：「所有的弹窗即使点开了背景也能滑动」。
+  const css = panelAsset('/panel/style.css')?.body ?? ''
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+
+  assert.ok(/body\.modal-open\s*\{\s*overflow:\s*hidden/.test(css),
+    '⚠️ 应有 body.modal-open { overflow: hidden }')
+  // ⚠️ 不能用 `position: fixed` 锁 body：iOS 上会把页面滚回顶部，
+  // 用户关掉弹窗后会丢掉原来的位置。
+  assert.ok(!/body\.modal-open\s*\{[^}]*position:\s*fixed/.test(css),
+    '🔴 不得用 position:fixed 锁 body（iOS 会滚回顶部）')
+
+  assert.ok(/function syncScrollLock/.test(js), '应有集中的锁判定函数')
+  // ⚠️ 必须集中判定「还有没有别的弹窗开着」：本服务有两个覆盖层，
+  // 各自无条件 remove 会在关掉上层时把下层的锁也解掉。
+  assert.ok(/anyOpen/.test(js), '⚠️ 锁判定必须看「是否还有任一弹窗打开」')
+  // 三处开关点都要调
+  const calls = (js.match(/syncScrollLock\(\)/g) ?? []).length
+  assert.ok(calls >= 5, `应有 ≥5 处调用（打开×2 / 关闭×3），实得 ${calls}`)
+})
+
+test('🔴 模型开关切换后必须**就地**把行也划掉（不能只改按钮）', () => {
+  // 用户原话：「关闭之后模型名称还是没有被划掉，要关闭窗口重新打开才行」。
+  //
+  // 根因：划掉样式挂在 `.model-row.off` 上，而 `off` 类**只在渲染时**设过一次。
+  // 上一轮做「就地更新」时只改了开关按钮的 class，漏了父行 ——
+  // 于是开关看起来关了、名字却正常，必须重开弹窗才生效。
+  //
+  // ⚠️ 这是「就地更新」的固有风险：**一处数据对应多个 DOM 表现**，漏一个就
+  // 出现半新半旧的状态。故所有视觉更新必须收在同一个函数里。
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+  const i = js.indexOf('const applySwitchVisual')
+  assert.ok(i > 0, '应有 applySwitchVisual')
+  const block = js.slice(i, i + 1400)
+  assert.ok(/closest\('\.model-row'\)/.test(block),
+    '🔴 必须找到所在行并同步 off 类（否则名字不会划掉）')
+  assert.ok(/classList\.toggle\('off'/.test(block),
+    '🔴 必须就地 toggle 行的 off 类')
+})
+
+test('⚠️ 账号积分的三态必须用类名而不是内联颜色', () => {
+  // 用户要求「统一一下供应商账号下查询中的字体样式」。
+  //
+  // 原实现：`.acct-credits` **完全没有基础样式**（只在手机断点里有一条
+  // flex-basis），于是它用浏览器默认 16px 黑字，与卡片里 12px 的元信息不是一套；
+  // 而「查询失败」又用内联 `el.style.color = 'var(--err)'`，浅色模式下会
+  // 保持深色主题的红色。
+  const css = panelAsset('/panel/style.css')?.body ?? ''
+  assert.ok(/\.acct-credits\s*\{[^}]*font-size:\s*12px/.test(css),
+    '⚠️ .acct-credits 必须有基础字号（否则用浏览器默认 16px，与卡片不一致）')
+  for (const tone of ['ok', 'bad', 'muted']) {
+    assert.ok(new RegExp(`\\.acct-credits\\.${tone}\\s*\\{`).test(css),
+      `⚠️ 应有 .acct-credits.${tone} 修饰类`)
+  }
+  assert.ok(/\.acct-credits\.bad\s*\{[^}]*var\(--err\)/.test(css),
+    '⚠️ 失败态应走主题变量 --err（不自写颜色）')
 })
