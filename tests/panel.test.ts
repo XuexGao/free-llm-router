@@ -2471,6 +2471,40 @@ test('🔴 浅色模式必须同时覆盖 `.switch.on`（否则「已启用」�
     '⚠️ auto 模式还要覆盖 ::after（滑块的白色圆点）')
 })
 
+test('🔴 浅色模式下「启用」按钮（.prov-sw.is-off）不得白底白字', () => {
+  // ## 用户**两次**报障：「这个浅色模式开关还是看不到啊，还是白色的」
+  //
+  // ⚠️ 我第一次改错了元素 —— 修的是 `.switch`（模型管理里的开关），
+  // 而用户说的是**供应商管理弹窗**里那个，它是 `.prov-sw` **文字按钮**
+  //（`sw.textContent = off ? '启用' : '关闭'`），根本不是 `.switch`。
+  //
+  // 真凶：`html[data-theme='light'] button.prov-sw { background: #ffffff }`
+  // 把「已关闭」态（`.is-off`，本应是**强调色实心**）的背景覆盖成白色，
+  // 而 `.is-off` 的文字是 `color: #fff` ⇒ **白底白字，完全不可见**。
+  //
+  // ⚠️ 权重刚好压过去：`html[data-theme='light'] button.prov-sw` 与
+  // `button.prov-sw.is-off` **权重相同**（都是 0,2,1），后写的赢。
+  //
+  // ⇒ 教训：**按 class 名猜元素不如先看渲染它的那段 JS**。
+  const css = panelAsset('/panel/style.css')?.body ?? ''
+  // ① 浅色下必须**显式**给 `.is-off` 保留强调色
+  assert.ok(
+    /html\[data-theme='light'\] button\.prov-sw\.is-off\s*\{[^}]*background:\s*var\(--accent\)/.test(css),
+    '🔴 浅色模式必须显式保留 .is-off 的强调色（否则白底白字不可见）',
+  )
+  // ② hover 态也要保留（否则悬停时又变回白的）
+  assert.ok(
+    /html\[data-theme='light'\] button\.prov-sw\.is-off:hover\s*\{[^}]*background:\s*var\(--accent\)/.test(css),
+    '⚠️ 浅色 hover 也要保留强调色',
+  )
+  // ③ 反向：不能只写「白底」而不管 is-off
+  //    （这正是原缺陷的形态：只覆盖了基础类）
+  const lightBlock = css.slice(css.indexOf("html[data-theme='light'] button.prov-sw"))
+  const firstRule = lightBlock.slice(0, lightBlock.indexOf('}'))
+  assert.ok(!/background:\s*#fff/.test(firstRule) || lightBlock.includes('.is-off'),
+    '⚠️ 白底规则之后必须跟 is-off 覆盖')
+})
+
 test('🔴 弹窗打开时必须锁住背景滚动', () => {
   // 用户原话：「所有的弹窗即使点开了背景也能滑动」。
   const css = panelAsset('/panel/style.css')?.body ?? ''

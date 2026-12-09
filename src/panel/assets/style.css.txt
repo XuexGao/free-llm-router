@@ -1272,7 +1272,33 @@ button.prov-sw.is-off {
  * （没有底色可提亮），故给已启用态一个明确的悬停回馈。 */
 button.prov-sw:hover { background: var(--panel2); }
 button.prov-sw.is-off:hover { background: var(--accent); filter: brightness(1.12); }
+/*
+ * ## 🔴 浅色模式：「启用」按钮变成白底白字，完全看不见（用户两次报障）
+ *
+ * 原规则是 `html[data-theme='light'] button.prov-sw { background: #ffffff }`。
+ *
+ * ⚠️ **它把「已关闭」态的蓝色实心背景覆盖成白色**，而 `.is-off` 的文字是
+ * `color: #fff` ⇒ **白底 + 白字 = 不可见**。用户看到的就是
+ * 「启用按钮是白色的、看不见」。
+ *
+ * ⚠️ 为什么权重刚好压过去：`html[data-theme='light'] button.prov-sw`
+ * 与 `button.prov-sw.is-off` **权重相同**（都是 0,2,1），而前者位置更靠后
+ * ⇒ 后写的赢。
+ *
+ * ⚠️ 我上次修的是 `.switch`（模型管理里的开关），**改错了元素** ——
+ * 供应商管理弹窗里那个是 `.prov-sw` **文字按钮**，不是 `.switch`。
+ * 教训：按 class 名猜元素不如先看渲染它的那段 JS。
+ *
+ * ⇒ 浅色下**只给「未关闭」态白底**（它是描边按钮，白底合理）；
+ *   「已关闭」（显示「启用」、蓝底实心）必须保留强调色 —— 那是**推荐动作**。
+ */
 html[data-theme='light'] button.prov-sw { background: #ffffff; }
+html[data-theme='light'] button.prov-sw.is-off {
+  background: var(--accent); border-color: var(--accent); color: #fff;
+}
+html[data-theme='light'] button.prov-sw.is-off:hover {
+  background: var(--accent); filter: brightness(1.08);
+}
 
 /*
  * 拖动排序手柄。
