@@ -2479,6 +2479,83 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
   }
 
+  // ── 登录：**API 密钥表单**（OpenCode Zen） ──
+  //
+  // ## 为什么单独一个端点，而不塞进 `/admin/providers/login/start`
+  //
+  // 那条路是「发起 → 拿 state → 轮询会话」的异步流程，而这里是**同步完成**的
+  // （表单提交即落盘）。塞进去会让「发起登录」有两种返回形状，面板必须靠
+  // 猜测来分派 —— 本项目已经因为「同一个概念两处判据不同」踩过坑（AGENTS.md §9.1e）。
+  //
+  // ## 安全与纪律
+  //
+  // - 本端点在下方的**鉴权之后**（与其它 `/admin/*` 一样，必须带管理密钥）；
+  // - API 密钥**绝不回显**、**绝不进日志**（落盘由 `persistProviderCredential`
+  //   走 AES-GCM 加密）；
+  // - ⚠️ 保存前**先校验**：拿 key 打一次只读的 `GET /zen/v1/models`。
+  //   实测该端点对无效 key 回 401（不带 Authorization 反而 200），
+  //   故「带 key 仍 200」才是真的可用。校验失败**不落盘** ——
+  //   否则用户会看到「登录成功」然后在第一次调用时才发现 key 填错了。
+  if (path === '/admin/providers/login/api-key' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      provider?: string; apiKey?: string; nickname?: string; realm?: string
+    }
+    const providerId = typeof body.provider === 'string' ? body.provider : ''
+    if (providerId !== 'opencode') {
+      return jsonError(400, `供应商「${providerId}」不支持 API 密钥表单登录`, 'login_unsupported')
+    }
+    const nickname = typeof body.nickname === 'string' ? body.nickname.trim() : ''
+    const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+    if (nickname === '') {
+      return jsonError(400, '请填写自定义名称（用于在账号列表里区分不同的 API 密钥）', 'missing_nickname')
+    }
+    if (nickname.length > 40) {
+      return jsonError(400, '自定义名称太长了（最多 40 个字符）', 'nickname_too_long')
+    }
+    if (apiKey === '') {
+      return jsonError(400, '请填写 API 密钥（形如 `sk-…`，或匿名通道的 `public`）', 'missing_api_key')
+    }
+
+    const { credentialFromApiKeyLogin, verifyApiKey } = await import('./providers/opencode.js')
+    let credential: ProviderCredential
+    try {
+      // ⚠️ 先构造凭据（它会做形状校验），再校验 key。
+      // 顺序不能反：形状不对的输入应该在**打上游之前**就被拒掉。
+      credential = credentialFromApiKeyLogin(apiKey, nickname)
+    } catch (error) {
+      return jsonError(
+        400,
+        error instanceof Error ? error.message : String(error),
+        'invalid_api_key',
+      )
+    }
+
+    try {
+      // 校验是一次只读请求，与分片无关；分片只影响落盘位置（OpenCode 恒为 cn）。
+      await verifyApiKey(apiKey, AbortSignal.timeout(15_000))
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const status = error instanceof ProviderError && error.httpStatus === 401 ? 401 : 502
+      return jsonError(status, `校验失败，未保存：${message}`, 'api_key_verification_failed')
+    }
+
+    const realm = body.realm === 'global' ? 'global' : 'cn'
+    const withRealm: ProviderCredential = {
+      ...credential,
+      extras: { ...credential.extras, realm },
+    }
+    const result = await persistProviderCredential(env, withRealm, Date.now())
+    // ⚠️ 用户**亲手输入**的名称是权威值：同一个 key 重新登录并改名时，
+    // `createAccount` 的 `nicknameWorthUpdating` 是保守判据（只补空/uuid），
+    // 不会覆盖一个「看起来像样」的旧名字 ⇒ 必须在这里显式 setNickname。
+    const storageUid = typeof result['uid'] === 'string' ? result['uid'] : ''
+    if (storageUid !== '') {
+      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+      await pool.setNickname(storageUid, nickname, Date.now()).catch(() => {})
+    }
+    return json({ ...result, nickname })
+  }
+
   // ── 轮询供应商登录结果 ──
   // ── 登录：**手动提交回调链接**（手机 / 另一台电脑完成授权的兜底路径） ──
   //

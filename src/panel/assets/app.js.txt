@@ -1581,6 +1581,8 @@ const LOGIN_KIND_LABEL = {
   loomy: '短信验证码登录', cline: '用户码登录', minimax: '用户码登录', minimaxintl: '用户码登录',
   trae: '浏览器登录', lobsterai: '浏览器登录', gemini: '浏览器登录', raccoon: '浏览器登录',
   codearts: '浏览器登录',
+  // OpenCode Zen 上游没有 OAuth / 设备码，本服务提供「自定义名称 + API 密钥」表单
+  opencode: 'API 密钥登录',
 }
 
 /** 缓存的供应商目录（弹窗要用）。 */
@@ -2598,11 +2600,74 @@ async function renderLoomySmsForm(out) {
   }
 }
 
+/** 弹窗「添加账号」页：OpenCode Zen 的「API 密钥登录」表单。 */
+function startOpencodeKeyLogin(out) {
+  clear(out)
+  const tip = document.createElement('div')
+  tip.className = 'hint'
+  tip.textContent = '填写自定义名称和 OpenCode Zen 的 API 密钥即可登录。'
+  out.appendChild(tip)
+
+  const hint = document.createElement('div')
+  hint.className = 'hint'
+  hint.textContent = '密钥在 https://opencode.ai/auth 获取（形如 sk-…）；'
+    + '匿名免费通道可直接填 public（仅免费模型可用）。'
+  out.appendChild(hint)
+
+  const nameRow = document.createElement('div'); nameRow.className = 'row'
+  const nickname = document.createElement('input')
+  nickname.type = 'text'
+  nickname.placeholder = '自定义名称（必填）'
+  nickname.maxLength = 40
+  nickname.setAttribute('aria-label', '自定义名称')
+  nameRow.appendChild(nickname)
+  out.appendChild(nameRow)
+
+  const keyRow = document.createElement('div'); keyRow.className = 'row'
+  const apiKey = document.createElement('input')
+  apiKey.type = 'password'
+  // ⚠️ 关闭浏览器的密码管理器自动填充：这里要的是 API key，不是网站密码。
+  apiKey.autocomplete = 'off'
+  apiKey.placeholder = 'API 密钥（sk-… 或 public）'
+  apiKey.setAttribute('aria-label', 'API 密钥')
+  keyRow.appendChild(apiKey)
+  const submit = document.createElement('button'); submit.textContent = '登录'
+  keyRow.appendChild(submit)
+  out.appendChild(keyRow)
+
+  const status = document.createElement('div'); status.className = 'hint'
+  out.appendChild(status)
+
+  submit.onclick = async () => {
+    const name = nickname.value.trim()
+    const key = apiKey.value.trim()
+    if (name === '') { status.textContent = '请填写自定义名称。'; nickname.focus(); return }
+    if (key === '') { status.textContent = '请填写 API 密钥。'; apiKey.focus(); return }
+    submit.disabled = true
+    status.textContent = '校验并保存中…'
+    const r = await api('/admin/providers/login/api-key', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'opencode', nickname: name, apiKey: key, realm: 'cn' }),
+    })
+    if (r.ok) {
+      status.textContent = '登录成功：' + (r.body.nickname || r.body.uid)
+      nickname.disabled = true; apiKey.disabled = true
+      submit.disabled = true
+      loadModalAccounts(); loadAccounts(); loadPool()
+      return
+    }
+    // ⚠️ 失败时**不要清空输入**：用户改一个字符就能重试，清空只会让人重打一遍。
+    status.textContent = (r.body && r.body.error && r.body.error.message) || '登录失败'
+    submit.disabled = false
+  }
+}
+
 async function startModalLogin(providerId, out) {
   if (modalLoginTimer) clearInterval(modalLoginTimer)
-  // ⚠️ loomy 是**短信**流程（需用户输入），与「设备码/扫码 + 轮询」完全不同，
-  // 故在这里就分派走，不进入下面的轮询逻辑。
+  // ⚠️ loomy 是**短信**流程、opencode 是**API 密钥表单**流程 —— 都需要用户输入，
+  // 与「设备码/扫码 + 轮询」完全不同，故在这里就分派走，不进入下面的轮询逻辑。
   if (providerId === 'loomy') { await startLoomySmsLogin(out); return }
+  if (providerId === 'opencode') { startOpencodeKeyLogin(out); return }
   const endpoint = providerId === 'buddy' ? '/admin/login/start' : '/admin/providers/login/start'
   const res = await api(endpoint, {
     method: 'POST', headers: { 'content-type': 'application/json' },

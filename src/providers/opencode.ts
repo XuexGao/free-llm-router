@@ -3,11 +3,13 @@
  *
  * ## 本供应商的特殊之处（与其它家都不同）
  *
- * 1. **没有任何登录流程**：用户自己粘一个 API key（`sk-…`）；
+ * 1. **上游没有 OAuth / 设备码流程**：账号身份就是用户自己的 API key（`sk-…`）；
  *    匿名通道的凭据是**字面量字符串 `'public'`**
  *    （`deepseek-harness-codearts/src/opencode-product.ts:60-62`：
- *    官方 CLI 在没有 key 时自己就用它）。故 `capabilities.login = false`，
- *    且 `loginBlockedReason` 要写清**去哪拿 key**而不是「不支持」。
+ *    官方 CLI 在没有 key 时自己就用它）。
+ *    ⇒ 本服务在面板里提供**「自定义名称 + API 密钥」表单登录**
+ *    （`capabilities.login = true`、`loginKind = 'api-key'`），
+ *    保存前会先拿 key 打一次只读模型目录 — 无效 key 当场拒绝，不落盘。
  * 2. **没有余额/签到端点**：参考实现只实现了 chat 与模型目录
  *    （`src/opencode-adapter.ts` 无 balance/checkin 分支），故两项都声明 `false`。
  * 3. **免费通道有「形状门禁」**（见 {@link ensureFreeLaneShape}）——
@@ -488,6 +490,75 @@ export function parseCredential(input: unknown): ProviderCredential {
 }
 
 /**
+ * 用「自定义名称 + API 密钥」构造一份 OpenCode 凭据（面板登录表单用）。
+ *
+ * ## ⚠️ 为什么单独包一层，而不是让调用方自己拼 `{api_key, nickname}`
+ *
+ * `parseCredential` 对**匿名通道**（`public`）会把昵称写死成
+ * `'OpenCode 匿名通道'` —— 那是自动识别路径的合理默认值，但用户在登录表单里
+ * **亲手输入了名称**，那个名称必须优先（同一份 key 在账号列表里要能区分）。
+ * 这里统一覆盖，避免调用方各写一遍、行为漂移。
+ */
+export function credentialFromApiKeyLogin(apiKey: string, nickname: string): ProviderCredential {
+  const trimmedNickname = nickname.trim()
+  if (trimmedNickname === '') {
+    throw new ProviderError({
+      provider: 'opencode',
+      message: '请填写自定义名称（用于在账号列表里区分不同的 API 密钥）',
+    })
+  }
+  const credential = parseCredential({ api_key: apiKey.trim() })
+  return { ...credential, nickname: trimmedNickname }
+}
+
+/**
+ * 校验用户填写的 API 密钥是否真的可用（**只读**，零配额）。
+ *
+ * ## 实测依据（2026-12-09）
+ *
+ * `GET https://opencode.ai/zen/v1/models` 的安全行为：
+ * - **不带** `Authorization` → 200（目录是公开的）；
+ * - 带**无效** key → **401 `{"error":{"type":"authentication_error","message":"Invalid credential"}}`**；
+ * - 带有效 key / 匿名 `public` → 200。
+ *
+ * ⇒ 只有「带 key 仍 200」才算校验通过。若将来上游改成匿名也 401，
+ * 这条判据仍然成立（有效 key 必然 200）；反之若改成不校验 key，
+ * 那也只是**校验变宽松**，不会误拒合法密钥。
+ *
+ * @throws {ProviderError} 401（key 无效）或其它非 2xx（上游故障）时抛出；
+ *         调用方据此决定「不保存并报错」。
+ */
+export async function verifyApiKey(
+  apiKey: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<void> {
+  const res = await fetcher(`${OPENCODE.baseUrl}/v1/models`, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      accept: 'application/json',
+      'user-agent': OPENCODE.defaultUserAgent,
+    },
+    signal,
+  })
+  if (res.ok) {
+    // ⚠️ 必须消费/取消 body，否则 Workers 会报「response body not consumed」
+    if (res.body !== null) await res.body.cancel().catch(() => {})
+    return
+  }
+  const text = await res.text().catch(() => '')
+  const snippet = text.trim().slice(0, 200)
+  throw new ProviderError({
+    provider: 'opencode',
+    message: res.status === 401
+      ? `API 密钥无效（上游返回 401${snippet === '' ? '' : `：${snippet}`}）`
+      : `校验 API 密钥失败：上游返回 HTTP ${res.status}${snippet === '' ? '' : `（${snippet}）`}`,
+    httpStatus: res.status,
+  })
+}
+
+/**
  * 稳定指纹（**非密码学**，仅用于去重展示）。
  *
  * 用 FNV-1a 64 位跑两遍（不同 offset basis）拼成 32 位 hex，避免单次
@@ -842,20 +913,21 @@ export const opencodeProvider: Provider = {
   name: 'OpenCode Zen',
   capabilities: {
     /**
-     * ❌ **没有登录流程**（不是「登录不可移植」，而是**上游本就没有**）。
+     * ✅ **API 密钥表单登录**（上游没有 OAuth / 设备码，但本服务提供表单入口）。
      *
      * 依据：`deepseek-harness-codearts/src/opencode-auth.ts` 全文只有
      * 「身份槽组装」，没有任何 OAuth / 设备码 / 本地回调；
-     * 凭据就是用户粘的 API key（`src/opencode.ts:42-50` 的 `OpencodeCredential`）。
+     * 凭据就是用户自己的 API key（`src/opencode.ts:42-50` 的 `OpencodeCredential`）。
      * 官方 CLI 在无 key 时用字面量 `'public'` 走匿名通道
      * （`src/opencode-product.ts:60-62`）。
+     *
+     * ⇒ 面板点「发起登录」后填「自定义名称 + API 密钥」；保存前用只读的
+     * `GET /zen/v1/models` 校验 key（无效 key 会回 401），不会把错 key 存进账号池。
+     * 匿名通道仍可填 `public`（仅免费模型可用，且按出口 IP 限额 —— Workers 上
+     * 所有匿名账号共享 Cloudflare 的出口 IP 段，无法通过多开匿名账号扩容）。
      */
-    login: false,
-    loginBlockedReason: 'OpenCode Zen 没有登录流程（无 OAuth / 设备码）—— 请到 '
-      + 'https://opencode.ai/auth 登录后复制 Zen 的 API key（形如 `sk-…`）粘贴导入；'
-      + '若要使用**匿名免费通道**，请显式导入 {"api_key":"public"}（仅免费模型可用，'
-      + '且按出口 IP 限额 —— Workers 上所有匿名账号共享 Cloudflare 的出口 IP 段，'
-      + '无法通过多开匿名账号扩容）',
+    login: true,
+    loginKind: 'api-key',
     listModels: true,
     chat: true,
     /**

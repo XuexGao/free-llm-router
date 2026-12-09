@@ -1220,8 +1220,6 @@ test('🔴 每家 provider 都必须有 matchesShape（否则自动识别永远�
     // 两站凭据逐字段相同，无法靠形状区分 ⇒ 只接受显式声明。
     'qodercn',
     'minimaxintl',
-    // 本来就只支持「粘贴 API Key」，不参与对象形态的自动识别。
-    'opencode',
     // ⚠️ 它是**兜底**（见 `buddy.ts:183-185` 与 `providers/index.ts` 的
     // `parseCredentialAnywhere`）：形态最宽松（只要 accessToken+uid），
     // 声明的判别式反而会**抢走别家的凭据**。它由排序机制保证「最后试」，

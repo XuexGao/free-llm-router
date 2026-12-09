@@ -63,8 +63,16 @@ export interface ProviderCredential {
  * 后者至少是**可解释**的（AGENTS.md §7.2「失败必须显式」）。
  */
 export interface ProviderCapabilities {
-  /** 能否在 Workers 里完成设备码/轮询式登录（false ⇒ 只能导入凭据）。 */
+  /** 能否从本服务完成登录（设备码 / 扫码 / 短信 / API 密钥表单等）。 */
   login: boolean
+  /**
+   * 登录入口的形态（仅当 `login: true` 时有意义）。
+   *
+   * - 缺省：常规「发起登录 → 等待/轮询」流程；
+   * - `'api-key'`：面板内填「自定义名称 + API 密钥」后**同步完成**，
+   *   不存在轮询会话（OpenCode Zen 用这个）。
+   */
+  loginKind?: 'api-key'
   /** 能否列出模型目录。 */
   listModels: boolean
   /** 能否流式对话。 */
