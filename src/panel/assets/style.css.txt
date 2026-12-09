@@ -1259,6 +1259,28 @@ main > * { min-width: 0; }
  *
  * ⚠️ 仍然是 `ghost`/`danger` 按钮（沿用项目既有体系），这里只做覆盖。
  */
+/*
+ * 「粘贴凭据导入」折叠块（用户要求：默认收起，入口保留）。
+ *
+ * ⚠️ 用原生 `<details>` 而不是自己写 JS 展开：
+ * - 零 JS、天然可访问（读屏会念「可展开」）；
+ * - 键盘（Enter/Space）与移动端点按都内置支持；
+ * - 状态由浏览器维护，不需要额外代码同步 aria-expanded。
+ *
+ * ⚠️ `summary` 的**默认三角标记**要保留（那是「可以点开」的唯一视觉线索）——
+ * 去掉它用户会以为这只是个小标题。
+ */
+.import-fold { margin-top: 14px; }
+.import-fold > summary {
+  cursor: pointer; font-size: 13px; font-weight: 600; color: var(--dim);
+  padding: 4px 0; user-select: none;
+}
+.import-fold > summary:hover { color: var(--text); }
+.import-fold > .hint { margin: 2px 0 8px; }
+.import-fold > textarea { width: 100%; box-sizing: border-box; }
+.import-fold > button { margin-top: 8px; }
+
+
 button.prov-sw {
   flex: none;
   background: transparent; border: 1px solid var(--line); color: var(--err);

@@ -2562,3 +2562,36 @@ test('⚠️ 账号积分的三态必须用类名而不是内联颜色', () => {
   assert.ok(/\.acct-credits\.bad\s*\{[^}]*var\(--err\)/.test(css),
     '⚠️ 失败态应走主题变量 --err（不自写颜色）')
 })
+
+test('🔴 「粘贴凭据导入」界面必须**全部隐藏**，但代码完整保留', () => {
+  // 用户要求：「直接全部隐藏啊，只保留代码功能」。
+  //
+  // ## 为什么隐藏
+  //
+  // 现在 15 家全都能从本服务发起登录，那块常驻的 textarea + 导入按钮
+  // 把弹窗撑得很长，还让人以为「必须手动粘贴才能加账号」。
+  //
+  // ## ⚠️ 为什么代码一行不删（这是本条测试的核心）
+  //
+  // 粘贴导入是登录走不通时的**唯一后路**（上游改接口、回调失效、
+  // 拿到别人导出的凭据文件等）。删代码 = 堵死后路；隐藏 UI = 随时可恢复。
+  //
+  // ⚠️ 也**不能**用 `display: none` 隐藏：元素仍占位、仍被读屏念到，
+  // 而且「看不见但 Tab 能聚焦」会非常困惑。**不挂载**最干净。
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+
+  // ① 不得把 importBox 挂到页面（含被注释掉的形式 —— 剥注释后应为 0 处）
+  assert.ok(!/box\.appendChild\(importBox\)/.test(js),
+    '🔴 不得把「粘贴凭据导入」挂到页面上（用户要求全部隐藏）')
+
+  // ② 但**功能必须完整保留**：DOM 构建、事件绑定、接口调用一个不能少
+  assert.ok(/importBox\.appendChild\(ta\)/.test(js), '⚠️ textarea 构建必须保留')
+  assert.ok(/importBox\.appendChild\(imp\)/.test(js), '⚠️ 导入按钮构建必须保留')
+  assert.ok(/ta\.id = 'modal-import-body'/.test(js), '⚠️ textarea 的 id 要保留')
+  assert.ok(/\/admin\/import/.test(js), '⚠️ 导入接口调用必须保留（这是真正的功能）')
+  assert.ok(/IMPORT_PLACEHOLDER/.test(js), '⚠️ 按供应商区分的示例表要保留')
+  // ③ 导入成功后仍要刷新列表（功能完整的证明）
+  assert.ok(/loadModalAccounts\(\); loadAccounts\(\); loadPool\(\)/.test(js),
+    '⚠️ 导入成功后的刷新逻辑要保留')
+})
+

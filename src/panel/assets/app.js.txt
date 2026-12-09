@@ -2305,18 +2305,35 @@ function renderModalAdd() {
     box.appendChild(btn); box.appendChild(out)
   }
 
-  // 粘贴凭据导入（移到登录**下面**）。
+  // ## 🔴 「粘贴凭据导入」界面**全部隐藏**（用户明确要求）
   //
-  // ⚠️ **必须与上面的登录标题同级**（都是 `h3` + 同款 `hint`）——
-  // 用户报「粘贴凭据导入 字体颜色大小也不统一」：登录那边是 `h3`（13px），
-  // 而导入这边原先只有一句 `hint`（12px），两个区块看起来不像同一层级。
-  // 现在两块各有一个 `h3` 标题 + 一句 `hint` 说明，视觉一致。
+  // 用户原话：「直接全部隐藏啊，只保留代码功能」。
+  //
+  // ## 为什么隐藏
+  //
+  // 现在 15 家**全都能从本服务发起登录**，那块常驻的 textarea + 导入按钮
+  // 把弹窗撑得很长，还让人以为「必须手动粘贴才能加账号」。
+  //
+  // ## ⚠️ 为什么代码**一行不删**
+  //
+  // 粘贴导入是登录走不通时的**唯一后路**（上游改接口、回调失效、
+  // 拿到别人导出的凭据文件等场景）。删掉代码等于把后路堵死；
+  // 而 UI 隐藏随时可以恢复。
+  //
+  // ⇒ 下面整段代码原样保留，只是**不把 `importBox` 挂到页面上**
+  //   （`box.appendChild(importBox)` 那一行在末尾，已注释）。
+  //   要恢复时把那一行取消注释即可，其余不用动。
+  //
+  // ⚠️ 不要改成 `display: none`：元素仍会占位、仍会被读屏念到，
+  //   而且用户「看不见但 Tab 能得到焦点」会非常困惑。直接不挂载最干净。
+  const importBox = document.createElement('div')
+  importBox.className = 'import-fold'
   const ih = document.createElement('h3')
   ih.textContent = '粘贴凭据导入'
-  box.appendChild(ih)
+  importBox.appendChild(ih)
   const hint = document.createElement('p'); hint.className = 'hint'
   hint.textContent = '粘贴凭据 JSON（会自动声明为本供应商）。'
-  box.appendChild(hint)
+  importBox.appendChild(hint)
 
   const ta = document.createElement('textarea')
   ta.id = 'modal-import-body'; ta.rows = 6
@@ -2338,7 +2355,7 @@ function renderModalAdd() {
   // `placeholder` **不能**代替可访问名：它一输入内容就消失，且不是所有
   // 辅助技术都读它。
   ta.setAttribute('aria-label', '粘贴凭据 JSON')
-  box.appendChild(ta)
+  importBox.appendChild(ta)
 
   const imp = document.createElement('button'); imp.textContent = '导入'
   imp.onclick = async () => {
@@ -2356,7 +2373,14 @@ function renderModalAdd() {
     alert(r.ok ? '导入成功' : '导入失败：' + JSON.stringify(r.body))
     if (r.ok) { ta.value = ''; loadModalAccounts(); loadAccounts(); loadPool() }
   }
-  box.appendChild(imp)
+  importBox.appendChild(imp)
+  // ## ⚠️ 这里**故意不挂载** `importBox`（用户要求「全部隐藏，只保留代码功能」）
+  //
+  // 整段 DOM 构建代码仍然执行（逻辑完整、将来一行取消注释就能恢复），
+  // 只是不把它插入页面 ⇒ 用户完全看不到这个区块。
+  //
+  // 要恢复入口时，取消下面这一行的注释即可：
+  // box.appendChild(importBox)
 }
 
 let modalLoginTimer = null
