@@ -2017,7 +2017,7 @@ async function loadModalAccounts() {
   const mine = (res.body.accounts || []).filter((a) => (a.provider || 'buddy') === modalProviderId)
   if (mine.length === 0) {
     const p = document.createElement('p'); p.className = 'hint'
-    p.textContent = '该供应商下还没有账号。切到「添加账号」页导入或登录。'
+    p.textContent = '该供应商下还没有账号。'
     box.appendChild(p); return
   }
   for (const a of mine) {
@@ -2289,11 +2289,11 @@ function renderModalAdd() {
   const prov = providerCache.find((p) => p.id === modalProviderId)
   const canLogin = prov && prov.capabilities.login
 
-  // ⚠️ **顺序**：设备码登录在上、粘贴凭据在下（用户要求）。
-  // ⚠️ 文案**保持原样不动** —— 只调顺序，不改用词。
+  // ⚠️ 「粘贴凭据导入」界面已按用户要求**完全隐藏**（DOM 仍构建，见下），
+  // 故这里不再提示用户去粘贴凭据 —— 指向一个不存在的入口只会让人卡住。
   if (!canLogin) {
     const n = document.createElement('p'); n.className = 'hint'
-    n.textContent = '该供应商不支持从本服务发起登录，请导入凭据。'
+    n.textContent = '该供应商不支持从本服务发起登录。'
     box.appendChild(n)
   } else {
     const h2 = document.createElement('h3')
@@ -2639,7 +2639,7 @@ async function startModalLogin(providerId, out) {
     } else if (r.ok && r.body && (r.body.status === 'failed' || r.body.status === 'canceled')) {
       // 终态：停下并如实显示（继续轮询只会得到同一答案）
       clearInterval(modalLoginTimer)
-      out.textContent = (r.body.message || '登录失败') + '\n可改用「粘贴凭据导入」，或稍后重试。'
+      out.textContent = (r.body.message || '登录失败') + '\n请稍后重试。'
     } else if (r.ok && r.body && r.body.message) {
       // 扫码流程只更新状态文字（二维码必须留在页面上，不能被文字覆盖掉）
       //

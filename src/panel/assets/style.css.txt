@@ -1303,9 +1303,10 @@ button.prov-sw.is-off:hover { background: var(--accent); filter: brightness(1.12
  * `color: #fff` ⇒ **白底 + 白字 = 不可见**。用户看到的就是
  * 「启用按钮是白色的、看不见」。
  *
- * ⚠️ 为什么权重刚好压过去：`html[data-theme='light'] button.prov-sw`
- * 与 `button.prov-sw.is-off` **权重相同**（都是 0,2,1），而前者位置更靠后
- * ⇒ 后写的赢。
+ * ⚠️ 权重算式（上一版注释算错了，才导致第一次「修了还是白」）：
+ * `html[data-theme='light'] button.prov-sw` = **0,2,2**（两个元素选择器
+ * `html`/`button` + 一个属性 + 一个类），而 `button.prov-sw.is-off` = **0,2,1**
+ * ⇒ 前者**多一个元素选择器**，无论谁写在后面都赢。
  *
  * ⚠️ 我上次修的是 `.switch`（模型管理里的开关），**改错了元素** ——
  * 供应商管理弹窗里那个是 `.prov-sw` **文字按钮**，不是 `.switch`。
@@ -1320,6 +1321,31 @@ html[data-theme='light'] button.prov-sw.is-off {
 }
 html[data-theme='light'] button.prov-sw.is-off:hover {
   background: var(--accent); filter: brightness(1.08);
+}
+/*
+ * ## 🔴 「跟随系统」浅色模式：同一组规则必须**再写一遍**
+ *
+ * 用户再次报障：「供应商管理的卡片，启用按钮还是白底白字，只有按下去才变蓝」。
+ * 上一轮修的是**显式浅色**（`data-theme='light'`），但「跟随系统」走的是
+ * `html:not([data-theme])` + `prefers-color-scheme`，是**另一套独立规则**。
+ *
+ * ⚠️ 根因（这次真凶）：`html:not([data-theme]) button.ghost { background:#fff }`
+ * 的权重是 **0,2,2**，而 `button.prov-sw.is-off` 只有 **0,2,1** —— 前者
+ * 把「启用」按钮的蓝底覆盖成白色，文字仍是 `.is-off` 的 #fff ⇒ 白底白字。
+ * 悬停时 `button.prov-sw.is-off:hover`（0,3,1）权重更高 ⇒ 才变回蓝底，
+ * 这正是用户说的「只有按下去才变成蓝底」。
+ *
+ * ⇒ 两套浅色规则**必须成对维护**（本项目已为此踩过三次）。这里的
+ *   `.is-off` 规则权重 0,3,2，稳胜过 `button.ghost` 的 0,2,2。
+ */
+@media (prefers-color-scheme: light) {
+  html:not([data-theme]) button.prov-sw { background: #ffffff; }
+  html:not([data-theme]) button.prov-sw.is-off {
+    background: var(--accent); border-color: var(--accent); color: #fff;
+  }
+  html:not([data-theme]) button.prov-sw.is-off:hover {
+    background: var(--accent); filter: brightness(1.08);
+  }
 }
 
 /*
