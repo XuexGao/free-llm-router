@@ -109,9 +109,9 @@ test('🔴 服务端必须先校验、后落盘（错误 key 不能进账号池�
 
 test('🔴 面板必须有点「发起登录」后的表单：名称必填 + 密钥是 password 输入', () => {
   const js = panelAsset('/panel/app.js')?.body ?? ''
-  assert.ok(/function startOpencodeKeyLogin/.test(js), '应有 opencode 登录表单函数')
-  assert.ok(/providerId === 'opencode'\) \{ startOpencodeKeyLogin\(out\); return \}/.test(js),
-    'startModalLogin 必须把 opencode 分派到表单流程（不能走设备码轮询）')
+  assert.ok(/function startApiKeyLogin\(providerId, out\)/.test(js), '应有 API 密钥登录表单函数')
+  assert.ok(/capabilities\.loginKind === 'api-key'[\s\S]{0,80}startApiKeyLogin\(providerId, out\)/.test(js),
+    'startModalLogin 必须按 capabilities.loginKind 分派到表单流程（不能走设备码轮询）')
   assert.ok(/nickname\.type = 'text'/.test(js), '自定义名称输入框')
   assert.ok(/apiKey\.type = 'password'/.test(js), 'API 密钥必须是密码输入框（不能明文展示）')
   assert.ok(/\/admin\/providers\/login\/api-key/.test(js), '表单必须提交到新端点')

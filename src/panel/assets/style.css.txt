@@ -1056,6 +1056,19 @@ html[data-theme='light'] .prov-card .prov-credits { background: #e7f5ec; border-
   margin-top: 12px; padding-top: 12px;
   border-top: 1px dashed var(--line);
 }
+/*
+ * OpenCode Zen 的「自定义名称 + API 密钥」表单。
+ *
+ * ⚠️ 与 loomy 的短信表单**同一套结构**（`.row` + `input` + `button` + `.hint`），
+ * 这里只补**输入框宽度**这一件事：不补的话输入框是浏览器默认宽度（约 20 字符），
+ * `sk-…` 那种长串在框里只能看到一小截，用户无法核对是否粘全了。
+ *
+ * ⚠️ 只改 `flex`，**不重设颜色 / 边框 / 字体** —— 那些由通用规则给好并随主题切换。
+ */
+.api-key-login .row > input {
+  flex: 1 1 200px; min-width: 0;
+}
+
 /* ⚠️ 只覆盖「宽度 / 字体 / 换行」，**不重设颜色与边框** —— 那些已由上面
    `input, select, textarea, button` 的通用规则给好，且随主题切换。
    这里重写一遍就等于把主题支持丢掉（深色/浅色下都会变回硬编码色）。 */

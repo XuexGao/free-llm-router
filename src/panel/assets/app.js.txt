@@ -2600,12 +2600,16 @@ async function renderLoomySmsForm(out) {
   }
 }
 
-/** 弹窗「添加账号」页：OpenCode Zen 的「API 密钥登录」表单。 */
-function startOpencodeKeyLogin(out) {
+/** 弹窗「添加账号」页：`loginKind: 'api-key'` 家的「API 密钥登录」表单。 */
+function startApiKeyLogin(providerId, out) {
   clear(out)
+  // ⚠️ 只给这个表单挂一个类名，宽度规则由 CSS 里的 `.api-key-login` 提供。
+  // 不加的话输入框是浏览器默认宽度（约 20 字符），API 密钥那种长串会被挤成一条。
+  out.classList.add('api-key-login')
+  const provName = (providerCache.find((p) => p.id === providerId) || {}).name || providerId
   const tip = document.createElement('div')
   tip.className = 'hint'
-  tip.textContent = '填写自定义名称和 OpenCode Zen 的 API 密钥即可登录。'
+  tip.textContent = '填写自定义名称和 ' + provName + ' 的 API 密钥即可登录。'
   out.appendChild(tip)
 
   const hint = document.createElement('div')
@@ -2647,7 +2651,7 @@ function startOpencodeKeyLogin(out) {
     status.textContent = '校验并保存中…'
     const r = await api('/admin/providers/login/api-key', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ provider: 'opencode', nickname: name, apiKey: key, realm: 'cn' }),
+      body: JSON.stringify({ provider: providerId, nickname: name, apiKey: key, realm: 'cn' }),
     })
     if (r.ok) {
       status.textContent = '登录成功：' + (r.body.nickname || r.body.uid)
@@ -2667,7 +2671,13 @@ async function startModalLogin(providerId, out) {
   // ⚠️ loomy 是**短信**流程、opencode 是**API 密钥表单**流程 —— 都需要用户输入，
   // 与「设备码/扫码 + 轮询」完全不同，故在这里就分派走，不进入下面的轮询逻辑。
   if (providerId === 'loomy') { await startLoomySmsLogin(out); return }
-  if (providerId === 'opencode') { startOpencodeKeyLogin(out); return }
+  // ⚠️ 判据用 `capabilities.loginKind`（服务端下发），不是「id 等于 opencode」——
+  // 将来新增同样形态的家时，面板不需要再改一处硬编码名单。
+  const prov = providerCache.find((p) => p.id === providerId)
+  if (prov && prov.capabilities.loginKind === 'api-key') {
+    startApiKeyLogin(providerId, out)
+    return
+  }
   const endpoint = providerId === 'buddy' ? '/admin/login/start' : '/admin/providers/login/start'
   const res = await api(endpoint, {
     method: 'POST', headers: { 'content-type': 'application/json' },
