@@ -1,0 +1,69 @@
+# ⚠️ 强制文本文件在仓库里一律用 **LF** —— 这不是风格偏好，是**功能要求**。
+#
+# ## 为什么必须有这个文件（真实故障，2026-12-10）
+#
+# 本项目的单测里有一批「**源码不变量**」断言（`tests/*.test.ts`），
+# 它们直接读 `src/index.ts` 的文本再匹配多行片段，例如：
+#
+# ```js
+# assert.ok(src.includes("provider: 'cline',\n            kind: 'cline',"))
+# ```
+#
+# 这类断言的写法是对的（它锁住的是真实的代码结构），但它**假定了 LF**。
+# 而在 Windows 上，`core.autocrlf=true` 会把检出搞成 CRLF
+# ⇒ 那些断言全部失败，**且报错完全看不出是换行符问题**
+# （断言只说「找不到这段代码」，而那段代码明明就在文件里）。
+#
+# 实测：同一份代码
+#   · CRLF 检出 ⇒ 7 条测试失败（含 4 条与本轮改动无关的历史用例）
+#   · LF 检出   ⇒ 747/747 全过
+#
+# 这个假失败最坏的后果不是「红了一下」，而是**训练人忽略红灯** ——
+# 一旦开始把「反正有 7 条一直是红的」当成常态，真正的回归就被淹没了。
+#
+# ⇒ 用 `.gitattributes` 把换行符钉死，让**所有人、所有平台**检出的都是 LF。
+# `text=auto` 让 git 在入库时统一成 LF，检出时也保持 LF（`eol=lf`）。
+* text=auto eol=lf
+
+# 二进制文件：不参与换行转换（转了就是损坏）
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.wasm binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.pdf binary
+*.zip binary
+
+# 明确按文本处理的（有些扩展名 git 可能当成二进制）
+*.json text eol=lf
+*.jsonc text eol=lf
+*.md text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.txt text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Windows 专用脚本若将来出现，给它们 CRLF（当前没有，留作占位说明）
+# *.bat text eol=crlf
+# *.cmd text eol=crlf
+
+# GitHub 语言统计：把 `.js.txt` / `.css.txt` / `.html` 这些面板资源
+# 正确归类，并**排除 vendored 的 wasm**。
+#
+# ⚠️ 不加这些规则时，GitHub 会把 `src/panel/assets/app.js.txt` 当成纯文本、
+# 把 `.wasm` 当二进制，导致语言占比与实际严重不符。
+*.js.txt linguist-language=JavaScript
+*.css.txt linguist-language=CSS
+*.wasm linguist-vendored
+
+# probe/ 是独立的验证工具（有自己的 package.json），不计入主项目统计
+probe/** linguist-vendored
