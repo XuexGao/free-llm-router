@@ -76,11 +76,44 @@ curl -X PUT -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/j
 | secret | 用途 | 未设置的后果 |
 |---|---|---|
 | `API_KEY` | 面板与全部 API 的口令 | 所有请求 401（fail-closed） |
-| `CREDENTIAL_KEY` | 凭据 AES-GCM 加密密钥 | **拒绝写入凭据**（不静默明文落盘） |
+| `CREDENTIAL_KEY` | 凭据 AES-GCM 加密密钥，**同时**用于派生 `/chat` 的隔离分区 | **拒绝写入凭据**（不静默明文落盘）；`/chat` 返回 503 |
+
+> ⚠️ `CREDENTIAL_KEY` **定下来就不要换**：换掉之后已有凭据解不开，
+> 且 `/chat` 的分区名全部变化 —— 表现为「聊天记录全没了」
+>（其实还在旧分区里，只是再也走不到）。
 
 ```bash
 openssl rand -base64 32 | npx wrangler secret put API_KEY
 openssl rand -base64 32 | npx wrangler secret put CREDENTIAL_KEY
+```
+
+### `/chat` 需要额外的 DO 迁移（**已包含在 `wrangler.jsonc` 里**）
+
+`/chat` 用一个新的 Durable Object 类 `ChatStoreDO`（每个子 API Key 一个实例）。
+它的迁移是**追加**的 `v2`：
+
+```jsonc
+"migrations": [
+  { "tag": "v1", "new_sqlite_classes": ["AccountPoolDO", "TaskRunnerDO"] },
+  { "tag": "v2", "new_sqlite_classes": ["ChatStoreDO"] }
+]
+```
+
+> ⚠️ **不要改 `v1`**：那个 tag 已经在线上应用过，改动会被 Cloudflare 拒绝；
+> 而删掉它会让两个**已有 DO 的存储**失去归属 —— 那会丢账号池。
+> 新增的类一律**追加新 tag**。
+
+> ⚠️ 用 `new_sqlite_classes`（**不是** `new_classes`）：Free 计划只支持 SQLite 后端。
+
+部署后验证：
+
+```bash
+BASE=https://<你的域名>
+KEY=<你的 API_KEY>
+
+curl -s "$BASE/chat/" -o /dev/null -w '%{http_code}\n'                       # 200
+curl -s -H "Authorization: Bearer $KEY" "$BASE/chat/api/status"            # {"ok":true,...}
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE/chat/api/status"           # 401（未带密钥）
 ```
 
 ## 其他可选配置
