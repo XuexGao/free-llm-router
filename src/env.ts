@@ -14,6 +14,7 @@
 
 import type { AccountPoolDO } from './pool/AccountPoolDO.js'
 import type { TaskRunnerDO } from './taskrunner/TaskRunnerDO.js'
+import type { ChatStoreDO } from './chat/ChatStoreDO.js'
 
 /** Worker 的 bindings 与 vars。 */
 export interface Env {
@@ -21,6 +22,12 @@ export interface Env {
   ACCOUNT_POOL: DurableObjectNamespace<AccountPoolDO>
   /** 任务执行器（每账号一个实例）。 */
   TASK_RUNNER: DurableObjectNamespace<TaskRunnerDO>
+  /**
+   * 聊天记录存储（**每个子 API Key 一个实例**）。
+   *
+   * ⚠️ 实例名是 HMAC 派生的分区名，**不是**密钥本身 —— 见 `chat/tenant.ts`。
+   */
+  CHAT_STORE: DurableObjectNamespace<ChatStoreDO>
 
   /** 管理 API 与 OpenAI 兼容端口的共享密钥（用 `wrangler secret put` 设置）。 */
   API_KEY?: string
