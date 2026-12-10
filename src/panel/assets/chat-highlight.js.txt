@@ -1,0 +1,286 @@
+/**
+ * 代码语法高亮（**零依赖、纯 DOM 输出**）。
+ *
+ * ## 为什么不用 highlight.js / Prism
+ *
+ * - 体积：highlight.js 完整包 ~120 KB，按语言分包也要每语言 3–10 KB；
+ *   而本项目的前端资源是 Text 模块**直接 import 的字符串**，没有打包器，
+ *   加一个库就要引入 CDN（CSP 得放宽 `script-src`）或改发布流程。
+ * - 安全：它们都产出 **HTML 字符串**，必须再配净化库；而本仓库禁止 `innerHTML`。
+ *
+ * ## 取舍：单遍正则扫描 + 无回溯风险
+ *
+ * 不追求「完美覆盖每种语言的全部语法」—— 聊天里的代码块要的是**可读性**，
+ * 不是编辑器级精度。故只做六类 token：注释、字符串、数字、关键字、类型、函数调用。
+ *
+ * ⚠️ 关键纪律：**每类 token 都从一个统一的大正则里交替匹配**，
+ * 而不是「对每种 token 依次 replace」—— 后者会让字符串内部的 `if`
+ * 被当成关键字再染一次色（二次替换是这类实现的经典缺陷）。
+ */
+
+/**
+ * 语言定义。
+ *
+ * ⚠️ 关键字/类型用**字符串数组**而不是巨型正则：拼正则时统一转义，
+ * 避免 `$` / `+` 这类字符在正则里有特殊含义（例如 `$` 在 Java 里不是关键字，
+ * 但别的语言可能有；统一 `\b` 包裹 + 转义最稳）。
+ */
+const LANGUAGES = {
+  javascript: {
+    keywords: ['const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'do',
+      'switch', 'case', 'break', 'continue', 'new', 'class', 'extends', 'super', 'this',
+      'try', 'catch', 'finally', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete',
+      'void', 'yield', 'async', 'await', 'export', 'import', 'from', 'default', 'static',
+      'get', 'set', 'null', 'undefined', 'true', 'false'],
+    types: ['String', 'Number', 'Boolean', 'Object', 'Array', 'Promise', 'Map', 'Set',
+      'Date', 'RegExp', 'Error', 'JSON', 'Math', 'Symbol', 'BigInt'],
+    lineComment: '//',
+    blockComment: ['/*', '*/'],
+    strings: ['"', "'", '`'],
+  },
+  typescript: {
+    keywords: ['const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'do',
+      'switch', 'case', 'break', 'continue', 'new', 'class', 'extends', 'implements',
+      'interface', 'type', 'enum', 'namespace', 'declare', 'super', 'this',
+      'try', 'catch', 'finally', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete',
+      'void', 'yield', 'async', 'await', 'export', 'import', 'from', 'default', 'static',
+      'readonly', 'public', 'private', 'protected', 'abstract', 'as', 'satisfies',
+      'get', 'set', 'null', 'undefined', 'true', 'false'],
+    types: ['string', 'number', 'boolean', 'any', 'unknown', 'never', 'void', 'object',
+      'Promise', 'Record', 'Partial', 'Readonly', 'Array', 'Map', 'Set'],
+    lineComment: '//',
+    blockComment: ['/*', '*/'],
+    strings: ['"', "'", '`'],
+  },
+  python: {
+    keywords: ['def', 'return', 'if', 'elif', 'else', 'for', 'while', 'break', 'continue',
+      'class', 'import', 'from', 'as', 'try', 'except', 'finally', 'raise', 'with', 'lambda',
+      'yield', 'global', 'nonlocal', 'assert', 'del', 'pass', 'and', 'or', 'not', 'in',
+      'is', 'async', 'await', 'None', 'True', 'False'],
+    types: ['int', 'float', 'str', 'bool', 'list', 'dict', 'tuple', 'set', 'bytes',
+      'Exception', 'ValueError', 'TypeError'],
+    lineComment: '#',
+    blockComment: null,
+    strings: ['"', "'"],
+  },
+  go: {
+    keywords: ['func', 'return', 'if', 'else', 'for', 'range', 'break', 'continue', 'switch',
+      'case', 'default', 'type', 'struct', 'interface', 'map', 'chan', 'go', 'defer',
+      'select', 'package', 'import', 'const', 'var', 'var', 'make', 'new', 'nil',
+      'true', 'false'],
+    types: ['string', 'int', 'int64', 'uint', 'byte', 'rune', 'bool', 'float64', 'error', 'any'],
+    lineComment: '//',
+    blockComment: ['/*', '*/'],
+    strings: ['"', '`'],
+  },
+  rust: {
+    keywords: ['fn', 'let', 'mut', 'const', 'static', 'struct', 'enum', 'trait', 'impl', 'for',
+      'while', 'loop', 'if', 'else', 'match', 'return', 'break', 'continue', 'use', 'mod',
+      'pub', 'crate', 'self', 'super', 'as', 'in', 'where', 'async', 'await', 'move',
+      'ref', 'dyn', 'unsafe', 'true', 'false'],
+    types: ['i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'f32', 'f64', 'bool',
+      'char', 'str', 'String', 'Vec', 'Option', 'Result', 'Box', 'Rc', 'Arc'],
+    lineComment: '//',
+    blockComment: ['/*', '*/'],
+    strings: ['"'],
+  },
+  java: {
+    keywords: ['public', 'private', 'protected', 'static', 'final', 'class', 'interface',
+      'extends', 'implements', 'return', 'if', 'else', 'for', 'while', 'do', 'switch',
+      'case', 'break', 'continue', 'new', 'try', 'catch', 'finally', 'throw', 'throws',
+      'void', 'package', 'import', 'this', 'super', 'null', 'true', 'false'],
+    types: ['int', 'long', 'short', 'byte', 'char', 'boolean', 'float', 'double',
+      'String', 'Object', 'List', 'Map', 'Set', 'Integer', 'Boolean'],
+    lineComment: '//',
+    blockComment: ['/*', '*/'],
+    strings: ['"'],
+  },
+  c: {
+    keywords: ['int', 'char', 'void', 'return', 'if', 'else', 'for', 'while', 'do', 'switch',
+      'case', 'break', 'continue', 'struct', 'union', 'enum', 'typedef', 'static', 'const',
+      'extern', 'sizeof', 'goto', 'NULL'],
+    types: ['size_t', 'uint8_t', 'uint32_t', 'int32_t', 'int64_t', 'float', 'double', 'long', 'short'],
+    lineComment: '//',
+    blockComment: ['/*', '*/'],
+    strings: ['"'],
+  },
+  sql: {
+    keywords: ['select', 'from', 'where', 'insert', 'into', 'values', 'update', 'set', 'delete',
+      'create', 'table', 'index', 'drop', 'alter', 'join', 'left', 'right', 'inner', 'outer',
+      'on', 'group', 'by', 'order', 'having', 'limit', 'offset', 'as', 'and', 'or', 'not',
+      'null', 'primary', 'key', 'foreign', 'references', 'distinct', 'union', 'case', 'when',
+      'then', 'else', 'end'],
+    types: ['int', 'integer', 'text', 'varchar', 'boolean', 'timestamp', 'real', 'blob'],
+    lineComment: '--',
+    blockComment: ['/*', '*/'],
+    strings: ["'"],
+    caseInsensitive: true,
+  },
+  bash: {
+    keywords: ['if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'do', 'done', 'case', 'esac',
+      'function', 'return', 'export', 'local', 'readonly', 'echo', 'cd', 'exit', 'set'],
+    types: [],
+    lineComment: '#',
+    blockComment: null,
+    strings: ['"', "'"],
+  },
+  json: {
+    keywords: ['true', 'false', 'null'],
+    types: [],
+    lineComment: null,
+    blockComment: null,
+    strings: ['"'],
+  },
+  yaml: {
+    keywords: ['true', 'false', 'null', 'yes', 'no', 'on', 'off'],
+    types: [],
+    lineComment: '#',
+    blockComment: null,
+    strings: ['"', "'"],
+  },
+}
+
+/** 语言别名 → 规范名。 */
+const ALIASES = {
+  js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
+  ts: 'typescript', tsx: 'typescript',
+  py: 'python', python3: 'python',
+  golang: 'go',
+  rs: 'rust',
+  sh: 'bash', shell: 'bash', zsh: 'bash', console: 'bash',
+  htm: 'html', jsonc: 'json', yml: 'yaml',
+  cpp: 'c', 'c++': 'c', h: 'c', hpp: 'c',
+  mysql: 'sql', postgres: 'sql', postgresql: 'sql', sqlite: 'sql',
+}
+
+/**
+ * 转义正则元字符。
+ *
+ * ⚠️ 关键字里可能有 `$`（那在正则里是锚点）。统一转义，
+ * 避免「某个语言的关键字表恰好含特殊字符」引发的静默失效。
+ */
+function esc(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 为一门语言建**一个**统一的大正则（交替匹配全部 token 类型）。
+ *
+ * 捕获组顺序（**必须与下面 `classify` 里的下标一致**）：
+ *   1 注释 / 2 字符串 / 3 数字 / 4 关键字 / 5 类型 / 6 函数名
+ */
+function buildPattern(lang) {
+  const parts = []
+  const flags = lang.caseInsensitive === true ? 'gi' : 'g'
+
+  if (lang.lineComment !== null && lang.lineComment !== undefined) {
+    // 行注释：从注解开到行尾
+    parts.push(`(${esc(lang.lineComment)}[^\\n]*)`)
+  } else {
+    parts.push('(a^)') // 永不匹配的占位，保持捕获组下标稳定
+  }
+  if (Array.isArray(lang.blockComment)) {
+    const [open, close] = lang.blockComment
+    // ⚠️ 块注释用惰性匹配：贪婪会把两个相邻块注释连成一个
+    parts.push(`(${esc(open)}[\\s\\S]*?${esc(close)})`)
+  } else {
+    parts.push('(?!x)x')
+  }
+
+  const quoteParts = []
+  for (const quote of lang.strings) {
+    const q = esc(quote)
+    // 三引号（Python 的 docstring）也要认；否则整段正文会被当成一次短字符串
+    if (quote === '"' || quote === "'") {
+      quoteParts.push(`${q}{3}[\\s\\S]*?${q}{3}`)
+    }
+    // 普通字符串：不跨行（跨行的字符串在多数语言里非法，当文本更安全）
+    quoteParts.push(`${q}(?:\\\\.|[^${q}\\n])*${q}`)
+  }
+  parts.push(quoteParts.length > 0 ? `(${quoteParts.join('|')})` : '(?!x)x')
+
+  // 数字：整数 / 小数 / 十六进制 / 带下划线的长数字
+  parts.push('(\\b(?:0[xX][0-9a-fA-F_]+|\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b)')
+
+  const words = (list) => list.map(esc).join('|')
+  parts.push(lang.keywords.length > 0 ? `(\\b(?:${words(lang.keywords)})\\b)` : '(?!x)x')
+  parts.push(lang.types.length > 0 ? `(\\b(?:${words(lang.types)})\\b)` : '(?!x)x')
+
+  // 函数名：`name(` 前面的 name（不含 `if`/`for` 这类关键字 —— 它们已被上一个分支吃掉）
+  parts.push('(\\b[A-Za-z_$][\\w$]*(?=\\s*\\())')
+
+  return { pattern: new RegExp(parts.join('|'), flags) }
+}
+
+/** token 类型名（与 capture group 顺序对齐）。 */
+const TOKEN_CLASSES = ['tok-com', 'tok-com', 'tok-str', 'tok-num', 'tok-key', 'tok-typ', 'tok-fn']
+
+/** 模式缓存（同一语言只编译一次）。 */
+const patternCache = new Map()
+
+function patternFor(language) {
+  const cached = patternCache.get(language)
+  if (cached !== undefined) return cached
+  const built = buildPattern(language)
+  patternCache.set(language, built)
+  return built
+}
+
+/**
+ * 高亮一段代码，返回 **DOM 节点数组**（调用方负责 append）。
+ *
+ * ⚠️ 返回节点而不是 HTML 字符串：那样「转义」在结构上就不可能出错。
+ *
+ * @param {string} code
+ * @param {string} lang 语言标识（可空 → 不高亮，原样返回一个文本节点）
+ * @returns {Node[]}
+ */
+export function highlightCode(code, lang) {
+  const normalized = String(lang ?? '').toLowerCase().trim()
+  const resolved = LANGUAGES[normalized] !== undefined
+    ? normalized
+    : ALIASES[normalized]
+
+  // 未知语言 / 空语言：不高亮（**不猜**）。猜错的染色比不染色更难读。
+  if (resolved === undefined || LANGUAGES[resolved] === undefined) {
+    return [document.createTextNode(code)]
+  }
+
+  const { pattern } = patternFor(LANGUAGES[resolved])
+  const nodes = []
+  let last = 0
+  pattern.lastIndex = 0
+  let match = pattern.exec(code)
+  while (match !== null) {
+    // ⚠️ 零宽匹配防御：某些分支在特定输入下可能匹配空串，
+    // 那会让 lastIndex 不前进 => 死循环（浏览器直接卡死）。
+    if (match[0].length === 0) {
+      pattern.lastIndex += 1
+      match = pattern.exec(code)
+      continue
+    }
+    if (match.index > last) {
+      nodes.push(document.createTextNode(code.slice(last, match.index)))
+    }
+    let className = 'tok-fn'
+    for (let g = 1; g < match.length; g += 1) {
+      if (match[g] !== undefined) {
+        className = TOKEN_CLASSES[g - 1] ?? 'tok-fn'
+        break
+      }
+    }
+    const span = document.createElement('span')
+    span.className = className
+    span.textContent = match[0]
+    nodes.push(span)
+    last = match.index + match[0].length
+    match = pattern.exec(code)
+  }
+  if (last < code.length) nodes.push(document.createTextNode(code.slice(last)))
+  return nodes
+}
+
+/** 暴露语言清单（设置页/调试用；也让单测能断言别名表没写错）。 */
+export function supportedLanguages() {
+  return Object.keys(LANGUAGES)
+}

@@ -1,0 +1,1558 @@
+/**
+ * `/chat` 前端应用。
+ *
+ * ## 与项目既有纪律的对应关系
+ *
+ * - **不用 cookie**：密钥存 `localStorage`，每个请求带 `Authorization` 头
+ *   —— cookie 会被浏览器自动附带，需要额外 CSRF 防护；头不会。
+ * - **不用 innerHTML**：全部 DOM API 构造（本仓库有静态检查钉住这条）。
+ * - **密钥不进 URL**：搜索词走 query string，密钥只走请求头。
+ * - **`connect-src 'self'`**：所有请求都是同源（`/v1/*` 与 `/chat/api/*`）。
+ *
+ * ## 数据流
+ *
+ * ```
+ * 用户输入 ──► POST /v1/chat/completions（SSE 流）──► 逐帧渲染
+ *                                      │
+ *                                      └─► POST /chat/api/... （落库）
+ * ```
+ *
+ * ⚠️ **落库发生在流式结束之后**，且失败要明确提示 —— 但**不重发请求**
+ * （模型已经生成过一次，重发等于白花一次配额）。
+ * 落库失败时消息仍在页面上（用户看得到内容），并在气泡下标注「未保存」，
+ * 同时提供「重试保存」按钮。这比「假装成功」诚实得多。
+ */
+
+// ⚠️ 本文件是 `type="module"` 的入口：它**必须**是第一个被加载的脚本，
+// 因为 markdown / highlight 由它（及其依赖）import 进来，浏览器按依赖图自动取。
+// 三个文件在服务端各自是一条路由，映射见 `src/panel/index.ts` 的 `chatAsset`。
+import { copyText, renderMarkdown } from './markdown.js'
+
+'use strict'
+
+// ─────────────────────────── 常量 ───────────────────────────
+
+const KEY_STORAGE = 'fr_chat_key'
+const THEME_STORAGE = 'wb_theme'
+const PARAMS_STORAGE = 'fr_chat_params'
+const MODEL_STORAGE = 'fr_chat_model'
+const SIDEBAR_STORAGE = 'fr_chat_sidebar'
+
+/** 消息字符上限（与服务端 `MAX_MESSAGE_CHARS` 保持一致）。 */
+const MAX_MESSAGE_CHARS = 100000
+
+/** 分页条数（与服务端 `DEFAULT_PAGE_LIMIT` 一致）。 */
+const PAGE_LIMIT = 30
+
+/** 默认会话参数。 */
+const DEFAULT_PARAMS = { temperature: 0.7, max_tokens: 2048 }
+
+// ─────────────────────────── 状态 ───────────────────────────
+
+const state = {
+  /** @type {string} 当前子密钥（明文只在内存与 localStorage 里） */
+  key: '',
+  /** @type {Array<object>} 会话列表 */
+  conversations: [],
+  /** @type {{before:number,beforeId:string}|undefined} 会话分页游标 */
+  nextCursor: undefined,
+  /** @type {string} 当前会话 id（'' = 还没建） */
+  currentId: '',
+  /** @type {string} 当前模型 id */
+  model: '',
+  /** @type {object} 当前会话参数 */
+  params: { ...DEFAULT_PARAMS },
+  /** @type {Array<object>} 当前会话的消息（已渲染的真实数据） */
+  messages: [],
+  /** @type {boolean} 是否正在生成 */
+  streaming: false,
+  /** @type {AbortController|undefined} */
+  abort: undefined,
+  /** @type {Array<{id:string,name:string,provider:string}>} 模型目录 */
+  models: [],
+  /** @type {boolean} 模型目录是否加载失败 */
+  modelsFailed: false,
+  /** @type {string} 搜索词 */
+  query: '',
+  /** @type {boolean} 是否还有更早的消息可加载 */
+  hasMoreMessages: false,
+}
+
+/** 短 id 选择器。 */
+function $(id) { return document.getElementById(id) }
+
+// ─────────────────────────── 工具 ───────────────────────────
+
+/** 显示轻提示。 */
+let toastTimer
+function toast(message) {
+  const box = $('toast')
+  box.textContent = message
+  box.hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { box.hidden = true }, 2200)
+}
+
+/** 清空元素（比 `innerHTML=''` 明确，且不解析 HTML）。 */
+function clear(el) { while (el.firstChild) el.removeChild(el.firstChild) }
+
+/** 建元素。 */
+function el(tag, className, text) {
+  const node = document.createElement(tag)
+  if (className) node.className = className
+  if (text !== undefined) node.textContent = text
+  return node
+}
+
+/** 时间格式化（列表里的相对时间）。 */
+function relTime(ts) {
+  if (ts <= 0) return ''
+  const diff = Date.now() - ts
+  const min = Math.floor(diff / 60000)
+  if (min < 1) return '刚刚'
+  if (min < 60) return `${min} 分钟前`
+  const hour = Math.floor(min / 60)
+  if (hour < 24) return `${hour} 小时前`
+  const day = Math.floor(hour / 24)
+  if (day < 30) return `${day} 天前`
+  const date = new Date(ts)
+  return `${date.getMonth() + 1}/${date.getDate()}`
+}
+
+/** 生成本地幂等令牌（发送重试时复用）。 */
+function newToken() {
+  const bytes = new Uint8Array(12)
+  crypto.getRandomValues(bytes)
+  let out = ''
+  for (const b of bytes) out += b.toString(16).padStart(2, '0')
+  return out
+}
+
+/** 从 `provider/model` 取展示名（保留原始 id 用于请求）。 */
+function shortModel(id) {
+  return id
+}
+
+// ─────────────────────────── 主题 ───────────────────────────
+
+const THEME_ICONS = {
+  // ⚠️ 每条都必须带 xmlns：这些串走 DOMParser 的 **XML** 解析，
+  // 缺命名空间时根元素是普通 Element，浏览器按 0×0 渲染（面板踩过）。
+  auto: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>',
+  light: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.2 5.2l1.4 1.4M17.4 17.4l1.4 1.4M18.8 5.2l-1.4 1.4M6.6 17.4l-1.4 1.4"/></svg>',
+  dark: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13.5A8.5 8.5 0 0 1 10.5 4a8.5 8.5 0 1 0 9.5 9.5z"/></svg>',
+}
+
+/** 把一个 SVG 字符串安全地放进元素（DOMParser，不执行脚本）。 */
+function setSvg(target, svg) {
+  clear(target)
+  try {
+    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml')
+    const node = doc.documentElement
+    if (node && node.nodeName.toLowerCase() === 'svg' && node.namespaceURI) {
+      target.appendChild(document.importNode(node, true))
+    }
+  } catch {
+    // 图标失败不影响功能
+  }
+}
+
+/**
+ * 应用主题（三态）。
+ *
+ * ⚠️ `auto` 时**移除** `data-theme`（不是设成 'auto'）—— 设成字符串会让
+ * `[data-theme='light']` 与媒体查询**同时**失效（面板记录过这个坑）。
+ */
+function applyTheme(theme) {
+  const root = document.documentElement
+  if (theme === 'light' || theme === 'dark') root.dataset.theme = theme
+  else delete root.dataset.theme
+  setSvg($('toggle-theme'), THEME_ICONS[theme] ?? THEME_ICONS.auto)
+  $('toggle-theme').title = `主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[theme] ?? '跟随系统'}`
+  try { localStorage.setItem(THEME_STORAGE, theme) } catch { /* 隐私模式 */ }
+}
+
+$('toggle-theme').addEventListener('click', () => {
+  let cur = 'auto'
+  try { cur = localStorage.getItem(THEME_STORAGE) ?? 'auto' } catch { /* ignore */ }
+  applyTheme(cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto')
+})
+
+// ─────────────────────────── 密钥 ───────────────────────────
+
+function loadKey() {
+  try { return localStorage.getItem(KEY_STORAGE) ?? '' } catch { return '' }
+}
+
+function saveKey(value) {
+  try {
+    if (value === '') localStorage.removeItem(KEY_STORAGE)
+    else localStorage.setItem(KEY_STORAGE, value)
+  } catch { /* 隐私模式下写不进去：内存里仍然可用 */ }
+}
+
+/**
+ * 统一的 API 调用。
+ *
+ * ⚠️ 401 **不抛错**，返回 `{status:401}` 让调用方决定（通常是弹回引导页）。
+ * 抛错会丢失「密钥失效」与「网络错误」的区别，而两者的处置完全不同。
+ */
+async function api(path, options) {
+  const opts = options ?? {}
+  opts.headers = Object.assign({}, opts.headers, { authorization: `Bearer ${state.key}` })
+  let res
+  try {
+    res = await fetch(path, opts)
+  } catch (error) {
+    return { status: 0, ok: false, body: `网络错误：${error instanceof Error ? error.message : String(error)}` }
+  }
+  const text = await res.text()
+  let body
+  try { body = JSON.parse(text) } catch { body = text }
+  return { status: res.status, ok: res.ok, body }
+}
+
+/** 从错误响应里提取可读信息。 */
+function errorText(response) {
+  const body = response.body
+  if (body !== null && typeof body === 'object') {
+    if (body.error !== null && typeof body.error === 'object' && typeof body.error.message === 'string') {
+      return body.error.message
+    }
+    if (typeof body.message === 'string') return body.message
+  }
+  if (typeof body === 'string' && body !== '') return body.slice(0, 300)
+  return `请求失败（HTTP ${response.status}）`
+}
+
+// ─────────────────────────── 引导页 ───────────────────────────
+
+function showGate(message) {
+  $('gate').hidden = false
+  $('thread').hidden = true
+  $('empty').hidden = true
+  $('composer-wrap').hidden = true
+  const error = $('gate-error')
+  if (message !== undefined && message !== '') {
+    error.textContent = message
+    error.hidden = false
+  } else {
+    error.hidden = true
+  }
+  // 已经有密钥（只是失效）时预填出来，免去用户去翻记录
+  if (state.key !== '') $('gate-key').value = state.key
+  $('gate-key').focus()
+}
+
+/** 验证密钥并进入应用。 */
+async function connect(keyValue) {
+  const key = keyValue.trim()
+  if (key === '') {
+    showGate('请先填入 API Key。')
+    return
+  }
+  state.key = key
+  const res = await api('/chat/api/status')
+  if (res.status === 401) {
+    showGate('这把密钥无效、已过期或权限不足。')
+    return
+  }
+  if (res.status === 403) {
+    showGate(`这把密钥被限制使用：${errorText(res)}`)
+    return
+  }
+  if (res.status === 503) {
+    showGate(errorText(res))
+    return
+  }
+  if (!res.ok) {
+    showGate(errorText(res))
+    return
+  }
+  saveKey(key)
+  await enterApp()
+}
+
+$('gate-form').addEventListener('submit', (event) => {
+  event.preventDefault()
+  void connect($('gate-key').value)
+})
+
+/** 进入应用（密钥已验证）。 */
+async function enterApp() {
+  $('gate').hidden = true
+  $('empty').hidden = false
+  $('composer-wrap').hidden = false
+  $('open-settings').hidden = false
+  // 并发加载：目录与列表互不依赖
+  await Promise.all([loadModels(), loadConversations(true)])
+  // 恢复上次选的模型
+  let remembered = ''
+  try { remembered = localStorage.getItem(MODEL_STORAGE) ?? '' } catch { /* ignore */ }
+  if (remembered !== '' && state.models.some((m) => m.id === remembered)) {
+    selectModel(remembered, false)
+  } else if (state.models.length > 0) {
+    selectModel(state.models[0].id, false)
+  } else {
+    updateModelLabels()
+  }
+  updateEmptyState()
+  $('input').focus()
+}
+
+// ─────────────────────────── 模型 ───────────────────────────
+
+/**
+ * 拉模型目录。
+ *
+ * ⚠️ 目录来自既有 `GET /v1/models`，**不硬编码**任何模型清单。
+ * 加载失败时保留重试入口（而不是显示一个空列表让用户以为「没模型」）。
+ */
+async function loadModels() {
+  const res = await api('/v1/models')
+  if (!res.ok || res.body === null || typeof res.body !== 'object' || !Array.isArray(res.body.data)) {
+    state.models = []
+    state.modelsFailed = true
+    updateModelLabels()
+    return
+  }
+  state.models = res.body.data
+    .filter((m) => m !== null && typeof m === 'object' && typeof m.id === 'string' && m.id !== '')
+    .map((m) => ({
+      id: m.id,
+      name: typeof m.name === 'string' && m.name !== '' ? m.name : m.id,
+      provider: typeof m.owned_by === 'string' ? m.owned_by : '',
+      contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : 0,
+    }))
+  state.modelsFailed = false
+  updateModelLabels()
+}
+
+/** 选中模型。 */
+function selectModel(id, persist = true) {
+  state.model = id
+  if (persist) {
+    try { localStorage.setItem(MODEL_STORAGE, id) } catch { /* ignore */ }
+    // 当前会话也记住模型（要求：「当前会话记住所选模型」）
+    if (state.currentId !== '') void patchConversation(state.currentId, { model: id }, false)
+  }
+  updateModelLabels()
+}
+
+/** 更新顶栏与输入框下方的模型标签。 */
+function updateModelLabels() {
+  const label = state.model !== '' ? shortModel(state.model) : '选择模型'
+  $('model-label').textContent = label
+  $('model-mini').textContent = state.model !== '' ? state.model : ''
+  $('model-btn').title = state.model !== '' ? state.model : '点击选择模型'
+}
+
+/** 打开模型选择弹窗。 */
+function openModelModal() {
+  const modal = $('model-modal')
+  modal.hidden = false
+  $('model-search').value = ''
+  renderModelList('')
+  $('model-search').focus()
+}
+
+function closeModelModal() { $('model-modal').hidden = true }
+
+/** 渲染模型列表（按供应商分组 + 搜索过滤）。 */
+function renderModelList(query) {
+  const box = $('model-list')
+  clear(box)
+  const needle = query.trim().toLowerCase()
+
+  const foot = $('model-foot')
+  clear(foot)
+
+  if (state.modelsFailed) {
+    foot.appendChild(el('span', null, '模型目录加载失败。'))
+    const retry = el('button', 'ghost-btn', '重试')
+    retry.type = 'button'
+    retry.addEventListener('click', () => { void reloadModels() })
+    foot.appendChild(retry)
+    box.appendChild(el('p', 'empty-note', '拿不到模型列表 —— 可能没有可用账号，或密钥受限。'))
+    return
+  }
+
+  if (state.models.length === 0) {
+    foot.appendChild(el('span', null, '目录为空'))
+    box.appendChild(el('p', 'empty-note', '当前没有任何可用模型。请先在管理面板登录账号。'))
+    return
+  }
+
+  const matched = needle === ''
+    ? state.models
+    : state.models.filter((m) => m.id.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle))
+
+  foot.appendChild(el('span', null, `共 ${state.models.length} 个模型${needle === '' ? '' : `，匹配 ${matched.length} 个`}`))
+
+  if (matched.length === 0) {
+    box.appendChild(el('p', 'empty-note', '没有匹配的模型。'))
+    return
+  }
+
+  // 按 provider 分组（`provider/model` 前缀）
+  const groups = new Map()
+  for (const model of matched) {
+    const slash = model.id.indexOf('/')
+    const group = slash > 0 ? model.id.slice(0, slash) : (model.provider || 'other')
+    const list = groups.get(group) ?? []
+    list.push(model)
+    groups.set(group, list)
+  }
+
+  for (const [group, list] of groups) {
+    const section = el('div', 'model-group')
+    section.appendChild(el('div', 'model-group-title', group))
+    for (const model of list) {
+      const item = el('div', `model-item${model.id === state.model ? ' active' : ''}`)
+      item.setAttribute('role', 'button')
+      item.setAttribute('tabindex', '0')
+      item.appendChild(el('span', 'model-item-name', model.id))
+      if (model.contextWindow > 0) {
+        item.appendChild(el('span', 'model-item-tag', `${Math.round(model.contextWindow / 1000)}K`))
+      }
+      const choose = () => {
+        selectModel(model.id)
+        closeModelModal()
+        updateComposerState()
+      }
+      item.addEventListener('click', choose)
+      item.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose() }
+      })
+      section.appendChild(item)
+    }
+    box.appendChild(section)
+  }
+}
+
+async function reloadModels() {
+  state.modelsFailed = false
+  const foot = $('model-foot')
+  clear(foot)
+  foot.appendChild(el('span', null, '正在重试…'))
+  await loadModels()
+  renderModelList($('model-search').value)
+  updateModelLabels()
+  updateEmptyState()
+}
+
+$('model-btn').addEventListener('click', openModelModal)
+$('model-close').addEventListener('click', closeModelModal)
+$('model-search').addEventListener('input', (event) => renderModelList(event.target.value))
+
+// ─────────────────────────── 会话列表 ───────────────────────────
+
+/**
+ * 加载会话列表。
+ * @param {boolean} reset 是否从第一页重新加载
+ */
+async function loadConversations(reset) {
+  const params = new URLSearchParams()
+  if (state.query !== '') params.set('q', state.query)
+  params.set('limit', String(PAGE_LIMIT))
+  if (!reset && state.nextCursor !== undefined) {
+    params.set('before', String(state.nextCursor.before))
+    params.set('beforeId', state.nextCursor.beforeId)
+  }
+
+  const res = await api(`/chat/api/conversations?${params.toString()}`)
+  if (res.status === 401) { showGate('密钥已失效，请重新连接。'); return }
+  if (!res.ok) { toast(`会话列表加载失败：${errorText(res)}`); return }
+
+  const incoming = Array.isArray(res.body.conversations) ? res.body.conversations : []
+  state.conversations = reset ? incoming : state.conversations.concat(incoming)
+  state.nextCursor = res.body.nextCursor
+  renderConversationList()
+}
+
+/** 渲染侧边栏列表。 */
+function renderConversationList() {
+  const box = $('conv-list')
+  clear(box)
+
+  if (state.conversations.length === 0) {
+    box.appendChild(el('p', 'empty-note', state.query !== '' ? '没有匹配的会话' : '还没有会话'))
+    $('conv-more').hidden = true
+    return
+  }
+
+  for (const conversation of state.conversations) {
+    const item = el('div', `sb-item${conversation.id === state.currentId ? ' active' : ''}`)
+    item.setAttribute('role', 'button')
+    item.setAttribute('tabindex', '0')
+
+    const body = el('div', 'sb-item-body')
+    body.appendChild(el('div', 'sb-item-title', conversation.title || '新对话'))
+    body.appendChild(el('div', 'sb-item-sub', relTime(conversation.updatedAt)))
+    item.appendChild(body)
+
+    const actions = el('div', 'sb-item-actions')
+
+    const rename = el('button', 'icon-btn tiny')
+    rename.type = 'button'
+    rename.title = '重命名'
+    rename.setAttribute('aria-label', '重命名会话')
+    setSvg(rename, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>')
+    rename.addEventListener('click', (event) => { event.stopPropagation(); openRename(conversation) })
+    actions.appendChild(rename)
+
+    const remove = el('button', 'icon-btn tiny')
+    remove.type = 'button'
+    remove.title = '删除'
+    remove.setAttribute('aria-label', '删除会话')
+    setSvg(remove, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>')
+    remove.addEventListener('click', (event) => {
+      event.stopPropagation()
+      void deleteConversation(conversation.id, conversation.title)
+    })
+    actions.appendChild(remove)
+
+    item.appendChild(actions)
+
+    const open = () => { void openConversation(conversation.id) }
+    item.addEventListener('click', open)
+    item.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); open() }
+    })
+    box.appendChild(item)
+  }
+
+  $('conv-more').hidden = state.nextCursor === undefined
+}
+
+let searchTimer
+$('search').addEventListener('input', (event) => {
+  const value = event.target.value
+  clearTimeout(searchTimer)
+  // 防抖：每输入一个字符就打一次搜索会对 DO 造成不必要的压力
+  searchTimer = setTimeout(() => {
+    state.query = value.trim()
+    void loadConversations(true)
+  }, 220)
+})
+
+$('load-more').addEventListener('click', () => { void loadConversations(false) })
+$('new-chat').addEventListener('click', () => { void startNewConversation() })
+
+// ─────────────────────────── 会话操作 ───────────────────────────
+
+/** 新建会话（**先清界面，落库延后到第一条消息**）。 */
+async function startNewConversation() {
+  if (state.streaming) stopStreaming()
+  state.currentId = ''
+  state.messages = []
+  state.hasMoreMessages = false
+  $('conv-title').textContent = '新对话'
+  $('rename-conv').hidden = true
+  renderMessages()
+  updateEmptyState()
+  highlightActiveConversation()
+  $('input').focus()
+  if (window.matchMedia('(max-width: 820px)').matches) closeSidebar()
+}
+
+/** 确保当前有一个会话（发送第一条消息时才真正建）。 */
+async function ensureConversation() {
+  if (state.currentId !== '') return state.currentId
+  const res = await api('/chat/api/conversations', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: state.model, params: state.params }),
+  })
+  if (!res.ok) {
+    toast(`创建会话失败：${errorText(res)}`)
+    return ''
+  }
+  const conversation = res.body.conversation
+  state.currentId = conversation.id
+  state.conversations.unshift(conversation)
+  $('rename-conv').hidden = false
+  renderConversationList()
+  return conversation.id
+}
+
+/** 打开既有会话。 */
+async function openConversation(id) {
+  if (state.streaming) stopStreaming()
+  if (state.currentId === id && state.messages.length > 0) {
+    if (window.matchMedia('(max-width: 820px)').matches) closeSidebar()
+    return
+  }
+  // ⚠️ 先切成空 + 显示加载态：否则用户点了没反应（等待期间界面完全静止）
+  state.currentId = id
+  state.messages = []
+  state.hasMoreMessages = false
+  renderMessages()
+  $('conv-title').textContent = '加载中…'
+  highlightActiveConversation()
+  if (window.matchMedia('(max-width: 820px)').matches) closeSidebar()
+
+  const [convRes, msgRes] = await Promise.all([
+    api(`/chat/api/conversations/${id}`),
+    api(`/chat/api/conversations/${id}/messages?limit=${PAGE_LIMIT}`),
+  ])
+
+  if (convRes.status === 404) {
+    toast('这个会话不存在（可能已被删除）')
+    state.currentId = ''
+    $('conv-title').textContent = '新对话'
+    updateEmptyState()
+    return
+  }
+  if (!convRes.ok) { toast(`会话加载失败：${errorText(convRes)}`); return }
+  if (!msgRes.ok) { toast(`消息加载失败：${errorText(msgRes)}`); return }
+
+  const conversation = convRes.body.conversation
+  $('conv-title').textContent = conversation.title || '新对话'
+  $('rename-conv').hidden = false
+  state.model = conversation.model !== '' ? conversation.model : state.model
+  state.params = Object.keys(conversation.params ?? {}).length > 0
+    ? { ...DEFAULT_PARAMS, ...conversation.params }
+    : state.params
+  saveParams()
+  updateModelLabels()
+
+  state.messages = Array.isArray(msgRes.body.messages) ? msgRes.body.messages : []
+  state.hasMoreMessages = msgRes.body.hasMore === true
+  renderMessages()
+  updateEmptyState()
+  scrollToBottom(true)
+}
+
+/**
+ * 保存一条消息。
+ *
+ * ⚠️ 幂等靠 `clientToken`：网络重试 / 用户连点两次会带**同一个** token，
+ * 服务端据此返回既有那条而不是插重复。
+ *
+ * @returns {{ok:boolean, message?:object, status:number}} 失败时 `status` 用于区分
+ *   「会话被删了（404）」与「会话消息满了（409）」。
+ */
+async function saveMessage(conversationId, payload) {
+  const res = await api(`/chat/api/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) return { ok: false, status: res.status, message: res.body }
+  return { ok: true, status: res.status, message: res.body.message, created: res.body.created !== false }
+}
+
+/** 改会话（标题 / 模型 / 参数）。 */
+async function patchConversation(id, patch, notify = true) {
+  const res = await api(`/chat/api/conversations/${id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!res.ok) {
+    if (notify) toast(`保存失败：${errorText(res)}`)
+    return false
+  }
+  const updated = res.body.conversation
+  // 同步到列表（tree-shaking 掉的详情不该让侧边栏显示旧标题）
+  const index = state.conversations.findIndex((c) => c.id === id)
+  if (index >= 0) state.conversations[index] = updated
+  renderConversationList()
+  return true
+}
+
+/** 删除会话。 */
+async function deleteConversation(id, title) {
+  const label = title || '这个会话'
+  if (!window.confirm(`删除「${label}」？\n\n会话记录会从服务端删除，不可恢复。`)) return
+
+  const res = await api(`/chat/api/conversations/${id}`, { method: 'DELETE' })
+  if (res.status === 404) {
+    // 已经不在了：也是「你想要的结果」，删掉本地那条即可
+    state.conversations = state.conversations.filter((c) => c.id !== id)
+    renderConversationList()
+    toast('会话已不存在')
+    return
+  }
+  if (!res.ok) { toast(`删除失败：${errorText(res)}`); return }
+
+  state.conversations = state.conversations.filter((c) => c.id !== id)
+  if (state.currentId === id) {
+    state.currentId = ''
+    state.messages = []
+    $('conv-title').textContent = '新对话'
+    $('rename-conv').hidden = true
+    renderMessages()
+    updateEmptyState()
+  }
+  renderConversationList()
+  toast('已删除')
+}
+
+/** 高亮当前会话。 */
+function highlightActiveConversation() {
+  const items = $('conv-list').querySelectorAll('.sb-item')
+  let index = 0
+  for (const conversation of state.conversations) {
+    const item = items[index]
+    index += 1
+    if (item === undefined) continue
+    item.classList.toggle('active', conversation.id === state.currentId)
+  }
+}
+
+// ─────────────────────────── 重命名 ───────────────────────────
+
+let renameTarget = ''
+
+function openRename(conversation) {
+  renameTarget = conversation.id
+  $('rename-modal').hidden = false
+  $('rename-input').value = conversation.title || ''
+  $('rename-input').focus()
+  $('rename-input').select()
+}
+
+function closeRename() {
+  $('rename-modal').hidden = true
+  renameTarget = ''
+}
+
+async function saveRename() {
+  const title = $('rename-input').value.trim()
+  if (title === '') { toast('标题不能为空'); return }
+  const id = renameTarget
+  closeRename()
+  const ok = await patchConversation(id, { title })
+  if (ok) {
+    if (state.currentId === id) $('conv-title').textContent = title
+    toast('已重命名')
+  }
+}
+
+$('rename-save').addEventListener('click', () => { void saveRename() })
+$('rename-cancel').addEventListener('click', closeRename)
+$('rename-close').addEventListener('click', closeRename)
+$('rename-input').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); void saveRename() }
+  if (event.key === 'Escape') closeRename()
+})
+$('rename-conv').addEventListener('click', () => {
+  const conversation = state.conversations.find((c) => c.id === state.currentId)
+  if (conversation !== undefined) openRename(conversation)
+})
+
+// ─────────────────────────── 渲染消息 ───────────────────────────
+
+/** 渲染整个消息区。 */
+function renderMessages() {
+  const box = $('thread-inner')
+  clear(box)
+
+  if (state.messages.length === 0) {
+    $('thread').hidden = true
+    return
+  }
+  $('thread').hidden = false
+
+  // 「加载更早的消息」
+  if (state.hasMoreMessages) {
+    const more = el('div', 'thread-bottom')
+    const button = el('button', 'ghost-btn', '加载更早的消息')
+    button.type = 'button'
+    button.addEventListener('click', () => { void loadOlderMessages(button) })
+    more.appendChild(button)
+    box.appendChild(more)
+  }
+
+  for (const message of state.messages) {
+    box.appendChild(buildMessageNode(message))
+  }
+}
+
+/**
+ * 构造一条消息的 DOM。
+ *
+ * @param {object} message `{id, seq, role, content, reasoning, status, model, createdAt, unsaved?}`
+ */
+function buildMessageNode(message) {
+  const isUser = message.role === 'user'
+  const wrap = el('div', `msg ${isUser ? 'user' : 'ai'}`)
+  wrap.dataset.id = message.id
+
+  if (!isUser) {
+    wrap.appendChild(el('div', 'avatar ai', 'AI'))
+  }
+
+  const body = el('div', 'msg-body')
+
+  // 思考内容（折叠）
+  if (!isUser && typeof message.reasoning === 'string' && message.reasoning !== '') {
+    const details = el('details', 'reasoning')
+    details.appendChild(el('summary', null, '思考过程'))
+    details.appendChild(el('div', null, message.reasoning))
+    body.appendChild(details)
+  }
+
+  const bubble = el('div', 'bubble')
+  // ⚠️ 用户消息是**纯文本**（`white-space: pre-wrap` 在 CSS 里）：
+  // 用户输入的 `*` 不该被当成 Markdown —— 他只说了字面上的那些字符。
+  // AI 消息才渲染 Markdown。
+  if (isUser) {
+    bubble.textContent = message.content
+  } else if (typeof message.content === 'string' && message.content !== '') {
+    bubble.appendChild(renderMarkdown(message.content))
+  }
+  body.appendChild(bubble)
+
+  // 元信息行 + 操作按钮
+  const meta = el('div', 'msg-meta')
+  if (!isUser && message.model !== undefined && message.model !== '') {
+    meta.appendChild(el('span', null, message.model))
+  }
+  if (message.status === 'error') meta.appendChild(el('span', 'badge err', '生成失败'))
+  if (message.status === 'stopped') meta.appendChild(el('span', 'badge stopped', '已停止'))
+  if (message.unsaved === true) meta.appendChild(el('span', 'badge err', '未保存'))
+
+  const actions = el('div', 'msg-actions')
+
+  // 复制
+  const copy = el('button', 'act', '复制')
+  copy.type = 'button'
+  copy.addEventListener('click', async () => {
+    const ok = await copyText(message.content ?? '')
+    toast(ok ? '已复制' : '复制失败，请手动选择')
+  })
+  actions.appendChild(copy)
+
+  if (!isUser) {
+    // 重新生成
+    const regen = el('button', 'act', '重新生成')
+    regen.type = 'button'
+    regen.addEventListener('click', () => { void regenerate(message.id) })
+    actions.appendChild(regen)
+  }
+
+  if (message.unsaved === true) {
+    const retry = el('button', 'act', '重试保存')
+    retry.type = 'button'
+    retry.addEventListener('click', () => { void retrySave(message) })
+    actions.appendChild(retry)
+  }
+
+  meta.appendChild(actions)
+  body.appendChild(meta)
+  wrap.appendChild(body)
+  return wrap
+}
+
+/** 渲染「正在生成」的气泡并返回它的内部节点（供流式更新）。 */
+function buildStreamingNode() {
+  const wrap = el('div', 'msg ai streaming')
+  wrap.appendChild(el('div', 'avatar ai', 'AI'))
+  const body = el('div', 'msg-body')
+  const bubble = el('div', 'bubble')
+  const typing = el('span', 'typing')
+  typing.appendChild(el('i'))
+  typing.appendChild(el('i'))
+  typing.appendChild(el('i'))
+  bubble.appendChild(typing)
+  body.appendChild(bubble)
+  wrap.appendChild(body)
+
+  const box = $('thread-inner')
+  box.appendChild(wrap)
+  $('thread').hidden = false
+  return { wrap, bubble, body }
+}
+
+/** 更新流式气泡的内容（增量）。 */
+/**
+ * 把 Markdown 渲染进气泡。
+ *
+ * ⚠️ 流式期间**每帧都整段重渲染**。看似浪费，但：
+ * - 增量解析 Markdown 需要维护跨帧的解析状态（未闭合的代码块、列表…），
+ *   而那正是「写一个 Markdown 解析器」最难的部分；
+ * - 单条消息通常几百到几千字符，一次 `renderMarkdown` 在毫秒级；
+ * - 重渲染保证**结果与「一次性渲染完整文本」逐字一致** —— 增量方案做不到这一点。
+ *
+ * 真正的风险是**滚动位置跳变**：新内容替换旧节点会让文本高度变化。
+ * 已由 `scrollToBottom(false)` 的「只在接近底部时跟随」兜住。
+ */
+function paintMarkdown(bubble, text, done) {
+  clear(bubble)
+  bubble.appendChild(renderMarkdown(text))
+  if (!done) bubble.appendChild(el('span', 'caret'))
+}
+
+/** 更新流式气泡的内容（增量）。 */
+function paintStreaming(target, text, done) {
+  clear(target.bubble)
+  if (text === '') {
+    if (!done) {
+      const typing = el('span', 'typing')
+      typing.appendChild(el('i'))
+      typing.appendChild(el('i'))
+      typing.appendChild(el('i'))
+      target.bubble.appendChild(typing)
+    }
+    return
+  }
+  paintMarkdown(target.bubble, text, done)
+}
+
+// ─────────────────────────── 滚动 ───────────────────────────
+
+/**
+ * 滚到底部。
+ *
+ * ⚠️ 只在「用户本来就在底部」时自动滚 —— 否则用户往上翻看历史时
+ * 每一帧都被拽回底部，那是最招人烦的缺陷之一。
+ */
+function scrollToBottom(force) {
+  const thread = $('thread')
+  if (force === true) {
+    thread.scrollTop = thread.scrollHeight
+    return
+  }
+  const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
+  if (nearBottom) thread.scrollTop = thread.scrollHeight
+}
+
+/** 加载更早的消息。 */
+async function loadOlderMessages(button) {
+  if (state.currentId === '' || state.messages.length === 0) return
+  button.disabled = true
+  button.textContent = '加载中…'
+  const firstSeqMessage = state.messages[0]
+  // ⚠️ 游标用 `seq`（服务端分配的稳定序号），**不用** `createdAt`：
+  // 同一毫秒插入两条是常态（一次请求落 user + assistant），
+  // 按时间分页会漏消息或重复。`seq` 由 `appendMessage` 单调分配，天然唯一。
+  const before = typeof firstSeqMessage.seq === 'number' ? firstSeqMessage.seq : 0
+  const res = await api(`/chat/api/conversations/${state.currentId}/messages?limit=${PAGE_LIMIT}&before=${before}`)
+  button.disabled = false
+  button.textContent = '加载更早的消息'
+  if (!res.ok) { toast(`加载失败：${errorText(res)}`); return }
+  const incoming = Array.isArray(res.body.messages) ? res.body.messages : []
+  if (incoming.length === 0) {
+    state.hasMoreMessages = false
+    renderMessages()
+    return
+  }
+  const thread = $('thread')
+  const previousHeight = thread.scrollHeight
+  state.messages = incoming.concat(state.messages)
+  state.hasMoreMessages = res.body.hasMore === true
+  renderMessages()
+  // ⚠️ 保持视觉位置：否则插入历史后视口会「跳」到别处
+  thread.scrollTop = thread.scrollHeight - previousHeight
+}
+
+// ─────────────────────────── 空状态与输入区状态 ───────────────────────────
+
+function updateEmptyState() {
+  const hasMessages = state.messages.length > 0
+  $('empty').hidden = hasMessages || $('gate').hidden === false
+  if (!hasMessages) {
+    $('empty-title').textContent = state.currentId === '' ? '开始新的对话' : '这个会话还没有消息'
+    $('empty-sub').textContent = state.modelsFailed
+      ? '模型目录加载失败，请点右上角重试。'
+      : state.models.length === 0
+        ? '还没有可用模型 —— 先去管理面板登录账号。'
+        : '选一个模型，然后随便问点什么。'
+  }
+}
+
+/** 更新发送/停止按钮与计数器。 */
+function updateComposerState() {
+  const input = $('input')
+  const hasText = input.value.trim() !== ''
+  $('send').hidden = state.streaming
+  $('stop').hidden = !state.streaming
+  $('send').disabled = !hasText || state.model === ''
+
+  const length = input.value.length
+  const counter = $('counter')
+  if (length > MAX_MESSAGE_CHARS * 0.8) {
+    counter.hidden = false
+    counter.textContent = `${length} / ${MAX_MESSAGE_CHARS}`
+    counter.className = `counter${length > MAX_MESSAGE_CHARS ? ' bad' : ' warn'}`
+  } else {
+    counter.hidden = true
+    counter.className = 'counter'
+  }
+}
+
+/**
+ * 自适应输入框高度。
+ *
+ * ⚠️ 先置 `auto` 再取 `scrollHeight`：不重置的话高度只会单调增长
+ * （删掉文字后框不会缩回去，这是最简单也最常见的实现缺陷）。
+ */
+function autoGrow() {
+  const input = $('input')
+  input.style.height = 'auto'
+  // 40vh 上限由 CSS 的 max-height 兜住，这里只负责「内容多高就多高」
+  input.style.height = `${input.scrollHeight}px`
+}
+
+$('input').addEventListener('input', () => {
+  autoGrow()
+  updateComposerState()
+})
+
+$('input').addEventListener('keydown', (event) => {
+  // Enter 发送，Shift+Enter 换行
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    void sendMessage()
+  }
+})
+
+$('send').addEventListener('click', () => { void sendMessage() })
+$('stop').addEventListener('click', () => stopStreaming())
+
+// ─────────────────────────── 发送与流式 ───────────────────────────
+
+/**
+ * 构造发给 `/v1/chat/completions` 的上下文。
+ *
+ * ⚠️ **只带 user/assistant 两种角色**，且**只带成功的**消息：
+ * - 失败/停止的半截回答不该进上下文（它会让模型顺着一段废话说下去）；
+ * - `unsaved` 的消息也照带 —— 内容是真的，用户就是想让模型看到它。
+ */
+function buildContext() {
+  const messages = []
+  for (const message of state.messages) {
+    if (message.role !== 'user' && message.role !== 'assistant') continue
+    if (message.role === 'assistant' && message.status !== 'done') continue
+    if (typeof message.content !== 'string' || message.content === '') continue
+    messages.push({ role: message.role, content: message.content })
+  }
+  return messages
+}
+
+/** 发送消息。 */
+async function sendMessage() {
+  const input = $('input')
+  const text = input.value.trim()
+  if (text === '' || state.streaming) return
+  if (text.length > MAX_MESSAGE_CHARS) { toast('消息太长，请分段发送'); return }
+  if (state.model === '') { toast('请先选择模型'); openModelModal(); return }
+
+  const conversationId = await ensureConversation()
+  if (conversationId === '') return
+
+  const userToken = newToken()
+  const userMessage = {
+    id: `local-${userToken}`,
+    role: 'user',
+    content: text,
+    reasoning: '',
+    status: 'done',
+    model: state.model,
+    createdAt: Date.now(),
+    clientToken: userToken,
+  }
+  state.messages.push(userMessage)
+  input.value = ''
+  autoGrow()
+  renderMessages()
+  updateComposerState()
+  updateEmptyState()
+  scrollToBottom(true)
+
+  // 落库用户消息（不等它 —— 生成不能因为一次写库而延迟开始）
+  const userSave = saveMessage(conversationId, {
+    role: 'user',
+    content: text,
+    status: 'done',
+    model: state.model,
+    clientToken: userToken,
+  }).then((result) => {
+    if (result.ok && result.message !== undefined) {
+      // 用服务端 id 替换本地 id（后续「重新生成」要用真实 id）
+      const target = state.messages.find((m) => m.clientToken === userToken)
+      if (target !== undefined) {
+        target.id = result.message.id
+        target.unsaved = false
+      }
+    } else if (result.status === 404) {
+      // 会话被删了（另一个标签页？）：重建一次并重试
+      state.currentId = ''
+      void ensureConversation()
+    } else {
+      const target = state.messages.find((m) => m.clientToken === userToken)
+      if (target !== undefined) target.unsaved = true
+      renderMessages()
+      toast('用户消息未能保存，可点「重试保存」')
+    }
+  })
+
+  await streamAssistant(conversationId, userSave)
+}
+
+/**
+ * 调用既有网关并逐帧渲染。
+ *
+ * ## 为什么用 `fetch` + `ReadableStream` 而不是 `EventSource`
+ *
+ * `EventSource` **不能带自定义请求头** —— 而鉴权必须走 `Authorization`。
+ * 且它只支持 GET（我们需要 POST 一个 JSON body）。
+ * ⇒ 用 `fetch` 读响应流，自己按 SSE 规则切帧。
+ */
+async function streamAssistant(conversationId, userSavePromise) {
+  const assistantToken = newToken()
+  const target = buildStreamingNode()
+  const controller = new AbortController()
+  state.abort = controller
+  state.streaming = true
+  updateComposerState()
+  scrollToBottom(true)
+
+  let content = ''
+  let reasoning = ''
+  let failed = ''
+  let stopped = false
+  let firstChunk = false
+
+  const body = {
+    model: state.model,
+    messages: buildContext(),
+    stream: true,
+  }
+  // 参数只在用户确实设过时才带 —— 少发字段就少一次「某家不认这个字段」的风险
+  if (typeof state.params.temperature === 'number') body.temperature = state.params.temperature
+  if (typeof state.params.max_tokens === 'number') body.max_tokens = state.params.max_tokens
+  if (typeof state.params.top_p === 'number') body.top_p = state.params.top_p
+
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${state.key}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+
+    if (!res.ok) {
+      // 错误体是 JSON（网关统一形状）——读出来给用户看，别只显示状态码
+      let detail = `HTTP ${res.status}`
+      try {
+        const text = await res.text()
+        const parsed = JSON.parse(text)
+        if (parsed?.error?.message !== undefined) detail = parsed.error.message
+        else detail = text.slice(0, 300)
+      } catch { /* 保持状态码 */ }
+      failed = detail
+    } else if (res.body === null) {
+      failed = '服务端没有返回内容'
+    } else {
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finished = false
+
+      while (!finished) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+
+        // SSE：事件以空行分隔；`data: {...}`
+        let boundary = buffer.indexOf('\n\n')
+        while (boundary >= 0) {
+          const chunk = buffer.slice(0, boundary)
+          buffer = buffer.slice(boundary + 2)
+          boundary = buffer.indexOf('\n\n')
+
+          for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data:')) continue
+            const payload = line.slice(5).trim()
+            if (payload === '') continue
+            if (payload === '[DONE]') { finished = true; break }
+            let frame
+            try { frame = JSON.parse(payload) } catch { continue }
+            if (frame?.error !== undefined) {
+              failed = typeof frame.error === 'string' ? frame.error : (frame.error?.message ?? '上游返回错误')
+              finished = true
+              break
+            }
+            const delta = frame?.choices?.[0]?.delta
+            if (delta === undefined) continue
+
+            const piece = typeof delta.content === 'string' ? delta.content : ''
+            // 部分供应商把思考内容放在 reasoning_content 里
+            const thinkPiece = typeof delta.reasoning_content === 'string'
+              ? delta.reasoning_content
+              : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
+            if (piece !== '' || thinkPiece !== '') {
+              if (!firstChunk) { firstChunk = true }
+              content += piece
+              reasoning += thinkPiece
+              paintStreaming(target, content, false)
+              scrollToBottom(false)
+            }
+          }
+          if (finished) break
+        }
+      }
+      try { await reader.cancel() } catch { /* 已关闭 */ }
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      stopped = true
+    } else if (controller.signal.aborted) {
+      stopped = true
+    } else {
+      // ⚠️ 网络中断：明确告知，而不是显示一个空回答
+      failed = `网络中断：${error instanceof Error ? error.message : String(error)}`
+    }
+  } finally {
+    state.streaming = false
+    state.abort = undefined
+    updateComposerState()
+  }
+
+  // 收尾渲染
+  const status = failed !== '' ? 'error' : stopped ? 'stopped' : 'done'
+  paintStreaming(target, content, true)
+  target.wrap.remove()
+
+  const assistantMessage = {
+    id: `local-${assistantToken}`,
+    role: 'assistant',
+    content,
+    reasoning,
+    status,
+    model: state.model,
+    createdAt: Date.now(),
+    clientToken: assistantToken,
+  }
+
+  if (content === '' && status === 'error') {
+    // 完全没有内容：把错误本身**渲染成一条消息**，而不是留在空气里
+    assistantMessage.content = `⚠️ ${failed}`
+  } else if (content === '' && status === 'stopped') {
+    assistantMessage.content = '（已停止生成，没有收到任何内容）'
+  }
+
+  state.messages.push(assistantMessage)
+  renderMessages()
+  updateEmptyState()
+  scrollToBottom(false)
+
+  // 落库 assistant 消息
+  await userSavePromise
+  const saved = await saveMessage(conversationId, {
+    role: 'assistant',
+    content: assistantMessage.content,
+    reasoning: assistantMessage.reasoning,
+    status: assistantMessage.status,
+    model: assistantMessage.model,
+    clientToken: assistantToken,
+  })
+  if (saved.ok && saved.message !== undefined) {
+    const target2 = state.messages.find((m) => m.clientToken === assistantToken)
+    if (target2 !== undefined) target2.id = saved.message.id
+  } else {
+    const target2 = state.messages.find((m) => m.clientToken === assistantToken)
+    if (target2 !== undefined) target2.unsaved = true
+    renderMessages()
+    toast('回答未能保存到服务器（内容仍在页面上）')
+  }
+
+  // 自动命名：只在默认标题时做一次
+  void maybeAutoTitle(conversationId, assistantMessage)
+
+  if (status === 'error' && failed !== '') {
+    showNotice(failed, true)
+  } else {
+    hideNotice()
+  }
+}
+
+/** 停止生成。 */
+function stopStreaming() {
+  if (!state.streaming) return
+  if (state.abort !== undefined) state.abort.abort()
+}
+
+/** 显示输入框上方的提示条。 */
+function showNotice(text, isError) {
+  const box = $('notice')
+  box.textContent = text
+  box.className = isError ? 'notice err' : 'notice'
+  box.hidden = false
+}
+
+function hideNotice() {
+  $('notice').hidden = true
+}
+
+// ─────────────────────────── 自动标题 ───────────────────────────
+
+/**
+ * 用首条用户消息生成标题（**只在当前标题还是默认值时**）。
+ *
+ * ⚠️ 条件必须严格：用户手动改过名之后，任何自动标题都会把它冲掉 ——
+ * 那是「系统覆盖用户输入」的典型缺陷。
+ */
+async function maybeAutoTitle(conversationId, assistantMessage) {
+  void assistantMessage
+  const conversation = state.conversations.find((c) => c.id === conversationId)
+  if (conversation === undefined) return
+  if (conversation.title !== '新对话') return
+  const firstUser = state.messages.find((m) => m.role === 'user')
+  if (firstUser === undefined) return
+
+  const title = deriveTitleLocal(firstUser.content)
+  const ok = await patchConversation(conversationId, { title }, false)
+  if (ok && state.currentId === conversationId) $('conv-title').textContent = title
+}
+
+/**
+ * 本地生成标题（与服务端 `deriveTitle` **同口径**）。
+ *
+ * ⚠️ 前端也要一份的理由：标题要**立刻**显示，等一次 PATCH 往返会有明显的延迟感。
+ * 而后端那一份用于「服务端自己建会话时」（保证两边规则一致，改了要同时改）。
+ */
+function deriveTitleLocal(content) {
+  const firstLine = String(content ?? '').split(/\r?\n/).find((line) => line.trim() !== '') ?? ''
+  const flat = firstLine
+    .replace(/^\s{0,3}(#{1,6}|[-*+]|\d+\.|>)\s+/, '')
+    .replace(/`{1,3}/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (flat === '') return '新对话'
+  return flat.length <= 40 ? flat : `${flat.slice(0, 39)}…`
+}
+
+// ─────────────────────────── 重新生成 ───────────────────────────
+
+/**
+ * 重新生成某条 assistant 消息。
+ *
+ * ⚠️ 正确做法是**截断到它之前**，再重跑：
+ * 只删这一条而保留之后的对话，会让上下文出现「两条并列的回答」，
+ * 模型接着哪一条说下去都是错的。
+ */
+async function regenerate(messageId) {
+  if (state.streaming) { toast('请先停止当前生成'); return }
+  const index = state.messages.findIndex((m) => m.id === messageId)
+  if (index < 0) { toast('找不到这条消息'); return }
+
+  // 找到它对应的用户消息（往前第一条 user）
+  let userIndex = -1
+  for (let i = index; i >= 0; i -= 1) {
+    if (state.messages[i].role === 'user') { userIndex = i; break }
+  }
+  if (userIndex < 0) { toast('这条回答前面没有用户消息，无法重新生成'); return }
+
+  if (state.currentId !== '') {
+    const res = await api(`/chat/api/messages/${messageId}/truncate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ conversationId: state.currentId }),
+    })
+    if (!res.ok && res.status !== 404) {
+      toast(`服务端截断失败：${errorText(res)}`)
+      return
+    }
+  }
+
+  // 本地截断：只留到 user 消息为止
+  state.messages = state.messages.slice(0, userIndex + 1)
+  renderMessages()
+  scrollToBottom(true)
+
+  await streamAssistant(state.currentId, Promise.resolve())
+}
+
+// ─────────────────────────── 重试保存 ───────────────────────────
+
+/** 重试保存一条标记为「未保存」的消息。 */
+async function retrySave(message) {
+  if (state.currentId === '') { toast('会话已不存在，无法保存'); return }
+  const saved = await saveMessage(state.currentId, {
+    role: message.role,
+    content: message.content,
+    reasoning: message.reasoning ?? '',
+    status: message.status,
+    model: message.model,
+    clientToken: message.clientToken,
+  })
+  if (!saved.ok) {
+    const exists = await api(`/chat/api/conversations/${state.currentId}`)
+    if (exists.status === 404) {
+      toast('这个会话已在服务端被删除，无法保存')
+      return
+    }
+    toast(`仍然失败：${errorText(saved)}`)
+    return
+  }
+  message.unsaved = false
+  if (saved.message !== undefined) message.id = saved.message.id
+  renderMessages()
+  toast('已保存')
+}
+
+// ─────────────────────────── 侧边栏 ───────────────────────────
+
+function openSidebar() {
+  $('app').classList.remove('sb-hidden')
+  $('overlay').hidden = false
+  try { localStorage.setItem(SIDEBAR_STORAGE, 'open') } catch { /* ignore */ }
+}
+
+function closeSidebar() {
+  $('app').classList.add('sb-hidden')
+  $('overlay').hidden = true
+  try { localStorage.setItem(SIDEBAR_STORAGE, 'closed') } catch { /* ignore */ }
+}
+
+$('toggle-sidebar').addEventListener('click', () => {
+  if ($('app').classList.contains('sb-hidden')) openSidebar()
+  else closeSidebar()
+})
+$('overlay').addEventListener('click', closeSidebar)
+
+// ─────────────────────────── 设置 ───────────────────────────
+
+function loadParams() {
+  try {
+    const raw = localStorage.getItem(PARAMS_STORAGE)
+    if (raw === null) return { ...DEFAULT_PARAMS }
+    const parsed = JSON.parse(raw)
+    const out = { ...DEFAULT_PARAMS }
+    if (typeof parsed.temperature === 'number') out.temperature = parsed.temperature
+    if (typeof parsed.max_tokens === 'number') out.max_tokens = parsed.max_tokens
+    return out
+  } catch {
+    return { ...DEFAULT_PARAMS }
+  }
+}
+
+function saveParams() {
+  try { localStorage.setItem(PARAMS_STORAGE, JSON.stringify(state.params)) } catch { /* ignore */ }
+}
+
+function openSettings() {
+  $('settings-modal').hidden = false
+  $('set-temp').value = String(state.params.temperature ?? DEFAULT_PARAMS.temperature)
+  $('set-temp-out').textContent = Number($('set-temp').value).toFixed(1)
+  $('set-maxtok').value = String(state.params.max_tokens ?? DEFAULT_PARAMS.max_tokens)
+  $('set-maxtok-out').textContent = String($('set-maxtok').value)
+  // 只显示前缀，完整密钥不渲染到 DOM（防截屏/共享屏幕时泄漏）
+  $('set-key').value = state.key !== '' ? `${state.key.slice(0, 9)}…（已保存）` : '（未设置）'
+}
+
+function closeSettings() { $('settings-modal').hidden = true }
+
+$('open-settings').addEventListener('click', openSettings)
+$('settings-close').addEventListener('click', closeSettings)
+$('set-temp').addEventListener('input', (event) => {
+  $('set-temp-out').textContent = Number(event.target.value).toFixed(1)
+})
+$('set-maxtok').addEventListener('input', (event) => {
+  $('set-maxtok-out').textContent = event.target.value
+})
+
+$('settings-save').addEventListener('click', () => {
+  state.params = {
+    temperature: Number($('set-temp').value),
+    max_tokens: Math.round(Number($('set-maxtok').value)),
+  }
+  saveParams()
+  if (state.currentId !== '') void patchConversation(state.currentId, { params: state.params }, false)
+  closeSettings()
+  toast('参数已保存')
+})
+
+$('settings-reset').addEventListener('click', () => {
+  state.params = { ...DEFAULT_PARAMS }
+  saveParams()
+  $('set-temp').value = String(DEFAULT_PARAMS.temperature)
+  $('set-temp-out').textContent = DEFAULT_PARAMS.temperature.toFixed(1)
+  $('set-maxtok').value = String(DEFAULT_PARAMS.max_tokens)
+  $('set-maxtok-out').textContent = String(DEFAULT_PARAMS.max_tokens)
+  toast('已恢复默认')
+})
+
+$('set-key-change').addEventListener('click', () => {
+  closeSettings()
+  state.key = ''
+  saveKey('')
+  showGate('')
+})
+
+$('set-key-clear').addEventListener('click', () => {
+  if (!window.confirm('清除这台浏览器上的密钥？\n\n聊天记录仍保存在服务端，换回同一把密钥即可看到。')) return
+  closeSettings()
+  state.key = ''
+  saveKey('')
+  state.conversations = []
+  state.messages = []
+  state.currentId = ''
+  renderConversationList()
+  renderMessages()
+  showGate('')
+})
+
+// 点遮罩关闭弹窗
+for (const [id, close] of [
+  ['model-modal', closeModelModal],
+  ['settings-modal', closeSettings],
+  ['rename-modal', closeRename],
+]) {
+  $(id).addEventListener('click', (event) => {
+    // 只在点到遮罩本身（不是内容）时关闭
+    if (event.target === $(id)) close()
+  })
+}
+
+// Esc 关闭最上层弹窗 / 停止生成
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return
+  if (!$('rename-modal').hidden) { closeRename(); return }
+  if (!$('settings-modal').hidden) { closeSettings(); return }
+  if (!$('model-modal').hidden) { closeModelModal(); return }
+  if (state.streaming) stopStreaming()
+})
+
+// ─────────────────────────── 启动 ───────────────────────────
+
+/**
+ * 初始化。
+ *
+ * ⚠️ 主题必须**在首帧之前**应用（这里在脚本顶部就做）——
+ * 等 DOMContentLoaded 会让浅色用户先看到一帧深色闪烁。
+ */
+function init() {
+  let theme = 'auto'
+  try { theme = localStorage.getItem(THEME_STORAGE) ?? 'auto' } catch { /* ignore */ }
+  applyTheme(theme)
+
+  state.params = loadParams()
+
+  // 移动端默认收起侧边栏（首帧就要是收起的，否则会看到抽屉「滑进来」）
+  const isMobile = window.matchMedia('(max-width: 820px)').matches
+  let sidebarPref = ''
+  try { sidebarPref = localStorage.getItem(SIDEBAR_STORAGE) ?? '' } catch { /* ignore */ }
+  if (isMobile ? sidebarPref !== 'open' : sidebarPref === 'closed') closeSidebar()
+  else openSidebar()
+
+  state.key = loadKey()
+  updateComposerState()
+  updateModelLabels()
+
+  if (state.key === '') {
+    showGate('')
+  } else {
+    void connect(state.key)
+  }
+}
+
+init()

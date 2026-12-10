@@ -1,0 +1,500 @@
+/**
+ * Markdown 渲染器（**纯 DOM 构造，零 innerHTML**）。
+ *
+ * ## 为什么自己写而不引 marked / markdown-it
+ *
+ * 1. **体积**：这两个库各约 30–50 KB（min），而本项目**没有前端构建步骤**
+ *    （面板资源是 Text 模块直接 import 的字符串）。引入它们就要加打包器、
+ *    加 node_modules 依赖、改 CSP —— 为一个页面重构整个发布流程，代价不对等。
+ * 2. **安全**：它们默认输出 HTML 字符串，必须再配 DOMPurify（又一个库），
+ *    而 `innerHTML` 赋值在本仓库是**被不变量测试禁止**的。
+ *    用 DOM API 构造则「注入」在结构上就不可能发生 —— 不存在需要净化的路径。
+ * 3. **够用**：聊天里出现的 Markdown 子集很小（标题/列表/代码/引用/表格/强调）。
+ *
+ * ## 安全纪律（逐条对应要求 §4）
+ *
+ * - 所有文本一律 `textContent`，**从不**拼 HTML 字符串；
+ * - 链接只放行 `http:` / `https:` / `mailto:`，其余（含 `javascript:` / `data:`）
+ *   直接降级成纯文本 —— 不是「过滤掉 href」，而是**根本不创建 `<a>`**；
+ * - 外链一律 `rel="noopener noreferrer"` + `target="_blank"`；
+ * - 图片**不渲染**：`![](url)` 会变成可见的链接文本。
+ *   理由与网关层一致（AGENTS.md §7.1 第 3 条：不下载 http(s) 图片 URL）——
+ *   在浏览器里渲染远端图片等于把「用户正在看这条回答」泄露给第三方，
+ *   而聊天内容本身是私密的。
+ */
+
+import { highlightCode } from './highlight.js'
+
+/** 允许的链接协议（白名单，不是黑名单）。 */
+const SAFE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
+
+/**
+ * 解析链接目标，返回安全的 href 或 `undefined`。
+ *
+ * ⚠️ 用 `new URL(value, location.href)` 归一化后再判协议：
+ * 只看字符串前缀（`startsWith('http')`）会被
+ * `java\nscript:`、`  javascript:`、`JaVaScRiPt:` 这类绕过。
+ * URL 解析器会把它们都归一成 `javascript:`。
+ *
+ * ⚠️ **本文件是浏览器直接加载的模块，不能用 TypeScript 语法**。
+ * 我在第一版里给它写了 `function safeHref(raw: string): string | undefined`，
+ * 结果浏览器报 `SyntaxError: Unexpected token ':'` —— 而**整个模块因此加载失败**，
+ * 页面表现为「一片空白、什么都不报」。
+ * `.txt` 后缀只告诉 Wrangler「当文本发出去」，**没有任何转译**。
+ */
+function safeHref(raw) {
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  let url
+  try {
+    url = new URL(trimmed, location.href)
+  } catch {
+    return undefined
+  }
+  return SAFE_PROTOCOLS.has(url.protocol) ? url.href : undefined
+}
+
+/** 建元素的小工具（属性只接受字符串，杜绝意外传对象）。 */
+function el(tag, className, text) {
+  const node = document.createElement(tag)
+  if (className) node.className = className
+  if (text !== undefined) node.textContent = text
+  return node
+}
+
+// ─────────────────────────── 行内解析 ───────────────────────────
+
+/**
+ * 行内标记的正则。
+ *
+ * 顺序**有意义**：代码优先级最高（代码里的 `*` 不该被当成斜体），
+ * 其次是链接、图片、粗体、斜体、删除线、行内代码。
+ * 用 `exec` 循环（全局 lastIndex）逐段消费，未匹配的部分作为纯文本。
+ */
+/**
+ * 行内标记的**源码**（字符串，不是 RegExp 实例）。
+ *
+ * ## ⚠️ 用**命名分组**，不要用位置解构（两个真实缺陷，2026-12-10）
+ *
+ * **缺陷一：位置解构错位。** 原实现把 14 个捕获组按位置解构：
+ *
+ * ```js
+ * const [full, codeTick, codeBody, , imgAlt, imgSrc, linkText, linkHref, , boldMark, …] = match
+ * ```
+ *
+ * 但那 14 个组的**实际顺序**是
+ * `codeTick, codeBody, imgAlt, imgSrc, linkText, linkHref, linkTitle, url, boldMark, boldBody, emMark, emBody, strikeMark, strikeBody`
+ * —— 中间多了一个 `linkTitle`，于是从 `imgAlt` 起**全部错一位**：
+ *
+ * | 代码以为 | 实际拿到 | 后果 |
+ * |---|---|---|
+ * | `imgAlt` | `imgSrc` | 图片 alt 变成 URL |
+ * | `linkHref` | `linkTitle` | **链接拿不到 href ⇒ 退化成纯文本** |
+ * | `strikeMark` | `undefined` | **`~~删除~~` 整段被丢弃**（既不渲染也不显示） |
+ * | `emMark`/`emBody` | 侥幸对上 | 但配合上面的错位产出**空 `<em>`** |
+ *
+ * ⚠️ 这类缺陷**不会报错**：页面照常渲染，只是「有几样东西默默消失/变形」。
+ * 静态断言也抓不到（代码「看起来」没问题），必须**真的渲染一次并检查节点**。
+ *
+ * ⇒ 改用命名分组 + `match.groups`：**名字对不上就是 `undefined`**，
+ * 而不是「悄悄拿到邻居的值」。多一个分组也不会再连锁错位。
+ *
+ * **缺陷二：递归共享 `lastIndex`。** 见 {@link newInlinePattern}。
+ */
+const INLINE_SOURCE = [
+  // 行内代码：`code`（不允许跨行 —— 跨行的反引号通常是格式错误，当文本更安全）
+  '(?<codeTick>`+)(?<codeBody>[^`\\n]+?)\\k<codeTick>',
+  // 图片：![alt](src) —— 只登记为链接文本（见文件头的「不渲染图片」）
+  '!\\[(?<imgAlt>[^\\]\\n]*)\\]\\((?<imgSrc>[^)\\s]+)\\)',
+  // 链接：[text](href "title")
+  '\\[(?<linkText>[^\\]\\n]*)\\]\\((?<linkHref>[^)\\s]+)(?:\\s+"(?<linkTitle>[^"]*)")?\\)',
+  // 裸 URL（http/https）
+  '(?<bareUrl>https?://[^\\s<>()\\[\\]]+)',
+  // 粗体
+  '(?<boldMark>\\*\\*|__)(?=\\S)(?<boldBody>[\\s\\S]+?)\\k<boldMark>',
+  // 斜体
+  '(?<emMark>\\*|_)(?=\\S)(?<emBody>[\\s\\S]+?)\\k<emMark>',
+  // 删除线
+  '(?<strikeMark>~~)(?=\\S)(?<strikeBody>[\\s\\S]+?)\\k<strikeMark>',
+].join('|')
+
+/**
+ * 建一个**全新的**行内正则。
+ *
+ * ⚠️ 每次调用都新建（而不是复用模块级对象）：`renderInline` 会递归，
+ * 而带 `g` 的正则把 `lastIndex` 存在**对象自身**上。共享实例时，
+ * 内层调用的 `lastIndex = 0` 会把**外层循环的游标也清零** ⇒
+ * 外层下一次 `exec` 又命中同一处 ⇒ 又递归 ⇒ **无限循环，主线程卡死**。
+ *
+ * 症状极具迷惑性：整页 `Runtime.evaluate` 超时、连 `document.title` 都读不到，
+ * 看起来像「浏览器卡了」。而且**只有含 `**` / `_` / `~~` 的文本**会触发。
+ *
+ * 代价是每次解析编译一次正则 —— 对几千字符的消息完全可忽略。
+ */
+function newInlinePattern() {
+  return new RegExp(INLINE_SOURCE, 'g')
+}
+
+/**
+ * 解析一段行内文本，把节点追加到 `parent`。
+ *
+ * @param {Node} parent
+ * @param {string} text
+ */
+function renderInline(parent, text) {
+  const pattern = newInlinePattern()
+  let last = 0
+  let match = pattern.exec(text)
+  while (match !== null) {
+    // ⚠️ **零宽匹配必须手动推进**，否则 `lastIndex` 不前进 ⇒ 死循环。
+    // 本表达式理论上不会匹配空串，但递归 + 用户输入是不可信组合，
+    // 这类保护的成本是一行代码，比「线上卡死」便宜得多。
+    if (match[0].length === 0) {
+      pattern.lastIndex += 1
+      match = pattern.exec(text)
+      continue
+    }
+
+    if (match.index > last) {
+      parent.appendChild(document.createTextNode(text.slice(last, match.index)))
+    }
+
+    // ⚠️ 用 `groups`（命名分组）而不是位置解构 —— 见 INLINE_SOURCE 的说明。
+    // 没参与匹配的分支，其命名组是 `undefined`，判据据此分流。
+    const g = match.groups ?? {}
+    const full = match[0]
+
+    if (g.codeBody !== undefined) {
+      parent.appendChild(el('code', null, g.codeBody))
+    } else if (g.imgAlt !== undefined || g.linkText !== undefined) {
+      const isImage = g.imgAlt !== undefined
+      const label = isImage ? g.imgAlt : (g.linkText ?? '')
+      const target = isImage ? g.imgSrc : g.linkHref
+      const href = target === undefined ? undefined : safeHref(target)
+      if (href === undefined) {
+        // ⚠️ 危险协议 = **不创建 `<a>`**，原样显示成文本。
+        // 只删 href 会留下一个「点了没反应」的链接，用户不知道发生了什么；
+        // 而显示原文能让「这条回答里有可疑链接」这件事本身可见。
+        parent.appendChild(document.createTextNode(isImage ? `[图片] ${label}` : label))
+      } else {
+        const anchor = el('a', null, isImage ? `${label || '图片'}（链接）` : label)
+        anchor.href = href
+        anchor.target = '_blank'
+        anchor.rel = 'noopener noreferrer'
+        parent.appendChild(anchor)
+      }
+    } else if (g.bareUrl !== undefined) {
+      // 裸 URL：直接做成链接（同样过协议白名单 —— 它就是 http(s)，必过）
+      const href = safeHref(g.bareUrl)
+      if (href === undefined) {
+        parent.appendChild(document.createTextNode(g.bareUrl))
+      } else {
+        const anchor = el('a', null, g.bareUrl)
+        anchor.href = href
+        anchor.target = '_blank'
+        anchor.rel = 'noopener noreferrer'
+        parent.appendChild(anchor)
+      }
+    } else if (g.boldBody !== undefined) {
+      const strong = el('strong')
+      renderInline(strong, g.boldBody)
+      parent.appendChild(strong)
+    } else if (g.emBody !== undefined) {
+      const em = el('em')
+      renderInline(em, g.emBody)
+      parent.appendChild(em)
+    } else if (g.strikeBody !== undefined) {
+      const del = el('del')
+      renderInline(del, g.strikeBody)
+      parent.appendChild(del)
+    } else {
+      // ⚠️ **兜底：认不出就把原文吐出来**（而不是静默吞掉）。
+      // 这个分支正是上面「位置错位」缺陷的对照面 —— 那时 `~~删除~~`
+      // 命中了正则却没被任何分支接住，于是**整段消失**。
+      // 宁可显示成原始记号，也不能让内容凭空不见。
+      parent.appendChild(document.createTextNode(full))
+    }
+
+    last = match.index + full.length
+    match = pattern.exec(text)
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)))
+}
+
+// ─────────────────────────── 块级解析 ───────────────────────────
+
+/** 代码块围栏。 */
+const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)\s*$/
+
+/** 表格分隔行：`|---|:--:|`。 */
+const TABLE_SEPARATOR = /^\s*\|?[\s:|-]+\|[\s:|-]*$/
+
+/** 无序列表项。 */
+const UL_ITEM = /^(\s*)([-*+])\s+(.*)$/
+
+/** 有序列表项。 */
+const OL_ITEM = /^(\s*)(\d+)[.)]\s+(.*)$/
+
+/** 建一个带复制按钮的代码块。 */
+function buildCodeBlock(code, lang) {
+  const wrap = el('pre')
+  const head = el('div', 'code-head')
+  head.appendChild(el('span', null, lang === '' ? '代码' : lang))
+
+  const copy = el('button', 'code-copy', '复制')
+  copy.type = 'button'
+  copy.setAttribute('aria-label', '复制代码')
+  copy.addEventListener('click', () => {
+    copyText(code).then((ok) => {
+      copy.textContent = ok ? '已复制' : '复制失败'
+      setTimeout(() => { copy.textContent = '复制' }, 1500)
+    })
+  })
+  head.appendChild(copy)
+  wrap.appendChild(head)
+
+  const codeEl = el('code')
+  // ⚠️ 高亮结果**只由 DOM 节点构造**（`highlightCode` 返回节点数组），
+  // 不返回 HTML 字符串 —— 否则又要回到「谁负责转义」的问题上。
+  const tokens = highlightCode(code, lang)
+  for (const token of tokens) codeEl.appendChild(token)
+  wrap.appendChild(codeEl)
+  return wrap
+}
+
+/**
+ * 把 Markdown 文本渲染成 DocumentFragment。
+ *
+ * @param {string} text
+ * @returns {DocumentFragment}
+ */
+export function renderMarkdown(text) {
+  const fragment = document.createDocumentFragment()
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
+
+  let i = 0
+  /** 当前累积的段落行。 */
+  let paragraph = []
+  /** 当前累积的列表项（连续同类列表合并成一个 <ul>/<ol>）。 */
+  let list = null
+
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return
+    const p = el('p')
+    renderInline(p, paragraph.join('\n'))
+    fragment.appendChild(p)
+    paragraph = []
+  }
+
+  const flushList = () => {
+    if (list === null) return
+    fragment.appendChild(list)
+    list = null
+  }
+
+  /** 结束当前的块（段落与列表都要收）。 */
+  const flushAll = () => { flushParagraph(); flushList() }
+
+  while (i < lines.length) {
+    const line = lines[i] ?? ''
+
+    // ── 代码围栏 ──
+    const fenceOpen = FENCE.exec(line)
+    if (fenceOpen !== null) {
+      flushAll()
+      const marker = fenceOpen[1]
+      const lang = (fenceOpen[2] ?? '').toLowerCase()
+      const body = []
+      i += 1
+      // ⚠️ 直到遇到**同种**且不短于开启符的围栏才结束：``` 内容里可以有 ``
+      for (; i < lines.length; i += 1) {
+        const candidate = lines[i] ?? ''
+        const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(candidate)
+        if (close !== null && close[1][0] === marker[0] && close[1].length >= marker.length) {
+          i += 1
+          break
+        }
+        body.push(candidate)
+      }
+      fragment.appendChild(buildCodeBlock(body.join('\n'), lang))
+      continue
+    }
+
+    // ── 表格 ──
+    if (line.includes('|') && TABLE_SEPARATOR.test(lines[i + 1] ?? '')) {
+      flushAll()
+      const headerCells = splitRow(line)
+      const rows = []
+      i += 2
+      while (i < lines.length && (lines[i] ?? '').includes('|') && (lines[i] ?? '').trim() !== '') {
+        rows.push(splitRow(lines[i] ?? ''))
+        i += 1
+      }
+      const wrap = el('div', 'table-wrap')
+      const table = el('table')
+      const thead = el('thead')
+      const headRow = el('tr')
+      for (const cell of headerCells) {
+        const th = el('th')
+        renderInline(th, cell)
+        headRow.appendChild(th)
+      }
+      thead.appendChild(headRow)
+      table.appendChild(thead)
+      const tbody = el('tbody')
+      for (const row of rows) {
+        const tr = el('tr')
+        for (let c = 0; c < headerCells.length; c += 1) {
+          const td = el('td')
+          renderInline(td, row[c] ?? '')
+          tr.appendChild(td)
+        }
+        tbody.appendChild(tr)
+      }
+      table.appendChild(tbody)
+      wrap.appendChild(table)
+      fragment.appendChild(wrap)
+      continue
+    }
+
+    // ── 标题 ──
+    const heading = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line)
+    if (heading !== null) {
+      flushAll()
+      const level = Math.min(heading[1].length, 4) // 只用 h1–h4：h5/h6 在气泡里太小
+      const node = el(`h${level}`)
+      renderInline(node, heading[2] ?? '')
+      fragment.appendChild(node)
+      i += 1
+      continue
+    }
+
+    // ── 分隔线 ──
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      flushAll()
+      fragment.appendChild(el('hr'))
+      i += 1
+      continue
+    }
+
+    // ── 引用 ──
+    if (/^\s{0,3}>\s?/.test(line)) {
+      flushAll()
+      const quoted = []
+      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i] ?? '')) {
+        quoted.push((lines[i] ?? '').replace(/^\s{0,3}>\s?/, ''))
+        i += 1
+      }
+      const quote = el('blockquote')
+      // 递归渲染引用内部（支持引用里再放列表/代码）
+      quote.appendChild(renderMarkdown(quoted.join('\n')))
+      fragment.appendChild(quote)
+      continue
+    }
+
+    // ── 列表 ──
+    const ul = UL_ITEM.exec(line)
+    const ol = OL_ITEM.exec(line)
+    if (ul !== null || ol !== null) {
+      flushParagraph()
+      const ordered = ol !== null
+      const indent = (ordered ? ol[1] : ul[1]).length
+      const content = ordered ? (ol[3] ?? '') : (ul[3] ?? '')
+
+      // ⚠️ 缩进更深 => 属于上一项的子列表。
+      // 这里用一个简化的两层处理：把子项作为独立的 <ul> 塞进上一项的 <li>。
+      // 三层以上的嵌套在聊天里几乎不会出现，为它写完整解析器不划算。
+      if (list !== null && indent >= 2) {
+        const parentLi = list.lastElementChild
+        if (parentLi !== null) {
+          let nested = parentLi.querySelector(':scope > ul, :scope > ol')
+          if (nested === null) {
+            nested = el(ordered ? 'ol' : 'ul')
+            parentLi.appendChild(nested)
+          }
+          const li = el('li')
+          renderInline(li, content)
+          nested.appendChild(li)
+          i += 1
+          continue
+        }
+      }
+
+      // 换了一种列表（有序↔无序）⇒ 开新列表
+      const wantTag = ordered ? 'OL' : 'UL'
+      if (list === null || list.tagName !== wantTag) {
+        flushList()
+        list = el(ordered ? 'ol' : 'ul')
+      }
+      const li = el('li')
+      renderInline(li, content)
+      list.appendChild(li)
+      i += 1
+      continue
+    }
+
+    // ── 空行：结束当前块 ──
+    if (line.trim() === '') {
+      flushAll()
+      i += 1
+      continue
+    }
+
+    // ── 普通段落行 ──
+    flushList()
+    paragraph.push(line)
+    i += 1
+  }
+
+  flushAll()
+  return fragment
+}
+
+/** 拆分表格行成单元格（去掉首尾的空 `|`）。 */
+function splitRow(line) {
+  let text = line.trim()
+  if (text.startsWith('|')) text = text.slice(1)
+  if (text.endsWith('|')) text = text.slice(0, -1)
+  return text.split('|').map((cell) => cell.trim())
+}
+
+// ─────────────────────────── 剪贴板 ───────────────────────────
+
+/**
+ * 复制文本到剪贴板。
+ *
+ * ⚠️ 必须有 `execCommand` 兜底：`navigator.clipboard` **只在安全上下文**
+ *（https 或 localhost）可用。而用户完全可能用 `http://192.168.x.x` 访问
+ * 自建服务 —— 那时 `navigator.clipboard` 是 `undefined`，
+ * 没有兜底就是「点了复制没反应」，且**不报错**。
+ */
+export async function copyText(text) {
+  try {
+    if (navigator.clipboard !== undefined && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 落到下面的兜底
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    // ⚠️ 必须放在视口内且可见度极低，否则 iOS Safari 不认这个选区
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.top = '0'
+    area.style.left = '0'
+    area.style.width = '1px'
+    area.style.height = '1px'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    area.setSelectionRange(0, area.value.length)
+    const ok = document.execCommand('copy')
+    document.body.removeChild(area)
+    return ok
+  } catch {
+    return false
+  }
+}

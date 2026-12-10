@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>聊天 · free-llm-router</title>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzAwNzFFMyIvPjxwYXRoIGQ9Ik02IDVoMTJhMiAyIDAgMCAxIDIgMnY4YTIgMiAwIDAgMS0yIDJIOGwtNCAzdi0zSDZhMiAyIDAgMCAxLTItMlY3YTIgMiAwIDAgMSAyLTJ6IiBmaWxsPSIjZmZmIi8+PC9zdmc+">
+<link rel="stylesheet" href="/chat/style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- ───────── 侧边栏 ───────── -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-head">
+      <button class="new-chat" id="new-chat" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        <span>新对话</span>
+      </button>
+    </div>
+
+    <div class="sb-search">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+           stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/>
+      </svg>
+      <input id="search" type="search" placeholder="搜索会话" autocomplete="off"
+             aria-label="搜索会话">
+    </div>
+
+    <nav class="sb-list" id="conv-list" aria-label="会话列表"></nav>
+    <div class="sb-more" id="conv-more" hidden>
+      <button class="ghost" id="load-more" type="button">加载更多</button>
+    </div>
+
+    <div class="sb-foot">
+      <a class="sb-link" href="/panel/" target="_blank" rel="noopener">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/>
+        </svg>
+        <span>管理面板</span>
+      </a>
+      <button class="sb-link" id="open-settings" type="button">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.28.22.59.22.91"/>
+        </svg>
+        <span>设置</span>
+      </button>
+    </div>
+  </aside>
+  <div class="overlay" id="overlay" hidden></div>
+
+  <!-- ───────── 主区域 ───────── -->
+  <main class="main" id="main">
+    <header class="topbar">
+      <button class="icon-btn" id="toggle-sidebar" type="button" title="侧边栏" aria-label="切换侧边栏">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h16"/>
+        </svg>
+      </button>
+      <div class="title-wrap">
+        <h1 id="conv-title">新对话</h1>
+        <button class="icon-btn tiny" id="rename-conv" type="button" title="重命名" aria-label="重命名会话" hidden>
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>
+          </svg>
+        </button>
+      </div>
+      <div class="topbar-right">
+        <button class="model-btn" id="model-btn" type="button" aria-haspopup="dialog">
+          <span id="model-label">选择模型</span>
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 9l6 6 6-6"/>
+          </svg>
+        </button>
+        <button class="icon-btn" id="toggle-theme" type="button" title="主题" aria-label="切换主题">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- ───────── 未配置密钥：引导页 ───────── -->
+    <section class="gate" id="gate" hidden>
+      <div class="gate-card">
+        <h2>连接你的模型</h2>
+        <p class="muted">
+          在管理面板的「API Key」页创建一把<b>子密钥</b>，粘到下面即可开始对话。
+          聊天记录按密钥隔离保存，换设备输入同一把密钥就能接着聊。
+        </p>
+        <form id="gate-form" autocomplete="off">
+          <label class="field">
+            <span>子 API Key</span>
+            <input id="gate-key" type="password" placeholder="sk-…" autocomplete="off"
+                   spellcheck="false" required>
+          </label>
+          <div class="gate-actions">
+            <button type="submit" id="gate-submit">连接</button>
+            <a class="ghost-btn" href="/panel/" target="_blank" rel="noopener">去创建密钥</a>
+          </div>
+          <p class="gate-error" id="gate-error" role="alert" hidden></p>
+        </form>
+        <p class="hint">
+          ⚠️ 主密钥（登录面板用的那个）也能用，但它拥有全部管理权限 ——
+          平时请用子密钥。密钥只存在这台浏览器，不会发往任何第三方。
+        </p>
+      </div>
+    </section>
+
+    <!-- ───────── 对话区 ───────── -->
+    <section class="thread" id="thread" hidden>
+      <div class="thread-inner" id="thread-inner"></div>
+      <div class="thread-bottom" id="thread-bottom"></div>
+    </section>
+
+    <!-- ───────── 空状态 ───────── -->
+    <section class="empty" id="empty" hidden>
+      <div class="empty-inner">
+        <div class="empty-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor"
+               stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"/>
+          </svg>
+        </div>
+        <h2 id="empty-title">开始新的对话</h2>
+        <p class="muted" id="empty-sub">选一个模型，然后随便问点什么。</p>
+      </div>
+    </section>
+
+    <!-- ───────── 输入区 ───────── -->
+    <footer class="composer-wrap" id="composer-wrap" hidden>
+      <div class="composer" id="composer">
+        <div class="notice" id="notice" role="status" hidden></div>
+        <textarea id="input" rows="1" placeholder="给 AI 发消息…（Enter 发送，Shift+Enter 换行）"
+                  aria-label="消息输入框"></textarea>
+        <div class="composer-bar">
+          <div class="composer-left">
+            <span class="counter" id="counter" hidden></span>
+            <span class="model-mini" id="model-mini"></span>
+          </div>
+          <div class="composer-right">
+            <button class="send" id="send" type="button" title="发送（Enter）" aria-label="发送">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+                   stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19V5"/><path d="M5 12l7-7 7 7"/>
+              </svg>
+            </button>
+            <button class="stop" id="stop" type="button" title="停止生成" aria-label="停止生成" hidden>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+      <p class="disclaimer">回答由模型生成，可能有误。聊天记录保存在你自己的服务上。</p>
+    </footer>
+  </main>
+</div>
+
+<!-- ───────── 模型选择弹窗 ───────── -->
+<div class="modal" id="model-modal" role="dialog" aria-modal="true" aria-labelledby="model-modal-title" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="model-modal-title">选择模型</h3>
+      <button class="icon-btn" id="model-close" type="button" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 5l14 14M19 5L5 19"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-search">
+      <input id="model-search" type="search" placeholder="搜索模型…" autocomplete="off" aria-label="搜索模型">
+    </div>
+    <div class="modal-body" id="model-list"></div>
+    <div class="modal-foot" id="model-foot"></div>
+  </div>
+</div>
+
+<!-- ───────── 设置弹窗 ───────── -->
+<div class="modal" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="settings-title">设置</h3>
+      <button class="icon-btn" id="settings-close" type="button" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 5l14 14M19 5L5 19"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="setting">
+        <div class="setting-head">
+          <label for="set-temp">温度（temperature）</label>
+          <output id="set-temp-out">0.7</output>
+        </div>
+        <input id="set-temp" type="range" min="0" max="2" step="0.1" value="0.7">
+        <p class="hint">越低越稳定，越高越发散。0–2，各家共同支持的范围。</p>
+      </div>
+      <div class="setting">
+        <div class="setting-head">
+          <label for="set-maxtok">最大输出（max_tokens）</label>
+          <output id="set-maxtok-out">2048</output>
+        </div>
+        <input id="set-maxtok" type="range" min="256" max="16384" step="256" value="2048">
+        <p class="hint">单次回复的长度上限。调到最大值可能被部分模型拒绝，调小更稳。</p>
+      </div>
+      <div class="setting">
+        <div class="setting-head"><label for="set-key">当前密钥</label></div>
+        <div class="key-row">
+          <input id="set-key" type="password" readonly aria-label="当前密钥">
+          <button class="ghost-btn" id="set-key-change" type="button">更换</button>
+          <button class="ghost-btn danger" id="set-key-clear" type="button">清除</button>
+        </div>
+        <p class="hint">密钥只存在这台浏览器。清除后聊天记录仍在服务端，换回同一把密钥即可看到。</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="ghost-btn" id="settings-reset" type="button">恢复默认参数</button>
+      <button id="settings-save" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ───────── 重命名弹窗 ───────── -->
+<div class="modal" id="rename-modal" role="dialog" aria-modal="true" aria-labelledby="rename-title" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <h3 id="rename-title">重命名会话</h3>
+      <button class="icon-btn" id="rename-close" type="button" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 5l14 14M19 5L5 19"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <input id="rename-input" type="text" maxlength="120" aria-label="会话标题">
+    </div>
+    <div class="modal-foot">
+      <button class="ghost-btn" id="rename-cancel" type="button">取消</button>
+      <button id="rename-save" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ───────── 轻提示 ───────── -->
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="/chat/app.js"></script>
+</body>
+</html>
