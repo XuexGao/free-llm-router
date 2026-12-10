@@ -215,10 +215,15 @@ import {
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
-import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders } from './panel/index.js'
+import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders, chatAsset, chatSecurityHeaders } from './panel/index.js'
+import { handleChatApi } from './chat/api.js'
+import { ChatStoreDO } from './chat/ChatStoreDO.js'
 
 // DO 类必须从入口导出，否则 wrangler 找不到绑定目标。
-export { AccountPoolDO, TaskRunnerDO }
+// ⚠️ `ChatStoreDO` 是构造时**必须**存在的类（`blockConcurrencyWhile` 里建表），
+// 故这里既有 import 又有 export —— 不能只写 `export { X } from`，
+// 那会让它成为一个「未被使用」的再导出，打包器可能把它摇掉。
+export { AccountPoolDO, TaskRunnerDO, ChatStoreDO }
 
 /**
  * CORS 响应头（**仅 `/v1/*`**）。
@@ -1477,6 +1482,40 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     })
   }
 
+  // ── /chat 静态资源（**免鉴权**，理由与面板完全相同） ──
+  //
+  // ⚠️ 聊天页同样不含任何敏感信息：它不知道有哪些账号、也不知道任何 token。
+  // 真正的数据在 `/chat/api/*`（要 Bearer）与 `/v1/*`（要 Bearer）后面。
+  // 页面把密钥存 localStorage、每个请求带 Authorization 头 —— 不用 cookie。
+  //
+  // ⚠️ **必须放在 `/chat/api/*` 的路由之前**：`chatAsset` 只匹配精确路径
+  //（不含 `/chat/api/...`），故两者不会冲突，但顺序上先判静态资源更省一次
+  // 字符串比较（静态资源请求量远大于 API）。
+  const chatFile = chatAsset(path)
+  if (chatFile !== undefined) {
+    return new Response(chatFile.body, {
+      status: 200,
+      // ⚠️ 聊天页有自己的 CSP：它含真实 `<form>`（连接密钥那一步），
+      // `form-action 'none'` 会拦掉提交（见 `CSP_CHAT` 的说明）。
+      headers: { ...chatSecurityHeaders(), 'content-type': chatFile.contentType },
+    })
+  }
+
+  // ── /chat/api/*：聊天记录的读写（**必须鉴权**） ──
+  //
+  // ⚠️ 放在这里而不是 `/v1/*` 那一段：它走的是**子密钥或主密钥**，
+  // 但语义是「管理自己的聊天记录」，与模型网关无关。
+  // 数据隔离由 DO 实例边界保证（见 `chat/tenant.ts`）。
+  if (path === '/chat/api' || path.startsWith('/chat/api/')) {
+    // ⚠️ `handleChatApi` 的返回类型是 `Response | undefined`（它先判前缀再分发），
+    // 但这里已经确认过前缀，故它必然返回响应。
+    // 兜底一个 404 而不是 `!` 断言：万一将来它改了判据变成不认某个子路径，
+    // 我们想要的是一条可读的 404，而不是运行时的 `undefined` 响应。
+    const chatResponse = await handleChatApi(request, env, path)
+    return chatResponse ?? json({ error: { message: '未知的聊天接口', type: 'not_found' } }, 404)
+  }
+
+
   // ── /favicon.ico：返回**真正的图标**（不能是 204） ──
   //
   // 🔴 **这里返回 204 会让 `<link rel="icon">` 完全失效**（用户报障，2026-11-27）
@@ -1503,6 +1542,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         'cache-control': 'public, max-age=86400',
       },
     })
+  }
+
+  // 老的 /chat 前缀（无尾斜杠）重定向到带斜杠，避免相对路径解析错误
+  if (path === '/chat') {
+    return new Response(null, { status: 302, headers: { location: '/chat/' } })
   }
 
   // 老的 /panel 前缀（无尾斜杠）重定向到带斜杠，避免相对路径解析错误

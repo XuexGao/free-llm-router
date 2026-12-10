@@ -12,11 +12,11 @@ declare module '*/assets/app.js' {
   const content: string
   export default content
 }
-declare module '*/assets/style.css.txt' {
+declare module '*.css.txt' {
   const content: string
   export default content
 }
-declare module '*/assets/app.js.txt' {
+declare module '*.js.txt' {
   const content: string
   export default content
 }
