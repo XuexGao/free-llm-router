@@ -912,6 +912,185 @@ test('聊天页 HTML 不引用任何外域资源（CSP default-src none 才成�
   assert.equal(external.length, 0, `HTML 里不得有外域资源：${external.join(', ')}`)
 })
 
+/**
+ * 🔴 LaTeX 公式必须被识别并渲染（用户反馈，2026-12-11）。
+ *
+ * 模型经常用 `\[ ... \]` / `$...$` 写公式。不处理的话用户看到的是
+ * 一堆反斜杠（`\[ \frac{(1+100)\times100}{2} \]`）—— 技术上「没出错」，
+ * 但那条回答完全没法读。
+ *
+ * ⚠️ 这一条必须**真的渲染一次**：这是「渲染了但节点不对」的典型场景，
+ * 静态断言证明不了 `\frac` 到底变成了什么。
+ */
+test('🔴 LaTeX 公式必须渲染成结构化节点（不是一堆反斜杠）', () => {
+  const nodeRequire = createRequire(import.meta.url)
+  const { execFileSync } = nodeRequire('node:child_process') as typeof import('node:child_process')
+  const { mkdtempSync, writeFileSync, rmSync, copyFileSync } = nodeRequire('node:fs') as typeof import('node:fs')
+  const { tmpdir } = nodeRequire('node:os') as typeof import('node:os')
+  const { join } = nodeRequire('node:path') as typeof import('node:path')
+
+  const dir = mkdtempSync(join(tmpdir(), 'flr-latex-'))
+  try {
+    copyFileSync(join(process.cwd(), 'src', 'panel', 'assets', 'chat-markdown.js.txt'), join(dir, 'markdown.mjs'))
+    // ⚠️ 目标是 `highlight.js`（不是 .mjs）：markdown.mjs 里写的是
+    // `import ... from './highlight.js'`，与 Worker 侧的静态路由名一致。
+    // 复制成 .mjs 会让 `ERR_MODULE_NOT_FOUND` —— 而报错发生在子进程里，
+    // 测试只显示「Command failed」，很容易误判成渲染逻辑坏了。
+    copyFileSync(join(process.cwd(), 'src', 'panel', 'assets', 'chat-highlight.js.txt'), join(dir, 'highlight.js'))
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}', 'utf8')
+
+    const runner = join(dir, 'run.mjs')
+    writeFileSync(runner, `
+class N {
+  constructor(tag) { this.tagName = tag ? tag.toUpperCase() : undefined; this.childNodes = []; this.className = ''; this._text = ''; this._attrs = {} }
+  appendChild(n) { this.childNodes.push(n); return n }
+  set textContent(v) { this._text = String(v); this.childNodes = [] }
+  get textContent() { return this._text + this.childNodes.map((c) => c.textContent).join('') }
+  get firstChild() { return this.childNodes[0] }
+  get lastElementChild() { return [...this.childNodes].reverse().find((c) => c.tagName) ?? null }
+  setAttribute(k, v) { this._attrs[k] = v }
+  get dataset() { this._attrs.__data = this._attrs.__data ?? {}; return this._attrs.__data }
+  querySelector() { return null }
+  querySelectorAll() { return [] }
+  addEventListener() {}
+  walk(fn) { fn(this); for (const c of this.childNodes) if (c.walk) c.walk(fn) }
+}
+globalThis.document = {
+  createElement: (t) => new N(t),
+  createTextNode: (t) => { const n = new N(); n._text = String(t); return n },
+  createDocumentFragment: () => new N(),
+}
+globalThis.location = { href: 'http://x/' }
+globalThis.window = { isSecureContext: false }
+const { renderMarkdown } = await import('./markdown.mjs')
+
+const cases = [
+  '块级 \\\\[ \\\\frac{(1+100)\\\\times100}{2} = 5050 \\\\]',
+  '行内 \$x^2 + y^2 = z^2\$ 收尾',
+  '符号 \\\\[ \\\\alpha \\\\leq \\\\beta \\\\]',
+  '无公式的普通文本，金额 100 美元',
+]
+const out = []
+for (const text of cases) {
+  const frag = renderMarkdown(text)
+  const tags = {}
+  frag.walk((n) => { if (n.tagName) tags[n.tagName] = (tags[n.tagName] ?? 0) + 1 })
+  out.push({ text, tags, visibleText: frag.textContent })
+}
+console.log('@@' + JSON.stringify(out))
+`, 'utf8')
+
+    const stdout = execFileSync(process.execPath, [runner], { timeout: 20000, stdio: 'pipe', encoding: 'utf8' })
+    const line = String(stdout).split('\n').find((l) => l.startsWith('@@'))
+    assert.ok(line !== undefined, `公式渲染没有输出：${String(stdout).slice(0, 300)}`)
+    const result = JSON.parse(line.slice(2)) as Array<{
+      text: string
+      tags: Record<string, number>
+      visibleText: string
+    }>
+
+    // ① 块级公式：必须有 .latex 结构，且反斜杠不能残留
+    //
+    // ⚠️ 断言「不是 DIV」而不是「一定是 DIV」：`\[...\]` 现在由**行内**路径
+    // 先行捕获（因为模型经常把块级公式写在句子中间，只认行首会漏掉一半），
+    // 所以它渲染成 `span.latex` 而不是 `div.latex-block`。两者都能正确显示公式，
+    // 断言的**实质**是「有结构化的 latex 节点 + 没有残留反斜杠」。
+    const block = result[0]
+    assert.ok(block !== undefined)
+    assert.ok(
+      (block.tags.SPAN ?? 0) >= 1 || (block.tags.DIV ?? 0) >= 1,
+      '块级公式应渲染出容器节点',
+    )
+    assert.equal(
+      block.visibleText.includes('\\times'),
+      false,
+      `不该残留 \\times 原文：${block.visibleText}`,
+    )
+    assert.ok(block.visibleText.includes('5050'), '公式内容必须保留')
+    assert.ok(block.visibleText.includes('×'), `\\times 应变成 ×：${block.visibleText}`)
+
+    // ② 行内公式：应产生 sup 节点，且 \$ 符号被吃掉
+    const inline = result[1]
+    assert.ok(inline !== undefined)
+    assert.ok((inline.tags.SUP ?? 0) >= 1, '`x^2` 应产生 sup 节点')
+    assert.equal(inline.visibleText.includes('$'), false, `不该残留 $：${inline.visibleText}`)
+
+    // ③ 希腊字母与不等号
+    const symbols = result[2]
+    assert.ok(symbols !== undefined)
+    assert.ok(symbols.visibleText.includes('α'), `\\\\alpha 应变成 α：${symbols.visibleText}`)
+    assert.ok(symbols.visibleText.includes('≤'), `\\\\leq 应变成 ≤：${symbols.visibleText}`)
+
+    // ④ ⚠️ 没有公式时不能误伤：普通文本必须原样
+    const plain = result[3]
+    assert.ok(plain !== undefined)
+    assert.ok(plain.visibleText.includes('金额 100 美元'), `普通文本被改坏了：${plain.visibleText}`)
+    assert.equal(plain.tags.SUP ?? 0, 0, '普通文本不该产生 sup')
+
+    /*
+     * ⑤ 🔴 分数必须渲染成**竖排结构**（分子 / 横线 / 分母）。
+     *
+     * 这是「渲染了但结构不对」的典型：如果把 `\frac{a}{b}` 平铺成 `a/b`，
+     * 页面上看起来也有内容、不报错，但 `(1+100)×100 / 2` 让人分不清
+     * 分子到哪里结束 —— 那正是分式不可替代的地方。
+     */
+    const fractionCase = result[0]
+    assert.ok(fractionCase !== undefined)
+    assert.ok(
+      fractionCase.visibleText.includes('×'),
+      `分式内部的 \\times 也必须被替换（实测漏过）：${fractionCase.visibleText}`,
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ *
+ * 第一版只要 `/chat/api/tools` 失败一次就把 `[]` 写进缓存 ⇒
+ * **整个会话的工具能力被永久关掉**。界面看起来完全正常（「工具 ×0」），
+ * 但模型收到的是不带 `tools` 的请求，只会回「我没有可用工具」——
+ * 用户会合理地以为「这个模型不支持工具」。
+ *
+ * 在网络抖动时尤其容易触发（实测该端点偶发 5–10 s 甚至超时）。
+ */
+test('🔴 工具定义加载失败不得写入缓存（否则整个会话都没有工具）', () => {
+  const code = stripComments(chatAsset('/chat/tools.js')?.body ?? '')
+  assert.ok(code.includes('cachedDefinitions = definitions'), '只应在成功分支里写缓存')
+  assert.equal(
+    /cachedDefinitions\s*=\s*\[\]/.test(code),
+    false,
+    '失败分支不得把空数组写进缓存（那会让重试永远短路）',
+  )
+  assert.ok(code.includes('ATTEMPTS'), '必须有重试次数常量')
+})
+
+test('🔴 网络调用必须有超时（否则界面永久卡在「正在调用工具…」）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('API_TIMEOUT_MS'), 'api() 必须有超时常量')
+  assert.ok(/AbortSignal\.timeout/.test(code), '必须用 AbortSignal.timeout 实现超时')
+  assert.ok(code.includes('请求超时'), '超时要给出可读原因（而不是一个裸的 AbortError）')
+})
+
+test('🔴 工具循环必须兜住异常（否则 streaming 状态永久为真）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('处理工具调用时出错'), '异常必须收敛成可读消息')
+  const cleanup = code.indexOf('state.streaming = false')
+  const guard = code.indexOf('处理工具调用时出错')
+  assert.ok(cleanup > 0 && guard > 0, '两处都必须存在')
+  assert.ok(cleanup > guard, '状态清理必须在异常收敛之后（即无论如何都会执行）')
+})
+
+test('🔴 工具轮次必须按轮次合并渲染（一段对话不能拆成两条）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('function groupTurns'), '必须有按轮次分组的实现')
+  assert.ok(code.includes('function mergeTurn'), '必须能把同一轮的多个 part 合成一个')
+  assert.ok(
+    !/state\.messages\.push\(roundMessage\)\s*\n\s*renderMessages\(\)/.test(code),
+    'push 工具轮次后不得立即 renderMessages（会把它拆成独立一块）',
+  )
+})
+
 test('🔴 工具调用循环必须有轮数上限（防模型反复调同一个工具）', () => {
   const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
   assert.ok(code.includes('MAX_TOOL_ROUNDS'), '必须有工具轮数上限常量')

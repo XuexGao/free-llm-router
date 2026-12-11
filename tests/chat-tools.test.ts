@@ -32,6 +32,7 @@ import {
   toolDefinitions,
   toolNames,
 } from '../src/chat/tools.ts'
+import { runPython } from '../src/chat/python.ts'
 
 /** 测试环境的工具上下文：**禁止出站**（单测不该打真实网络）。 */
 const OFFLINE = { model: 'test/model', allowNetwork: false }
@@ -335,6 +336,103 @@ test('⚠️ 工具结果必须限长（否则会撑爆下一轮上下文）', a
   const outcome = await runTool('count_text', JSON.stringify({ text: 'x'.repeat(100_000) }), OFFLINE)
   assert.equal(outcome.ok, true)
   assert.ok(outcome.content.length <= 9000, `结果过长（${outcome.content.length}），上限应生效`)
+})
+
+// ─────────────────────────── Python 子集 ───────────────────────────
+
+/**
+ * `run_python` 是唯一「执行任意代码」的工具，故测试必须覆盖：
+ * 能算对（否则工具没意义）+ 挡得住（否则它是后门）。
+ *
+ * ⚠️ 这个解释器**不是在真 Python 上加限制**，而是只实现语言本身：
+ * 值域里只有 number/string/boolean/null/数组/Map，**宿主对象绝不进入**。
+ * 所以「Python 代码碰到 JS 对象」这条路物理上不存在 —— 不需要靠过滤名字。
+ */
+test('Python：基础语法与语义正确', () => {
+  const cases: Array<[string, string]> = [
+    ['print(1+2)', '3\n'],
+    ['print("abc".upper())', 'ABC\n'],
+    ['xs=[1,2,3]\nfor x in xs:\n    print(x*2)', '2\n4\n6\n'],
+    ['def f(n):\n    return n*3\nprint(f(4))', '12\n'],
+    ['def f(n):\n    if n<=1:\n        return 1\n    return n*f(n-1)\nprint(f(5))', '120\n'],
+    ['for a,b in [[1,2],[3,4]]:\n    print(a+b)', '3\n7\n'],
+    ['x=5\nif x>10:\n    print("big")\nelif x>3:\n    print("mid")\nelse:\n    print("small")', 'mid\n'],
+    ['i=0\nwhile True:\n    i+=1\n    if i>3:\n        break\nprint(i)', '4\n'],
+    ['d={"a":1}\nd["b"]=2\nprint(d["a"], d.get("c",99))', '1 99\n'],
+    ['n=7\nprint(f"值是{n}")', '值是7\n'],
+    ['print(sum(range(5)))', '10\n'],
+    ['xs=[1,2,3,4,5]\nprint(xs[1:3])', '[2, 3]\n'],
+    ['print(sorted([3,1,2]))', '[1, 2, 3]\n'],
+    ['print("-".join(["a","b"]))', 'a-b\n'],
+    ['for i,v in enumerate(["a","b"]):\n    print(i,v)', '0 a\n1 b\n'],
+  ]
+  for (const [code, expected] of cases) {
+    const result = runPython(code)
+    assert.equal(result.ok, true, `代码执行失败：${code}\n${result.error ?? ''}`)
+    assert.equal(result.output, expected, `输出不符：${code}`)
+  }
+})
+
+test('🔴 Python：import / class / try / with 必须在解析阶段就被拒绝', () => {
+  // ⚠️ 拒绝 `import` 是整个沙箱模型的基石：没有 import 就没有 os/sys/socket
+  for (const [code, keyword] of [
+    ['import os', 'import'],
+    ['from os import path', 'import'],
+    ['class A: pass', 'class'],
+    ['try:\n    pass\nexcept:\n    pass', 'try'],
+    ['with open("x") as f:\n    pass', 'with'],
+  ] as Array<[string, string]>) {
+    const result = runPython(code)
+    assert.equal(result.ok, false, `${keyword} 应被拒绝：${code}`)
+    assert.ok(
+      String(result.error).includes(keyword),
+      `错误信息应提到 ${keyword}：${result.error}`,
+    )
+  }
+})
+
+test('🔴 Python：死循环与无限递归必须被步数/深度上限拦住', () => {
+  const loop = runPython('while True:\n    pass')
+  assert.equal(loop.ok, false)
+  assert.ok(String(loop.error).includes('步数'), `死循环应被步数上限拦住：${loop.error}`)
+
+  const recursion = runPython('def f(n):\n    return f(n+1)\nprint(f(0))')
+  assert.equal(recursion.ok, false)
+  assert.ok(String(recursion.error).includes('嵌套'), `无限递归应被深度上限拦住：${recursion.error}`)
+})
+
+test('⚠️ Python：运行期错误要带行号，且不吞掉已产生的输出', () => {
+  const result = runPython('print("before")\nprint(1/0)')
+  assert.equal(result.ok, false)
+  assert.ok(String(result.error).includes('除以零'), `应报除以零：${result.error}`)
+  assert.ok(String(result.error).includes('第 2 行'), `应带行号：${result.error}`)
+  // ⚠️ 已经打印的内容必须保留 —— 否则用户无法定位「跑到哪一步炸的」
+  assert.equal(result.output, 'before\n', '崩溃前的输出必须保留')
+})
+
+test('⚠️ Python：代码长度与源码上限生效', () => {
+  assert.equal(runPython('').ok, false, '空代码应拒绝')
+  assert.equal(runPython('x'.repeat(30_000)).ok, false, '超长代码应拒绝')
+})
+
+test('⚠️ Python：没有 print 时如实说明（不假装有输出）', () => {
+  const result = runPython('x = 1 + 1')
+  assert.equal(result.ok, true)
+  assert.equal(result.output, '', '不该自动打印表达式值')
+})
+
+test('⚠️ run_python 工具：失败时把错误与部分输出一起返回', async () => {
+  const ok = await runTool('run_python', JSON.stringify({ code: 'print(6*7)' }), OFFLINE)
+  assert.equal(ok.ok, true)
+  assert.ok(ok.content.includes('42'), `应包含 42：${ok.content}`)
+
+  const bad = await runTool('run_python', JSON.stringify({ code: 'print(1/0)' }), OFFLINE)
+  assert.equal(bad.ok, false)
+  assert.ok(bad.content.includes('除以零'), `应包含错误原因：${bad.content}`)
+
+  const noOutput = await runTool('run_python', JSON.stringify({ code: 'x = 1' }), OFFLINE)
+  assert.equal(noOutput.ok, true)
+  assert.ok(noOutput.content.includes('print'), `应提示需要 print：${noOutput.content}`)
 })
 
 // ─────────────────────────── 源码级兜底 ───────────────────────────
