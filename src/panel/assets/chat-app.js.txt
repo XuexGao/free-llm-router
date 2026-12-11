@@ -27,7 +27,7 @@
 // 因为 markdown / highlight 由它（及其依赖）import 进来，浏览器按依赖图自动取。
 // 三个文件在服务端各自是一条路由，映射见 `src/panel/index.ts` 的 `chatAsset`。
 import { copyText, renderMarkdown } from './markdown.js'
-import { runTool, toolCatalog, toolDefinitions } from './tools.js'
+import { loadToolDefinitions, resetToolCache, runToolRemotely } from './tools.js'
 
 'use strict'
 
@@ -84,6 +84,23 @@ const state = {
   query: '',
   /** @type {boolean} 是否还有更早的消息可加载 */
   hasMoreMessages: false,
+  /**
+   * 待发送的附件。
+   *
+   * @type {Array<{id:string, kind:'image'|'text', name:string, size:number, mime:string, data:string}>}
+   *
+   * ⚠️ `kind` 只有两种取值，这是**刻意的**：
+   * - `image`：以 OpenAI 的 `image_url`（data URL）形式发给模型；
+   * - `text`：正文拼进用户消息（模型读得到，且不占图片配额）。
+   *
+   * 不支持的（PDF/Office/二进制）在**选择时**就明确拒绝并说明原因，
+   * 而不是悄悄塞进去让模型看不懂 —— 那会变成「上传了但答非所问」。
+   */
+  attachments: [],
+  /** @type {Array<{name:string,description:string}>} 服务端工具清单（UI 展示用） */
+  toolCatalog: [],
+  /** @type {Array<object>} 服务端下发的工具定义（放进请求体用） */
+  toolDefinitions: [],
 }
 
 /** 短 id 选择器。 */
@@ -292,8 +309,8 @@ async function enterApp() {
   $('empty').hidden = false
   $('composer-wrap').hidden = false
   $('open-settings').hidden = false
-  // 并发加载：目录与列表互不依赖
-  await Promise.all([loadModels(), loadConversations(true)])
+  // 并发加载：目录、会话列表、工具定义互不依赖
+  await Promise.all([loadModels(), loadConversations(true), loadTools()])
   // 恢复上次选的模型
   let remembered = ''
   try { remembered = localStorage.getItem(MODEL_STORAGE) ?? '' } catch { /* ignore */ }
@@ -347,12 +364,27 @@ function selectModel(id, persist = true) {
   updateModelLabels()
 }
 
-/** 更新顶栏与输入框下方的模型标签。 */
+/**
+ * 更新模型标签。
+ *
+ * ⚠️ 模型切换器现在**只在输入框左下角**（用户要求）。
+ * 这里不再更新任何顶栏元素 —— 顶栏那个 `model-btn` 已经移到 composer 里，
+ * 用的是同一个 id，故只需要更新一处文字。
+ */
 function updateModelLabels() {
   const label = state.model !== '' ? shortModel(state.model) : '选择模型'
   $('model-label').textContent = label
-  $('model-mini').textContent = state.model !== '' ? state.model : ''
-  $('model-btn').title = state.model !== '' ? state.model : '点击选择模型'
+  $('model-btn').title = state.model !== '' ? `当前模型：${state.model}（点击切换）` : '点击选择模型'
+  // 模型为空时把状态点变灰，给一个「还没选好」的视觉信号
+  const dot = document.querySelector('.model-dot')
+  if (dot !== null) dot.style.background = state.model !== '' ? 'var(--ok)' : 'var(--text-tertiary)'
+  // 工具提示：开了工具才显示（让用户知道本次请求会带 tools）
+  const hint = $('tool-hint')
+  if (hint !== null) {
+    const on = state.params.toolsEnabled !== false
+    hint.hidden = !on
+    hint.textContent = on ? `工具 ×${state.toolCatalog.length}` : ''
+  }
 }
 
 /** 打开模型选择弹窗。 */
@@ -795,17 +827,27 @@ function buildToolCards(results) {
   for (const result of results) {
     const card = el('details', `tool-card${result.ok === false ? ' failed' : ''}`)
     /*
-     * ⚠️ **默认展开**（用户要求：能看到参数与结果）。
+     * ⚠️ **默认收起**（用户要求，第二版改动）。
      *
-     * 折叠时只剩一行「⚙ get_current_time timezone=Asia/Shanghai 完成」——
-     * 用户无法验证「它到底查到了什么」，而「可验证」正是展示工具调用的**全部意义**。
-     * 卡片本身有 max-height + 内部滚动，展开也不会把对话撑得很长。
+     * 第一版默认展开是因为「用户要能验证结果」，但实测下来：
+     * 一次请求常带 2–3 个工具，全展开会把对话挤成一大片 JSON，
+     * 读正文变成翻表格。
+     *
+     * ⇒ 改为**默认收起、摘要行给足信息**：工具名 + 一行参数 + 状态，
+     * 想知道细节点一下就能展开。可验证性没丢，只是不主动占屏幕。
      */
-    card.open = true
+    card.open = false
 
     // 摘要行：图标 + 工具名 + 参数（折叠时也能看出调了什么）
     const summary = el('summary', 'tool-card-head')
-    const icon = el('span', 'tool-icon', result.ok === false ? '!' : '⚙')
+    const icon = el('span', 'tool-icon')
+    // ⚠️ 图标用**内联 SVG**（不依赖系统字体）：`⚙` 这类 Unicode 在部分手机
+    // 字体里缺字形，会渲染成空方框
+    if (result.ok === false) {
+      setSvg(icon, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 8v5"/><path d="M12 16.5v.01"/></svg>')
+    } else {
+      setSvg(icon, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>')
+    }
     summary.appendChild(icon)
     summary.appendChild(el('span', 'tool-name', result.name))
 
@@ -871,11 +913,12 @@ function buildMessageNode(message) {
 
   const body = el('div', 'msg-body')
 
-  // 思考内容（折叠）
+  // 思考内容（**默认收起**，用户要求）
   if (!isUser && typeof message.reasoning === 'string' && message.reasoning !== '') {
     const details = el('details', 'reasoning')
+    details.open = false
     details.appendChild(el('summary', null, '思考过程'))
-    details.appendChild(el('div', null, message.reasoning))
+    details.appendChild(el('div', 'reasoning-body', message.reasoning))
     body.appendChild(details)
   }
 
@@ -885,6 +928,32 @@ function buildMessageNode(message) {
   // 上面那条工具调用就是他理解这句话的依据。
   if (!isUser && Array.isArray(message.toolResults) && message.toolResults.length > 0) {
     body.appendChild(buildToolCards(message.toolResults))
+  }
+
+  // ── 用户消息的附件 ──
+  //
+  // ⚠️ 图片只存了「本地生成的 DataURL」（见 sendMessage 的说明）：
+  // 从服务端读回的历史消息没有 data，只显示文件名标注 —— 这是刻意的
+  // （Base64 会撑爆 DO 单行 2 MB 上限）。
+  if (isUser && Array.isArray(message.attachments) && message.attachments.length > 0) {
+    const rail = el('div', 'msg-attachments')
+    for (const attachment of message.attachments) {
+      if (attachment.kind === 'image' && typeof attachment.data === 'string' && attachment.data !== '') {
+        const img = el('img', 'msg-attachment-img')
+        img.src = attachment.data
+        img.alt = attachment.name
+        img.title = `${attachment.name}（点击放大）`
+        img.addEventListener('click', () => openImageViewer(attachment.data))
+        rail.appendChild(img)
+      } else {
+        const file = el('div', 'msg-attachment-file')
+        setSvg(file, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>')
+        const name = el('span', null, attachment.name)
+        file.appendChild(name)
+        rail.appendChild(file)
+      }
+    }
+    body.appendChild(rail)
   }
 
   const bubble = el('div', 'bubble')
@@ -899,7 +968,8 @@ function buildMessageNode(message) {
   // ⇒ 只有真的有内容时才挂 bubble；空正文 + 有工具卡片时，卡片自己就是内容。
   const hasContent = typeof message.content === 'string' && message.content !== ''
   if (isUser) {
-    bubble.textContent = message.content
+    // ⚠️ 优先 `display`（用户自己敲的字）；`content` 里可能拼进了附件全文
+    bubble.textContent = typeof message.display === 'string' ? message.display : message.content
     body.appendChild(bubble)
   } else if (hasContent) {
     bubble.appendChild(renderMarkdown(message.content))
@@ -1049,6 +1119,242 @@ async function loadOlderMessages(button) {
   thread.scrollTop = thread.scrollHeight - previousHeight
 }
 
+// ─────────────────────────── 工具（服务端执行） ───────────────────────────
+
+/**
+ * 拉取服务端工具定义。
+ *
+ * ⚠️ **定义由服务端下发**，前端不自己维护 schema：
+ * 抄一份就会与 Worker 侧的参数校验漂移（症状是「模型调了但参数总对不上」）。
+ */
+async function loadTools() {
+  const { definitions, catalog } = await loadToolDefinitions(api)
+  state.toolDefinitions = definitions
+  state.toolCatalog = catalog
+  updateModelLabels()
+}
+
+// ─────────────────────────── 附件 ───────────────────────────
+
+/** 单文件上限（图片按 Base64 膨胀 4/3，故实际占用更大）。 */
+const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
+/** 单次最多附件数。 */
+const MAX_ATTACHMENTS = 6
+/** 文本附件最多读取的字符数（超出截断并说明）。 */
+const MAX_TEXT_ATTACHMENT_CHARS = 60_000
+
+/** 人类可读的文件大小。 */
+function humanSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+}
+
+/** 读文件为 DataURL（图片用）。 */
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(new Error('读取文件失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+/** 读文件为文本。 */
+function readAsText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(new Error('读取文件失败'))
+    reader.readAsText(file)
+  })
+}
+
+/**
+ * 判断一个文件该怎么处理。
+ *
+ * ⚠️ **不支持的类型必须在这里明确拒绝并说明**，而不是收下再让模型看不懂。
+ * 「上传成功但答非所问」是这类功能最令人困惑的失败形态。
+ */
+function classifyAttachment(file) {
+  const mime = typeof file.type === 'string' ? file.type : ''
+  const name = typeof file.name === 'string' ? file.name : 'unnamed'
+  const ext = (name.split('.').pop() ?? '').toLowerCase()
+
+  if (mime.startsWith('image/')) return { kind: 'image', ok: true }
+  // 文本类：按 MIME 或扩展名（有些系统上传 .md 时 MIME 是空串）
+  const TEXT_MIMES = ['application/json', 'application/xml', 'application/javascript', 'application/x-yaml']
+  const TEXT_EXTS = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'yml', 'yaml', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'java', 'c', 'cpp', 'h', 'rs', 'rb', 'php', 'sh', 'sql', 'html', 'css', 'xml', 'ini', 'conf', 'env']
+  if (mime.startsWith('text/') || TEXT_MIMES.includes(mime) || TEXT_EXTS.includes(ext)) {
+    return { kind: 'text', ok: true }
+  }
+  return { kind: null, ok: false, reason: `不支持的文件类型（${mime || ext || '未知'}）。目前支持图片与纯文本类文件。` }
+}
+
+/** 加入附件（含校验）。 */
+async function addAttachments(fileList) {
+  const files = Array.from(fileList ?? [])
+  for (const file of files) {
+    if (state.attachments.length >= MAX_ATTACHMENTS) {
+      toast(`最多 ${MAX_ATTACHMENTS} 个附件`)
+      break
+    }
+    const verdict = classifyAttachment(file)
+    if (!verdict.ok) {
+      toast(verdict.reason)
+      continue
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      toast(`「${file.name}」太大（${humanSize(file.size)}），上限 ${humanSize(MAX_ATTACHMENT_BYTES)}`)
+      continue
+    }
+    try {
+      if (verdict.kind === 'image') {
+        const data = await readAsDataUrl(file)
+        state.attachments.push({
+          id: newToken(), kind: 'image', name: file.name, size: file.size,
+          mime: file.type || 'image/*', data,
+        })
+      } else {
+        let text = await readAsText(file)
+        if (text.length > MAX_TEXT_ATTACHMENT_CHARS) {
+          text = `${text.slice(0, MAX_TEXT_ATTACHMENT_CHARS)}\n…（文件过长已截断，原长 ${text.length} 字符）`
+        }
+        state.attachments.push({
+          id: newToken(), kind: 'text', name: file.name, size: file.size,
+          mime: file.type || 'text/plain', data: text,
+        })
+      }
+    } catch (error) {
+      toast(`读取「${file.name}」失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  renderAttachments()
+  updateComposerState()
+}
+
+/** 渲染附件预览条。 */
+function renderAttachments() {
+  const box = $('attachments')
+  clear(box)
+  if (state.attachments.length === 0) {
+    box.hidden = true
+    return
+  }
+  box.hidden = false
+  for (const attachment of state.attachments) {
+    const chip = el('div', 'att-chip')
+
+    if (attachment.kind === 'image') {
+      const img = el('img', 'att-chip-thumb')
+      img.src = attachment.data
+      img.alt = attachment.name
+      chip.appendChild(img)
+    } else {
+      const icon = el('span', 'att-chip-icon')
+      icon.appendChild(el('span', null, 'TXT'))
+      chip.appendChild(icon)
+    }
+
+    const body = el('div', 'att-chip-body')
+    body.appendChild(el('div', 'att-chip-name', attachment.name))
+    body.appendChild(el('div', 'att-chip-size', humanSize(attachment.size)))
+    chip.appendChild(body)
+
+    const remove = el('button', 'att-chip-remove', '×')
+    remove.type = 'button'
+    remove.title = '移除'
+    remove.setAttribute('aria-label', `移除 ${attachment.name}`)
+    remove.addEventListener('click', () => {
+      state.attachments = state.attachments.filter((a) => a.id !== attachment.id)
+      renderAttachments()
+      updateComposerState()
+    })
+    chip.appendChild(remove)
+
+    box.appendChild(chip)
+  }
+}
+
+/**
+ * 把附件拼成发给模型的内容。
+ *
+ * - 图片走 OpenAI 的 `image_url`（data URL）**内容数组**形态；
+ * - 文本拼进正文（带文件名标注）。
+ *
+ * @returns `{ content, plainText }`
+ *   `content` 可能是字符串或内容数组（OpenAI 两种都接受）；
+ *   `plainText` 用于气泡展示与落库（图片在库里以文件名标注）。
+ */
+function buildMessageContent(text) {
+  const images = state.attachments.filter((a) => a.kind === 'image')
+  const texts = state.attachments.filter((a) => a.kind === 'text')
+
+  // 文本附件拼到正文前面（模型更容易把它当作用户提供的资料）
+  let composed = text
+  for (const attachment of texts) {
+    composed = `【文件：${attachment.name}】\n${attachment.data}\n\n${composed}`
+  }
+
+  if (images.length === 0) {
+    return { content: composed, plainText: composed }
+  }
+
+  // 有图片时用内容数组（OpenAI 多模态形态）
+  const parts = [{ type: 'text', text: composed }]
+  for (const image of images) {
+    parts.push({ type: 'image_url', image_url: { url: image.data } })
+  }
+  // ⚠️ 气泡里只显示文字 + 图片名，不把几 MB 的 Base64 塞进 DOM
+  const names = images.map((i) => i.name).join('、')
+  return { content: parts, plainText: `${composed}\n\n[图片：${names}]` }
+}
+
+/** 附件选择器。 */
+$('attach-btn').addEventListener('click', () => $('file-input').click())
+$('file-input').addEventListener('change', (event) => {
+  void addAttachments(event.target.files)
+  // ⚠️ 必须重置 value：否则**再次选择同一个文件不会触发 change**
+  //（这是「上传了没反应」的经典原因，用户会以为功能坏了）
+  event.target.value = ''
+})
+
+/** 粘贴图片（截图后 Ctrl+V 直接发）与拖放。 */
+$('input').addEventListener('paste', (event) => {
+  const items = event.clipboardData?.items
+  if (items === undefined) return
+  const files = []
+  for (const item of items) {
+    if (item.kind === 'file') {
+      const file = item.getAsFile()
+      if (file !== null) files.push(file)
+    }
+  }
+  if (files.length > 0) {
+    event.preventDefault()
+    void addAttachments(files)
+  }
+})
+
+/** 拖放到输入框也能加附件。 */
+for (const target of ['composer', 'thread']) {
+  const node = $(target)
+  if (node === null) continue
+  node.addEventListener('dragover', (event) => {
+    if (event.dataTransfer?.types.includes('Files') === true) {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'copy'
+    }
+  })
+  node.addEventListener('drop', (event) => {
+    const files = event.dataTransfer?.files
+    if (files !== undefined && files.length > 0) {
+      event.preventDefault()
+      void addAttachments(files)
+    }
+  })
+}
+
 // ─────────────────────────── 空状态与输入区状态 ───────────────────────────
 
 function updateEmptyState() {
@@ -1068,9 +1374,11 @@ function updateEmptyState() {
 function updateComposerState() {
   const input = $('input')
   const hasText = input.value.trim() !== ''
+  // ⚠️ 只有附件、没有文字时**也能发**（「把这张图解释一下」这类场景）
+  const hasAttachments = state.attachments.length > 0
   $('send').hidden = state.streaming
   $('stop').hidden = !state.streaming
-  $('send').disabled = !hasText || state.model === ''
+  $('send').disabled = (!hasText && !hasAttachments) || state.model === ''
 
   const length = input.value.length
   const counter = $('counter')
@@ -1171,6 +1479,20 @@ function buildContext() {
     }
 
     if (!hasContent) continue
+
+    /*
+     * 用户消息可能带图片：实际发出去的是**内容数组**（`image_url`），
+     * 而落库/展示用的是纯文本（`plainText`）。
+     *
+     * ⚠️ 优先用 `outboundContent`：那是发送时快照下来的真实请求内容。
+     * 从服务端读回的历史消息没有这个字段（图片没落库 —— 会撑爆 DO 单行上限），
+     * 于是退化成纯文本，模型看到的是「[图片：xxx]」这样的标注。
+     * 这个降级是**刻意的**，且已在 UI 上说明。
+     */
+    if (message.role === 'user' && message.outboundContent !== undefined) {
+      messages.push({ role: 'user', content: message.outboundContent })
+      continue
+    }
     messages.push({ role: message.role, content: message.content })
   }
   return messages
@@ -1180,18 +1502,43 @@ function buildContext() {
 async function sendMessage() {
   const input = $('input')
   const text = input.value.trim()
-  if (text === '' || state.streaming) return
+  const hasAttachments = state.attachments.length > 0
+  // ⚠️ 只有附件也能发（「解释这张图」）；两者都空才不发
+  if ((text === '' && !hasAttachments) || state.streaming) return
   if (text.length > MAX_MESSAGE_CHARS) { toast('消息太长，请分段发送'); return }
   if (state.model === '') { toast('请先选择模型'); openModelModal(); return }
 
   const conversationId = await ensureConversation()
   if (conversationId === '') return
 
+  // 附件在**发送那一刻**快照下来，然后立刻清空输入区 ——
+  // 否则用户在生成期间追加附件会改变已发出消息的内容
+  const attachments = state.attachments.slice()
+  const { content, plainText } = buildMessageContent(text)
+
   const userToken = newToken()
   const userMessage = {
     id: `local-${userToken}`,
     role: 'user',
-    content: text,
+    content: plainText,
+    /*
+     * 🔴 **气泡里只显示用户自己敲的字**（真实缺陷，2026-12-11）。
+     *
+     * `content` 是「拼进附件正文后的完整上下文」—— 它要落库，也要给模型看。
+     * 但如果直接拿它渲染气泡，用户会看到自己写的三行字被**整份文件内容**
+     * 顶开，而且和附件卡片**重复展示**。第一版就是这样，截图里
+     * 一个 `.md` 附件把 6 行原文全铺在气泡里。
+     *
+     * ⇒ 展示与上下文分开：`display` 只放用户输入（附件由卡片承担）。
+     */
+    display: text !== '' ? text : '（仅附件）',
+    // ⚠️ 实际发给模型的内容单独存（可能是内容数组，含 Base64 图片）
+    outboundContent: content,
+    attachments: attachments.map((a) => ({
+      kind: a.kind, name: a.name, size: a.size,
+      // 图片在气泡里要能显示，故保留 data（文本附件不重复存，正文里已有）
+      data: a.kind === 'image' ? a.data : '',
+    })),
     reasoning: '',
     status: 'done',
     model: state.model,
@@ -1200,6 +1547,8 @@ async function sendMessage() {
   }
   state.messages.push(userMessage)
   input.value = ''
+  state.attachments = []
+  renderAttachments()
   autoGrow()
   renderMessages()
   updateComposerState()
@@ -1207,9 +1556,13 @@ async function sendMessage() {
   scrollToBottom(true)
 
   // 落库用户消息（不等它 —— 生成不能因为一次写库而延迟开始）
+  //
+  // ⚠️ 落库的是 `plainText`（图片以文件名标注），**不落 Base64**：
+  // 一条 4 MB 的图片 base64 后约 5.3 MB，会撑爆 DO 单行 2 MB 上限并导致写入失败。
+  // 图片本身只在**本次请求**里发给模型，历史上下文里以文字标注代替。
   const userSave = saveMessage(conversationId, {
     role: 'user',
-    content: text,
+    content: plainText,
     status: 'done',
     model: state.model,
     clientToken: userToken,
@@ -1287,8 +1640,10 @@ async function streamAssistant(conversationId, userSavePromise) {
     if (typeof state.params.max_tokens === 'number') body.max_tokens = state.params.max_tokens
     if (typeof state.params.top_p === 'number') body.top_p = state.params.top_p
     // 工具：只在用户开启时带。关掉时不发 `tools`，避免某些家因多一个字段而报错。
-    if (state.params.toolsEnabled !== false) {
-      body.tools = toolDefinitions()
+    // ⚠️ 定义来自**服务端**（`state.toolDefinitions`），不是前端硬编码 ——
+    // 抄一份 schema 会与 Worker 侧的参数校验漂移。
+    if (state.params.toolsEnabled !== false && state.toolDefinitions.length > 0) {
+      body.tools = state.toolDefinitions
       body.tool_choice = 'auto'
     }
 
@@ -1426,12 +1781,19 @@ async function streamAssistant(conversationId, userSavePromise) {
     }
     // 执行每个工具调用
     for (const call of calls) {
-      const outcome = await runTool(call.name, call.arguments)
+      /*
+       * ⚠️ 工具**在 Worker 里执行**（`POST /chat/api/tools`）。
+       *
+       * 这里只负责把「工具名 + 参数字符串」送过去、把结果字符串收回来。
+       * 白名单、参数校验、SSRF 防护、体积上限全在服务端 ——
+       * 前端**没有**任何可以绕过的实现。
+       */
+      const outcome = await runToolRemotely(api, call.name, call.arguments, state.model)
       roundMessage.toolResults.push({
         id: call.id,
         name: call.name,
         arguments: call.arguments,
-        content: outcome.ok ? outcome.result : JSON.stringify({ error: outcome.error }),
+        content: outcome.content,
         ok: outcome.ok,
       })
       toolResults.push(roundMessage.toolResults[roundMessage.toolResults.length - 1])
@@ -1685,6 +2047,27 @@ async function retrySave(message) {
   toast('已保存')
 }
 
+// ─────────────────────────── 图片预览 ───────────────────────────
+
+/**
+ * 打开图片大图。
+ *
+ * ⚠️ 用 `src = dataUrl` 而不是新窗口：新窗口会继承 `noopener` 语义但
+ * **丢失样式与返回路径**；用户还得手动关标签页。这里用同一个弹窗。
+ */
+function openImageViewer(dataUrl) {
+  const img = $('image-viewer-img')
+  img.src = dataUrl
+  $('image-modal').hidden = false
+}
+
+function closeImageViewer() {
+  $('image-modal').hidden = true
+  $('image-viewer-img').src = ''
+}
+
+$('image-modal').addEventListener('click', closeImageViewer)
+
 // ─────────────────────────── 侧边栏 ───────────────────────────
 
 /** 是否处于移动端断点（与 CSS 的 `@media (max-width: 820px)` **同一阈值**）。 */
@@ -1736,6 +2119,14 @@ $('toggle-sidebar').addEventListener('click', () => {
   if ($('app').classList.contains('sb-hidden')) openSidebar()
   else closeSidebar()
 })
+// 移动端顶栏的汉堡按钮（桌面端隐藏）。⚠️ 元素可能不存在（HTML 未加时），故判空
+const mobileSidebarToggle = $('toggle-sidebar-mobile')
+if (mobileSidebarToggle !== null) {
+  mobileSidebarToggle.addEventListener('click', () => {
+    if ($('app').classList.contains('sb-hidden')) openSidebar()
+    else closeSidebar()
+  })
+}
 $('overlay').addEventListener('click', closeSidebar)
 
 // ─────────────────────────── 设置 ───────────────────────────
@@ -1779,7 +2170,11 @@ function openSettings() {
 function renderToolList() {
   const box = $('tool-list')
   clear(box)
-  for (const tool of toolCatalog()) {
+  if (state.toolCatalog.length === 0) {
+    box.appendChild(el('div', 'empty-note', '工具定义加载失败（可关掉工具照常聊天）'))
+    return
+  }
+  for (const tool of state.toolCatalog) {
     const row = el('div', 'tool-row')
     row.appendChild(el('code', 'tool-row-name', tool.name))
     row.appendChild(el('span', 'tool-row-desc', tool.description))
@@ -1828,6 +2223,8 @@ $('set-key-change').addEventListener('click', () => {
   closeSettings()
   state.key = ''
   saveKey('')
+  // ⚠️ 工具定义随密钥权限变化，必须清缓存重取
+  resetToolCache()
   showGate('')
 })
 
@@ -1839,6 +2236,12 @@ $('set-key-clear').addEventListener('click', () => {
   state.conversations = []
   state.messages = []
   state.currentId = ''
+  // 换身份 ⇒ 工具清单与附件都要重置（否则残留上一个人的附件）
+  resetToolCache()
+  state.toolCatalog = []
+  state.toolDefinitions = []
+  state.attachments = []
+  renderAttachments()
   renderConversationList()
   renderMessages()
   showGate('')

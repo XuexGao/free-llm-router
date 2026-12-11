@@ -1,368 +1,85 @@
 /**
- * 客户端工具（function calling）注册表与执行器。
+ * 服务端工具的**客户端封装**（纯传输层，不含任何工具实现）。
  *
- * ## 为什么工具跑在**浏览器**里而不是 Worker 里
+ * ## 这个文件只做三件事
  *
- * 这是刻意的架构选择，不是偷懒：
+ * 1. 从 `/chat/api/tools` 取工具定义（OpenAI `tools` 形状，**服务端下发**）；
+ * 2. 把定义原样放进 `/v1/chat/completions` 的请求体；
+ * 3. 把模型给的 `tool_calls` 交给 `/chat/api/tools` 在 **Worker 里**执行。
  *
- * 1. **不需要新后端能力**。工具调用只是 OpenAI 协议的一部分 ——
- *    请求里带 `tools`，响应里回 `tool_calls`，把结果以 `role: "tool"`
- *    再发一轮。这些 `/v1/chat/completions` **本来就支持**（已线上实测）。
- * 2. **权限边界清晰**。工具在这里能拿到的是**当前页面的**能力（时间、计算、
- *    用户显式粘贴的文本）。它拿不到账号池、凭据、DO 存储 ——
- *    那些在 Worker 里，浏览器根本没有句柄。
- * 3. **Worker 里跑工具会开一个新的攻击面**：一旦「模型能触发任意服务端动作」，
- *    任何提示词注入就变成了远程执行。浏览器侧的限制是物理的。
+ * ## ⚠️ 为什么工具实现不在这个文件里
  *
- * ## 安全纪律
+ * 第一版把工具（算术解析器、文本统计…）写在浏览器里，理由是「安全边界」。
+ * 那个判断带来一个真实代价：**工具能力被锁死在浏览器** ——
+ * HTTP 抓取、哈希、密码学随机都做不了，而它们恰恰是「有用」的那部分。
  *
- * - 每个工具都必须**声明式**定义（名字 + 描述 + JSON Schema），
- *   与发给模型的 `tools` 字段**同一份来源** —— 两处各写一份必然漂移。
- * - 执行前**按名字查表**，未知工具直接拒绝（绝不 `eval`、绝不动态分派）。
- * - 参数**逐个校验类型**，缺必需参数就报错给模型看（让它重试），
- *   而不是拿 `undefined` 去算出一个错答案。
- * - 结果**限长**：工具返回值会进下一轮上下文，无限长等于烧 token。
+ * ⇒ 改为服务端执行，安全责任显式化：
+ * - 工具实现不在客户端 ⇒ 改前端**绕不过** SSRF 校验；
+ * - 白名单 / 参数校验 / SSRF / 体积上限全在 `src/chat/tools.ts`；
+ * - 这个文件退化成传输层，**没有任何逻辑可被注入**。
+ *
+ * ⚠️ 定义**必须由服务端下发**：前端抄一份 schema 会与执行器的参数校验
+ * 必然漂移（症状是「模型调了但参数总对不上」，而两边代码看着都对）。
  */
+
+/** 缓存的定义（一次会话内只取一次；失败允许重取）。 */
+let cachedDefinitions = null
+let cachedCatalog = null
 
 /**
- * 工具定义 + 实现。
+ * 取工具定义。
  *
- * @typedef {object} ClientTool
- * @property {string} name 函数名（必须匹配 `^[a-zA-Z0-9_-]{1,64}$`）
- * @property {string} description 给模型看的说明（决定它会不会用对）
- * @property {object} parameters JSON Schema
- * @property {(args: object) => Promise<string>|string} run 执行器，返回**字符串**
+ * @param {(path: string, init?: object) => Promise<{ok: boolean, status: number, body: unknown}>} api
+ *   调用方注入的请求函数（它负责带密钥；**本模块不碰密钥**）
  */
-
-/** 工具结果的最大字符数（超出截断，避免把上下文撑爆）。 */
-const MAX_TOOL_RESULT_CHARS = 4000
-
-/** 校验函数名形状（OpenAI 对 function.name 有同样的限制）。 */
-const NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
-
-/**
- * 安全求值算术表达式（**不用 eval / Function**）。
- *
- * ⚠️ 这是本文件里最需要谨慎的地方：模型给的表达式是**不可信输入**。
- * `eval` 会让一句提示词注入变成任意代码执行。故自己写一个
- * 递归下降解析器，只认数字、四则运算、括号、乘方和少量数学函数。
- *
- * 支持：`+ - * / % ^ ( )`、一元负号、`sqrt/abs/round/floor/ceil/min/max`。
- * 不支持变量、字符串、属性访问 —— 那些正是注入的入口。
- */
-function evalArithmetic(input) {
-  const src = String(input ?? '')
-  // ⚠️ 先做**白名单字符检查**：任何字母都只允许出现在已知函数名里。
-  // 这一步挡掉了 `constructor`、`__proto__`、反引号模板等一切花招。
-  if (src.length === 0 || src.length > 200) throw new Error('表达式为空或过长')
-  if (!/^[\d\s+\-*/%^().,a-z]+$/i.test(src)) throw new Error('表达式含不允许的字符')
-
-  const ALLOWED_FUNCS = new Set(['sqrt', 'abs', 'round', 'floor', 'ceil', 'min', 'max', 'pow'])
-  // 把已知函数名替换成占位符，剩下的字母就是非法标识符
-  let masked = src
-  for (const fn of ALLOWED_FUNCS) {
-    masked = masked.replace(new RegExp(`\\b${fn}\\b`, 'gi'), '0')
+export async function loadToolDefinitions(api) {
+  if (cachedDefinitions !== null) {
+    return { definitions: cachedDefinitions, catalog: cachedCatalog ?? [] }
   }
-  if (/[a-z]/i.test(masked)) throw new Error('表达式含未知标识符')
-
-  let pos = 0
-  const peek = () => src[pos]
-  const skipSpace = () => { while (pos < src.length && /\s/.test(src[pos])) pos += 1 }
-
-  /** 解析一个因子：数字 / 括号 / 函数调用 / 一元负号。 */
-  function parseFactor() {
-    skipSpace()
-    if (pos >= src.length) throw new Error('表达式意外结束')
-
-    const ch = peek()
-    if (ch === '-') { pos += 1; return -parseFactor() }
-    if (ch === '+') { pos += 1; return parseFactor() }
-    if (ch === '(') {
-      pos += 1
-      const value = parseExpression()
-      skipSpace()
-      if (peek() !== ')') throw new Error('括号不匹配')
-      pos += 1
-      return value
-    }
-
-    // 函数调用
-    const fnMatch = /^[a-z]+/i.exec(src.slice(pos))
-    if (fnMatch !== null) {
-      const name = fnMatch[0].toLowerCase()
-      if (!ALLOWED_FUNCS.has(name)) throw new Error(`未知函数 ${name}`)
-      pos += fnMatch[0].length
-      skipSpace()
-      if (peek() !== '(') throw new Error(`${name} 后缺少括号`)
-      pos += 1
-      const args = []
-      skipSpace()
-      if (peek() !== ')') {
-        for (;;) {
-          args.push(parseExpression())
-          skipSpace()
-          if (peek() === ',') { pos += 1; continue }
-          break
-        }
-      }
-      skipSpace()
-      if (peek() !== ')') throw new Error('函数调用括号不匹配')
-      pos += 1
-      return applyFunc(name, args)
-    }
-
-    // 数字
-    const numMatch = /^\d+(\.\d+)?/.exec(src.slice(pos))
-    if (numMatch === null) throw new Error(`无法解析：${src.slice(pos, pos + 10)}`)
-    pos += numMatch[0].length
-    return Number(numMatch[0])
+  const res = await api('/chat/api/tools')
+  if (!res.ok || res.body === null || typeof res.body !== 'object') {
+    // 加载失败不抛错：聊天照常可用，只是不带工具
+    return { definitions: [], catalog: [] }
   }
+  const body = res.body
+  cachedDefinitions = Array.isArray(body.definitions) ? body.definitions : []
+  cachedCatalog = Array.isArray(body.tools) ? body.tools : []
+  return { definitions: cachedDefinitions, catalog: cachedCatalog }
+}
 
-  /** 解析幂（右结合）。 */
-  function parsePower() {
-    const base = parseFactor()
-    skipSpace()
-    if (peek() === '^') {
-      pos += 1
-      return Math.pow(base, parsePower())
-    }
-    return base
-  }
-
-  /** 解析乘除取模。 */
-  function parseTerm() {
-    let value = parsePower()
-    for (;;) {
-      skipSpace()
-      const op = peek()
-      if (op !== '*' && op !== '/' && op !== '%') return value
-      pos += 1
-      const rhs = parsePower()
-      if (op === '*') value *= rhs
-      else if (op === '/') {
-        if (rhs === 0) throw new Error('除以零')
-        value /= rhs
-      } else {
-        if (rhs === 0) throw new Error('对零取模')
-        value %= rhs
-      }
-    }
-  }
-
-  /** 解析加减。 */
-  function parseExpression() {
-    let value = parseTerm()
-    for (;;) {
-      skipSpace()
-      const op = peek()
-      if (op !== '+' && op !== '-') return value
-      pos += 1
-      const rhs = parseTerm()
-      value = op === '+' ? value + rhs : value - rhs
-    }
-  }
-
-  function applyFunc(name, args) {
-    const n = args[0]
-    switch (name) {
-      case 'sqrt': return Math.sqrt(n)
-      case 'abs': return Math.abs(n)
-      case 'round': return Math.round(n)
-      case 'floor': return Math.floor(n)
-      case 'ceil': return Math.ceil(n)
-      case 'pow': return Math.pow(n, args[1])
-      case 'min': return Math.min(...args)
-      case 'max': return Math.max(...args)
-      default: throw new Error(`未知函数 ${name}`)
-    }
-  }
-
-  const result = parseExpression()
-  skipSpace()
-  if (pos !== src.length) throw new Error(`表达式有剩余未解析部分：${src.slice(pos)}`)
-  if (!Number.isFinite(result)) throw new Error('结果不是有限数')
-  return result
+/** 丢掉缓存（换密钥/重连时调用）。 */
+export function resetToolCache() {
+  cachedDefinitions = null
+  cachedCatalog = null
 }
 
 /**
- * 内置工具。
+ * 执行一个工具调用（**在 Worker 里跑**）。
  *
- * ⚠️ 每个 `description` 都写得**具体**（说明什么时候用、参数长什么样）。
- * 模型选不选这个工具、参数填得对不对，几乎完全由这段文字决定 ——
- * 写得含糊的典型症状是「模型该调不调」或「参数永远是空」。
+ * @returns `{ok, content, summary}`；`content` 永远是可回灌给模型的字符串
  */
-const BUILTIN_TOOLS = [
-  {
-    name: 'get_current_time',
-    description: '获取当前的日期与时间。当用户询问「现在几点」「今天几号」「今天星期几」等与当前时间有关的问题时使用。',
-    parameters: {
-      type: 'object',
-      properties: {
-        timezone: {
-          type: 'string',
-          description: 'IANA 时区名，例如 Asia/Shanghai。留空则用浏览器本地时区。',
-        },
-      },
-      required: [],
-    },
-    run(args) {
-      const tz = typeof args.timezone === 'string' && args.timezone.trim() !== ''
-        ? args.timezone.trim()
-        : undefined
-      const now = new Date()
-      let formatted
-      try {
-        formatted = now.toLocaleString('zh-CN', {
-          ...(tz === undefined ? {} : { timeZone: tz }),
-          dateStyle: 'full',
-          timeStyle: 'medium',
-        })
-      } catch {
-        // 非法时区名：**如实报错**让模型自己改，而不是静默回落到本地时区
-        // （那会让模型以为「用户要的就是这个时区」）
-        throw new Error(`无效的时区名：${tz}`)
-      }
-      return JSON.stringify({
-        iso: now.toISOString(),
-        local: formatted,
-        timezone: tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
-        timestamp: now.getTime(),
-      })
-    },
-  },
-  {
-    name: 'calculate',
-    description: '计算一个算术表达式并返回数值结果。支持 + - * / % ^（乘方）、括号，以及 sqrt/abs/round/floor/ceil/min/max/pow 函数。需要精确计算时使用，不要自己心算。',
-    parameters: {
-      type: 'object',
-      properties: {
-        expression: {
-          type: 'string',
-          description: '要计算的表达式，例如 "(12 + 8) * 3 / 4" 或 "sqrt(144)"。只能包含数字、运算符和上述函数。',
-        },
-      },
-      required: ['expression'],
-    },
-    run(args) {
-      const expr = args.expression
-      if (typeof expr !== 'string' || expr.trim() === '') {
-        throw new Error('缺少 expression 参数')
-      }
-      const value = evalArithmetic(expr)
-      return JSON.stringify({ expression: expr, result: value })
-    },
-  },
-  {
-    name: 'count_text',
-    description: '统计一段文本的字符数、词数、行数与字节数。用户问「这段有多少字」「统计一下」时使用。',
-    parameters: {
-      type: 'object',
-      properties: {
-        text: { type: 'string', description: '要统计的文本' },
-      },
-      required: ['text'],
-    },
-    run(args) {
-      const text = args.text
-      if (typeof text !== 'string') throw new Error('缺少 text 参数')
-      // ⚠️ 中文没有空格分隔，`split(/\s+/)` 会把整段算成 1 个词 ——
-      // 故「词数」按**空格分隔的段**算，同时单独给出字符数（对中文更有意义）。
-      const words = text.trim() === '' ? 0 : text.trim().split(/\s+/).length
-      return JSON.stringify({
-        characters: [...text].length,
-        charactersNoSpaces: [...text.replace(/\s/g, '')].length,
-        words,
-        lines: text === '' ? 0 : text.split(/\r?\n/).length,
-        bytesUtf8: new TextEncoder().encode(text).length,
-      })
-    },
-  },
-]
-
-/** 工具表（按名字索引，执行时只查这张表）。 */
-const TOOL_TABLE = new Map(BUILTIN_TOOLS.map((tool) => [tool.name, tool]))
-
-/**
- * 生成发给 `/v1/chat/completions` 的 `tools` 数组。
- *
- * ⚠️ **与执行器同一份来源**：这里直接由 {@link BUILTIN_TOOLS} 投影出来。
- * 若另写一份手抄的 schema，模型看到的参数与执行器认的参数迟早会分叉 ——
- * 那时症状是「模型调了但参数总是不对」，而两边代码看起来都没问题。
- */
-export function toolDefinitions() {
-  return BUILTIN_TOOLS.map((tool) => ({
-    type: 'function',
-    function: {
-      name: tool.name,
-      description: tool.description,
-      parameters: tool.parameters,
-    },
-  }))
-}
-
-/** 供 UI 展示的工具清单（不含实现）。 */
-export function toolCatalog() {
-  return BUILTIN_TOOLS.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-  }))
-}
-
-/**
- * 执行一个工具调用。
- *
- * @param {string} name 工具名（来自模型，**不可信**）
- * @param {string} rawArguments 模型的参数（**JSON 字符串，可能非法**）
- * @returns {Promise<{ok: boolean, result: string, error?: string}>}
- *   `result` 永远是可放进 `role: "tool"` 消息的**字符串**
- */
-export async function runTool(name, rawArguments) {
-  // ① 名字必须是已知工具（防「模型编了一个工具名」导致 undefined 调用）
-  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
-    return { ok: false, result: '', error: `非法的工具名：${String(name).slice(0, 60)}` }
+export async function runToolRemotely(api, name, rawArguments, model) {
+  const res = await api('/chat/api/tools', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name,
+      // ⚠️ 传**字符串**：模型给的就是 JSON 字符串，
+      // 由服务端解析可以保证「谁来 parse」只有一处
+      arguments: typeof rawArguments === 'string' ? rawArguments : JSON.stringify(rawArguments ?? {}),
+      model: typeof model === 'string' ? model : '',
+    }),
+  })
+  if (res.status === 401) {
+    return { ok: false, content: '密钥已失效，工具无法执行' }
   }
-  const tool = TOOL_TABLE.get(name)
-  if (tool === undefined) {
-    return { ok: false, result: '', error: `未知工具：${name}（可用：${[...TOOL_TABLE.keys()].join(', ')}）` }
+  if (res.body === null || typeof res.body !== 'object') {
+    return { ok: false, content: `工具执行失败（HTTP ${res.status}）` }
   }
-
-  // ② 参数是 JSON 字符串 —— 模型可能给空串、截断的 JSON、或非对象
-  let args = {}
-  const raw = typeof rawArguments === 'string' ? rawArguments.trim() : ''
-  if (raw !== '') {
-    try {
-      const parsed = JSON.parse(raw)
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { ok: false, result: '', error: '工具参数必须是一个 JSON 对象' }
-      }
-      args = parsed
-    } catch {
-      return { ok: false, result: '', error: `工具参数不是合法 JSON：${raw.slice(0, 200)}` }
-    }
-  }
-
-  // ③ 必需参数必须存在（缺了就让模型重试，不要拿 undefined 硬算）
-  const required = Array.isArray(tool.parameters.required) ? tool.parameters.required : []
-  for (const key of required) {
-    if (args[key] === undefined || args[key] === null) {
-      return { ok: false, result: '', error: `缺少必需参数 ${key}` }
-    }
-  }
-
-  // ④ 执行（捕获一切异常，转成模型能读懂的字符串）
-  try {
-    const value = await tool.run(args)
-    const text = typeof value === 'string' ? value : JSON.stringify(value)
-    // ⚠️ 限长：工具结果会进下一轮上下文，无限长等于烧 token
-    const trimmed = text.length > MAX_TOOL_RESULT_CHARS
-      ? `${text.slice(0, MAX_TOOL_RESULT_CHARS)}…（结果已截断，原长 ${text.length} 字符）`
-      : text
-    return { ok: true, result: trimmed }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { ok: false, result: '', error: message }
+  const body = res.body
+  return {
+    ok: body.ok === true,
+    content: typeof body.content === 'string' ? body.content : '',
+    summary: typeof body.summary === 'string' ? body.summary : undefined,
   }
 }
-
-/** 暴露给单测（验证解析器不会被执行注入）。 */
-export const __testing = { evalArithmetic }

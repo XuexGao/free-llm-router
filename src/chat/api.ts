@@ -27,6 +27,7 @@ import { jsonError } from '../gateway/http.js'
 import { hashApiKey } from '../store/apikeys.js'
 import type { ChatStoreDO } from './ChatStoreDO.js'
 import { chatPartitionName } from './tenant.js'
+import { runTool, toolCatalog, toolDefinitions } from './tools.js'
 import {
   MAX_CHAT_BODY_BYTES,
   deriveTitle,
@@ -275,6 +276,57 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
       // ⚠️ 不回显密钥，也**不回显分区名** —— 前端只需要知道「能用了」。
       // 分区名是隔离边界的一部分，连它也不该出现在任何响应体里。
     })
+  }
+
+  /*
+   * ── /chat/api/tools ── 服务端工具（**在 Worker 里执行**）
+   *
+   * ## 为什么工具走这个端点而不是浏览器
+   *
+   * 浏览器执行需要把工具能力复制到前端；而真正的工具（HTTP 抓取、哈希、
+   * 密码学随机）依赖 Worker 侧能力。放在这里还有一个安全收益：
+   * **工具实现不在客户端**，模型输出无法通过改前端绕过 SSRF 校验。
+   *
+   * ## 鉴权口径与聊天记录一致
+   *
+   * 同样要求有效子密钥/主密钥 —— 工具会发起出站请求，
+   * 不鉴权的话它就是一个人人可用的开放代理。
+   */
+  if (rest === 'tools') {
+    if (method === 'GET') {
+      const resolved = await resolveStore(request, env)
+      if ('response' in resolved) return resolved.response
+      // ⚠️ 返回**完整定义**（OpenAI `tools` 形状）而不仅是名字：
+      // 前端要用它原样放进 `/v1/chat/completions` 的请求体。
+      // 让前端自己抄一份 schema 必然与执行器漂移（这正是之前记录过的教训）。
+      return json({ tools: toolCatalog(), definitions: toolDefinitions() })
+    }
+
+    if (method === 'POST') {
+      const resolved = await resolveStore(request, env)
+      if ('response' in resolved) return resolved.response
+      const body = await readBody(request)
+      if (!body.ok) return body.response
+
+      const name = typeof body.value.name === 'string' ? body.value.name : ''
+      if (name === '') return fail(400, '缺少 `name`（要执行的工具）', 'invalid_request_error')
+
+      // ⚠️ 参数**必须**是字符串：模型给的就是 JSON 字符串，
+      // 这里再接受对象形态会让「谁来 parse」变成两处逻辑。
+      const rawArguments = typeof body.value.arguments === 'string'
+        ? body.value.arguments
+        : JSON.stringify(body.value.arguments ?? {})
+
+      const model = typeof body.value.model === 'string' ? body.value.model : ''
+      const outcome = await runTool(name, rawArguments, { model, allowNetwork: true })
+      return json({
+        ok: outcome.ok,
+        content: outcome.content,
+        ...(outcome.summary === undefined ? {} : { summary: outcome.summary }),
+      })
+    }
+
+    return fail(405, `不支持的方法 ${method}`, 'method_not_allowed')
   }
 
   // ── /chat/api/conversations ──

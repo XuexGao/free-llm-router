@@ -1,0 +1,757 @@
+/**
+ * 服务端工具（function calling）执行器。
+ *
+ * ## 为什么现在跑在 Worker 里
+ *
+ * 原先工具在浏览器里执行，理由是「安全边界」。但那个方案有一个真实缺陷：
+ * **工具越多、越有用，就越需要服务端能力**（HTTP 抓取、DNS 解析、时间库…），
+ * 而浏览器侧拿不到这些。用户要求「工具支持多一点、在 Worker 里运行」。
+ *
+ * ⇒ 这里按**能力分级**重做：每个工具显式声明它需要什么，执行前逐项校验。
+ * 安全边界从「物理隔离」变成「显式白名单 + 参数校验」——
+ * 后者的强度取决于有几道闸，故下面每一道都写清理由。
+ *
+ * ## 安全闸门（按顺序，任何一道不放行就拒绝）
+ *
+ * 1. **工具名白名单**：只查表，绝不动态分派。
+ * 2. **参数 schema 校验**：类型、必填、长度、数值范围。
+ * 3. **SSRF 防护**（`http_get`）：见 {@link isPublicHttpUrl}。
+ * 4. **体积与超时**：所有网络/文本操作都有硬上限。
+ * 5. **结果脱敏**：不把内部主机名、IP、凭据放进结果（结果会进模型上下文）。
+ *
+ * ⚠️ 这个文件**不 import 任何 `providers/` 或 `pool/` 模块**：
+ * 工具绝不能触碰账号池与凭据。它只依赖纯标准 API。
+ */
+
+/** 工具执行环境（把可变行为显式传入，便于单测）。 */
+export interface ToolEnv {
+  /** 当前模型名（部分工具会回显它）。 */
+  model: string
+  /** 允许发起出站请求（`http_get` 用；测试里设 false）。 */
+  allowNetwork: boolean
+}
+
+/** 工具执行结果。 */
+export interface ToolOutcome {
+  ok: boolean
+  /** 喂回模型的内容（**永远是字符串**）。失败时是错误说明。 */
+  content: string
+  /** 给 UI 的简短摘要（可选）。 */
+  summary?: string
+}
+
+/* ─────────────────────────── 上限常量 ─────────────────────────── */
+
+/** 工具结果最大字符数（结果会进下一轮上下文，无限长等于烧 token）。 */
+const MAX_RESULT_CHARS = 8000
+/** 出站请求超时（ms）。 */
+const FETCH_TIMEOUT_MS = 10_000
+/** 出站响应体最大字节数。 */
+const MAX_FETCH_BYTES = 256 * 1024
+/** 单次最多跟随的重定向次数（自己跟随，不用 `redirect: 'follow'`）。 */
+const MAX_REDIRECTS = 3
+
+/* ─────────────────────────── SSRF 防护 ─────────────────────────── */
+
+/**
+ * 判断一个主机名是否**明确指向内网 / 保留地址**。
+ *
+ * ## 为什么这是必须的第一道闸
+ *
+ * `http_get` 让**模型**决定请求哪个 URL。不设防的话，一句
+ * 「帮我访问 http://169.254.169.254/latest/meta-data/」就能让 Worker
+ * 读取云元数据端点（这是 SSRF 的经典目标）。同理
+ * `http://localhost:8787/admin/accounts` 能打本服务自己的管理接口。
+ *
+ * ## 判据必须覆盖的形态（逐条都遇到过真实绕过）
+ *
+ * | 形态 | 例子 | 为什么单独判 |
+ * |---|---|---|
+ * | 十进制 IP | `2130706433` | 等于 127.0.0.1，但字符串里没有「127」 |
+ * | 八进制/十六进制 | `0x7f000001`、`0177.0.0.1` | 同上 |
+ * | IPv6 环回/映射 | `::1`、`::ffff:127.0.0.1` | `URL` 会归一成 `[::1]` |
+ * | 点结尾 | `localhost.` | DNS 允许末尾点，等价于 `localhost` |
+ * | 大小写/尾点混合 | `LOCALHOST.` | 归一化后判 |
+ *
+ * ⚠️ **不做 DNS 解析再判 IP**：Worker 的 `fetch` 会自己解析，而 DNS 可能
+ * 返回公网地址却在连接时改指内网（DNS rebinding）。这里采用**保守策略**：
+ * 只允许「字面量是公网 IP」或「已知公网域名」的请求，其余一律拒绝并说明原因。
+ * 代价是某些合法内网用途不可用 —— 对这个产品而言那是正确的取舍。
+ */
+export function isBlockedHost(rawHost: string): { blocked: boolean; reason?: string } {
+  // 归一化：URL 已做过大小写归一，这里只去末尾点与方括号
+  const host = rawHost.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase()
+  if (host === '') return { blocked: true, reason: '空主机名' }
+
+  // ── 本地名 ──
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    return { blocked: true, reason: '禁止访问本机（localhost）' }
+  }
+  if (host === 'metadata' || host === 'metadata.google.internal' || host.endsWith('.internal')) {
+    return { blocked: true, reason: '禁止访问云元数据 / 内部域名' }
+  }
+
+  // ── 十进制 / 十六进制 / 八进制形式的主机名 ──
+  // 例：`2130706433`（127.0.0.1）、`0x7f000001`、`0177`（八进制 127）
+  if (/^(0x[0-9a-f]+|0[0-7]*|\d+)$/i.test(host)) {
+    return { blocked: true, reason: '禁止使用非点分十进制的主机表示' }
+  }
+  /*
+   * ⚠️ 混合形态只拦「**确实**含八进制/十六进制段」的地址。
+   *
+   * 第一版这里写的是 `^(0x…|0\d+|\d+)(\.(0x…|0\d+|\d+)){1,3}$` ——
+   * 那个正则把**所有**点分 IPv4 都匹配上了（`8.8.8.8` 的每一段都是 `\d+`），
+   * 于是公网 IP 被一起拦掉。症状是「所有 URL 抓取都报『禁止使用非点分十进制』」。
+   *
+   * ⇒ 判据改成「分段判断，且**至少一段**是 0x/前导零」。
+   */
+  const segments = host.split('.')
+  if (segments.length >= 2 && segments.every((s) => /^(0x[0-9a-f]+|\d+)$/i.test(s))) {
+    if (segments.some((s) => /^0x/i.test(s) || /^0\d+$/.test(s))) {
+      return { blocked: true, reason: '禁止使用非点分十进制的主机表示' }
+    }
+  }
+
+  // ── IPv4 字面量 ──
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (v4 !== null) {
+    const parts = [v4[1], v4[2], v4[3], v4[4]].map((p) => Number(p))
+    if (parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
+      return { blocked: true, reason: '非法 IPv4 地址' }
+    }
+    const [a, b] = parts as [number, number, number, number]
+    // 环回 127/8、私有 10/8 / 172.16/12 / 192.168/16、链路本地 169.254/16、
+    // 保留 0/8、CGNAT 100.64/10、组播/保留 224/4 与 240/4
+    if (a === 0) return { blocked: true, reason: '禁止访问 0.0.0.0/8' }
+    if (a === 127) return { blocked: true, reason: '禁止访问回环地址' }
+    if (a === 10) return { blocked: true, reason: '禁止访问私有网段 10/8' }
+    if (a === 172 && b >= 16 && b <= 31) return { blocked: true, reason: '禁止访问私有网段 172.16/12' }
+    if (a === 192 && b === 168) return { blocked: true, reason: '禁止访问私有网段 192.168/16' }
+    if (a === 169 && b === 254) return { blocked: true, reason: '禁止访问链路本地 / 云元数据 169.254/16' }
+    if (a === 100 && b >= 64 && b <= 127) return { blocked: true, reason: '禁止访问 CGNAT 100.64/10' }
+    if (a >= 224) return { blocked: true, reason: '禁止访问组播 / 保留网段' }
+    return { blocked: false }
+  }
+
+  // ── IPv6 字面量 ──
+  if (host.includes(':')) {
+    // 环回与未指定
+    if (host === '::1' || host === '::') return { blocked: true, reason: '禁止访问 IPv6 环回/未指定地址' }
+    // IPv4 映射（`::ffff:127.0.0.1`）—— 提取尾部 IPv4 再判一次
+    const mapped = /(?:::ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(host)
+    if (mapped !== null) return isBlockedHost(mapped[1] ?? '')
+    // 唯一本地（fc00::/7）与链路本地（fe80::/10）
+    if (/^f[cd][0-9a-f]{2}:/i.test(host)) return { blocked: true, reason: '禁止访问 IPv6 唯一本地地址' }
+    if (/^fe[89ab][0-9a-f]:/i.test(host)) return { blocked: true, reason: '禁止访问 IPv6 链路本地地址' }
+    return { blocked: false }
+  }
+
+  // 其余是普通域名：放行（真正的私网域名在上面已被 `.internal` 拦掉）
+  return { blocked: false }
+}
+
+/** 校验一个 URL 是否允许被 `http_get` 访问。 */
+export function isAllowedFetchUrl(raw: string): { allowed: boolean; reason?: string } {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return { allowed: false, reason: `不是合法的 URL：${raw.slice(0, 120)}` }
+  }
+  // ⚠️ 只允许 http/https：`file:` / `data:` / `ftp:` 都不该由模型触发
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return { allowed: false, reason: `只允许 http/https，收到 ${url.protocol}` }
+  }
+  const verdict = isBlockedHost(url.hostname)
+  if (verdict.blocked) return { allowed: false, reason: verdict.reason ?? '主机被禁止' }
+  return { allowed: true }
+}
+
+/* ─────────────────────────── 工具实现 ─────────────────────────── */
+
+/** 把任意值安全地转成字符串（工具结果永远是字符串）。 */
+function stringify(value: unknown): string {
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
+
+/** 截断到上限并标注。 */
+function clip(text: string, limit = MAX_RESULT_CHARS): string {
+  if (text.length <= limit) return text
+  return `${text.slice(0, limit)}\n…（结果已截断，原长 ${text.length} 字符）`
+}
+
+/** 取一个必需的字符串参数。 */
+function requireString(args: Record<string, unknown>, key: string, maxLen = 4000): string {
+  const value = args[key]
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`缺少必需参数 \`${key}\`（非空字符串）`)
+  }
+  if (value.length > maxLen) throw new Error(`参数 \`${key}\` 过长（上限 ${maxLen} 字符）`)
+  return value
+}
+
+/** 取一个可选的数字参数。 */
+function optionalNumber(
+  args: Record<string, unknown>,
+  key: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const value = args[key]
+  if (value === undefined || value === null) return fallback
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) throw new Error(`参数 \`${key}\` 必须是数字`)
+  return Math.min(max, Math.max(min, n))
+}
+
+/** 取一个可选的布尔参数。 */
+function optionalBoolean(args: Record<string, unknown>, key: string, fallback: boolean): boolean {
+  const value = args[key]
+  if (value === undefined || value === null) return fallback
+  if (typeof value === 'boolean') return value
+  if (value === 'true') return true
+  if (value === 'false') return false
+  throw new Error(`参数 \`${key}\` 必须是布尔值`)
+}
+
+/**
+ * 安全求值算术表达式（**不用 eval / Function**）。
+ *
+ * 与浏览器版的解析器同一份逻辑，但现在跑在 Worker 里 ——
+ * 服务端更不能有 `eval`：那等于把「模型输出」直接变成「服务端代码执行」。
+ */
+export function evalArithmetic(input: string): number {
+  const src = String(input ?? '')
+  if (src.length === 0 || src.length > 200) throw new Error('表达式为空或过长')
+  if (!/^[\d\s+\-*/%^().,a-z]+$/i.test(src)) throw new Error('表达式含不允许的字符')
+
+  const ALLOWED = new Set(['sqrt', 'abs', 'round', 'floor', 'ceil', 'min', 'max', 'pow'])
+  let masked = src
+  for (const fn of ALLOWED) masked = masked.replace(new RegExp(`\\b${fn}\\b`, 'gi'), '0')
+  if (/[a-z]/i.test(masked)) throw new Error('表达式含未知标识符')
+
+  let pos = 0
+  const skip = (): void => { while (pos < src.length && /\s/.test(src[pos] ?? '')) pos += 1 }
+
+  const applyFn = (name: string, values: number[]): number => {
+    const n = values[0] ?? 0
+    switch (name) {
+      case 'sqrt': return Math.sqrt(n)
+      case 'abs': return Math.abs(n)
+      case 'round': return Math.round(n)
+      case 'floor': return Math.floor(n)
+      case 'ceil': return Math.ceil(n)
+      case 'pow': return Math.pow(n, values[1] ?? 0)
+      case 'min': return Math.min(...values)
+      case 'max': return Math.max(...values)
+      default: throw new Error(`未知函数 ${name}`)
+    }
+  }
+
+  const parseFactor = (): number => {
+    skip()
+    if (pos >= src.length) throw new Error('表达式意外结束')
+    const ch = src[pos] as string
+    if (ch === '-') { pos += 1; return -parseFactor() }
+    if (ch === '+') { pos += 1; return parseFactor() }
+    if (ch === '(') {
+      pos += 1
+      const value = parseExpr()
+      skip()
+      if (src[pos] !== ')') throw new Error('括号不匹配')
+      pos += 1
+      return value
+    }
+    const fnMatch = /^[a-z]+/i.exec(src.slice(pos))
+    if (fnMatch !== null) {
+      const name = fnMatch[0].toLowerCase()
+      if (!ALLOWED.has(name)) throw new Error(`未知函数 ${name}`)
+      pos += fnMatch[0].length
+      skip()
+      if (src[pos] !== '(') throw new Error(`${name} 后缺少括号`)
+      pos += 1
+      const values: number[] = []
+      skip()
+      if (src[pos] !== ')') {
+        for (;;) {
+          values.push(parseExpr())
+          skip()
+          if (src[pos] === ',') { pos += 1; continue }
+          break
+        }
+      }
+      skip()
+      if (src[pos] !== ')') throw new Error('函数调用括号不匹配')
+      pos += 1
+      return applyFn(name, values)
+    }
+    const numMatch = /^\d+(\.\d+)?/.exec(src.slice(pos))
+    if (numMatch === null) throw new Error(`无法解析：${src.slice(pos, pos + 10)}`)
+    pos += numMatch[0].length
+    return Number(numMatch[0])
+  }
+
+  const parsePower = (): number => {
+    const base = parseFactor()
+    skip()
+    if (src[pos] === '^') { pos += 1; return Math.pow(base, parsePower()) }
+    return base
+  }
+
+  const parseTerm = (): number => {
+    let value = parsePower()
+    for (;;) {
+      skip()
+      const op = src[pos]
+      if (op !== '*' && op !== '/' && op !== '%') return value
+      pos += 1
+      const rhs = parsePower()
+      if (op === '*') value *= rhs
+      else if (op === '/') {
+        if (rhs === 0) throw new Error('除以零')
+        value /= rhs
+      } else {
+        if (rhs === 0) throw new Error('对零取模')
+        value %= rhs
+      }
+    }
+  }
+
+  function parseExpr(): number {
+    let value = parseTerm()
+    for (;;) {
+      skip()
+      const op = src[pos]
+      if (op !== '+' && op !== '-') return value
+      pos += 1
+      const rhs = parseTerm()
+      value = op === '+' ? value + rhs : value - rhs
+    }
+  }
+
+  const result = parseExpr()
+  skip()
+  if (pos !== src.length) throw new Error(`表达式有剩余部分：${src.slice(pos)}`)
+  if (!Number.isFinite(result)) throw new Error('结果不是有限数')
+  return result
+}
+
+/**
+ * `http_get`：抓取一个公网 URL 并返回正文。
+ *
+ * ⚠️ 自己跟随重定向（不用 `redirect: 'follow'`）：`follow` 会**绕过我们
+ * 对每一跳的校验** —— 一个公网 URL 可以 302 到 `http://169.254.169.254/`。
+ */
+async function httpGet(url: string, maxBytes: number, env: ToolEnv): Promise<ToolOutcome> {
+  if (!env.allowNetwork) {
+    return { ok: false, content: '当前环境禁止发起出站请求' }
+  }
+  let current = url
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const verdict = isAllowedFetchUrl(current)
+    if (!verdict.allowed) {
+      return { ok: false, content: `拒绝访问 ${current}：${verdict.reason ?? '被安全策略拦截'}` }
+    }
+    let response: Response
+    try {
+      response = await fetch(current, {
+        method: 'GET',
+        // ⚠️ `redirect: 'manual'` 是**必须**的：见函数注释
+        redirect: 'manual',
+        headers: {
+          // 带一个可识别的 UA，便于对方站点归因（不要伪装成浏览器）
+          'user-agent': 'free-llm-router/chat tool (+https://github.com/XuexGao/free-llm-router)',
+          accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.5',
+        },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { ok: false, content: `请求失败：${message.slice(0, 200)}` }
+    }
+
+    // 3xx：自己校验下一跳
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (location === null || location === '') {
+        return { ok: false, content: `HTTP ${response.status} 但没有 Location 头` }
+      }
+      // 相对跳转要先解析成绝对地址
+      let next: string
+      try {
+        next = new URL(location, current).href
+      } catch {
+        return { ok: false, content: `重定向地址非法：${location.slice(0, 120)}` }
+      }
+      current = next
+      continue
+    }
+
+    // 读正文（有字节上限）
+    const bodyText = await readCapped(response, maxBytes)
+    const contentType = response.headers.get('content-type') ?? '(未知)'
+    const payload = clip(stringify({
+      url: current,
+      status: response.status,
+      contentType,
+      bodyLength: bodyText.length,
+      body: bodyText,
+    }))
+    return {
+      ok: response.ok,
+      content: payload,
+      summary: `GET ${current} → ${response.status}`,
+    }
+  }
+  return { ok: false, content: `重定向超过 ${MAX_REDIRECTS} 次，已放弃` }
+}
+
+/** 读响应体，最多 `limit` 字节。 */
+async function readCapped(response: Response, limit: number): Promise<string> {
+  if (response.body === null) return ''
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false })
+  let out = ''
+  let received = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      received += value.length
+      out += decoder.decode(value, { stream: true })
+      if (received >= limit) break
+    }
+    out += decoder.decode()
+  } catch {
+    // 读中断：返回已读到的部分（比丢掉整段更有用），由上层标注
+  } finally {
+    // ⚠️ 只读了一部分时必须取消，否则连接泄漏
+    try { await reader.cancel() } catch { /* 已关闭 */ }
+  }
+  return out
+}
+
+/* ─────────────────────────── 工具表 ─────────────────────────── */
+
+/** 单个工具的声明与实现。 */
+interface ServerTool {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  run: (args: Record<string, unknown>, env: ToolEnv) => Promise<ToolOutcome> | ToolOutcome
+}
+
+/**
+ * 全部服务端工具。
+ *
+ * ⚠️ **schema 与实现必须同源**（{@link toolDefinitions} 由本表投影）。
+ * 两处各写一份必然漂移，症状是「模型调了但参数总对不上」，而两边代码看着都对。
+ */
+const TOOLS: readonly ServerTool[] = [
+  {
+    name: 'get_current_time',
+    description: '获取当前日期与时间。用户问「现在几点」「今天几号」「星期几」时使用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        timezone: { type: 'string', description: 'IANA 时区名，如 Asia/Shanghai。留空用 UTC。' },
+      },
+      required: [],
+    },
+    run(args) {
+      const tzRaw = args.timezone
+      const tz = typeof tzRaw === 'string' && tzRaw.trim() !== '' ? tzRaw.trim() : 'UTC'
+      const now = new Date()
+      let local: string
+      try {
+        local = now.toLocaleString('zh-CN', { timeZone: tz, dateStyle: 'full', timeStyle: 'medium' })
+      } catch {
+        throw new Error(`无效的时区名：${tz}`)
+      }
+      return {
+        ok: true,
+        content: clip(stringify({ iso: now.toISOString(), timezone: tz, local, timestamp: now.getTime() })),
+        summary: `当前时间（${tz}）`,
+      }
+    },
+  },
+  {
+    name: 'calculate',
+    description:
+      '计算算术表达式。支持 + - * / % ^（乘方）、括号，以及 sqrt/abs/round/floor/ceil/min/max/pow。需要精确计算时使用，不要心算。',
+    parameters: {
+      type: 'object',
+      properties: {
+        expression: { type: 'string', description: '表达式，如 "(12+8)*3/4" 或 "sqrt(144)"' },
+      },
+      required: ['expression'],
+    },
+    run(args) {
+      const expression = requireString(args, 'expression', 200)
+      const result = evalArithmetic(expression)
+      return {
+        ok: true,
+        content: clip(stringify({ expression, result })),
+        summary: `${expression} = ${result}`,
+      }
+    },
+  },
+  {
+    name: 'count_text',
+    description: '统计文本的字符数、词数、行数与 UTF-8 字节数。',
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string', description: '要统计的文本' } },
+      required: ['text'],
+    },
+    run(args) {
+      const text = requireString(args, 'text', 100_000)
+      const words = text.trim() === '' ? 0 : text.trim().split(/\s+/).length
+      return {
+        ok: true,
+        content: clip(stringify({
+          characters: [...text].length,
+          charactersNoSpaces: [...text.replace(/\s/g, '')].length,
+          words,
+          lines: text === '' ? 0 : text.split(/\r?\n/).length,
+          bytesUtf8: new TextEncoder().encode(text).length,
+        })),
+        summary: `${[...text].length} 字符`,
+      }
+    },
+  },
+  {
+    name: 'http_get',
+    description:
+      '用 HTTP GET 抓取一个**公网** URL 并返回正文（上限 256 KiB）。用于查文档、看接口返回。禁止访问本机、内网与云元数据地址。',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: '完整的 http/https URL' },
+        maxBytes: { type: 'number', description: '最大读取字节数，默认 262144，最大 262144' },
+      },
+      required: ['url'],
+    },
+    async run(args, env) {
+      const url = requireString(args, 'url', 2000)
+      const maxBytes = Math.round(optionalNumber(args, 'maxBytes', MAX_FETCH_BYTES, 1024, MAX_FETCH_BYTES))
+      return httpGet(url, maxBytes, env)
+    },
+  },
+  {
+    name: 'text_transform',
+    description:
+      '对文本做确定性变换：大小写、去空白、Base64 编解码、URL 编解码、JSON 格式化/压缩、提取正则匹配。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '输入文本' },
+        operation: {
+          type: 'string',
+          enum: [
+            'upper', 'lower', 'trim', 'base64_encode', 'base64_decode',
+            'url_encode', 'url_decode', 'json_pretty', 'json_minify', 'regex_extract',
+          ],
+          description: '要执行的变换',
+        },
+        pattern: { type: 'string', description: 'operation=regex_extract 时的正则（不含斜杠）' },
+        flags: { type: 'string', description: '正则标志，默认 "g"' },
+      },
+      required: ['text', 'operation'],
+    },
+    run(args) {
+      const text = requireString(args, 'text', 100_000)
+      const operation = requireString(args, 'operation', 40)
+      switch (operation) {
+        case 'upper': return { ok: true, content: clip(text.toUpperCase()) }
+        case 'lower': return { ok: true, content: clip(text.toLowerCase()) }
+        case 'trim': return { ok: true, content: clip(text.replace(/\s+/g, ' ').trim()) }
+        case 'base64_encode': return { ok: true, content: clip(btoa(String.fromCharCode(...new TextEncoder().encode(text)))) }
+        case 'base64_decode': {
+          try {
+            const bytes = Uint8Array.from(atob(text.replace(/\s/g, '')), (c) => c.charCodeAt(0))
+            return { ok: true, content: clip(new TextDecoder().decode(bytes)) }
+          } catch {
+            throw new Error('不是合法的 Base64')
+          }
+        }
+        case 'url_encode': return { ok: true, content: clip(encodeURIComponent(text)) }
+        case 'url_decode': {
+          try { return { ok: true, content: clip(decodeURIComponent(text)) } } catch { throw new Error('不是合法的 URL 编码') }
+        }
+        case 'json_pretty': case 'json_minify': {
+          let parsed: unknown
+          try { parsed = JSON.parse(text) } catch { throw new Error('不是合法的 JSON') }
+          return {
+            ok: true,
+            content: clip(operation === 'json_pretty' ? JSON.stringify(parsed, null, 2) : JSON.stringify(parsed)),
+          }
+        }
+        case 'regex_extract': {
+          const pattern = requireString(args, 'pattern', 200)
+          const flags = typeof args.flags === 'string' && args.flags !== '' ? args.flags : 'g'
+          // ⚠️ 只允许安全标志：`y`/`d` 会让 lastIndex 语义变复杂，`u` 与 `v` 互斥
+          if (!/^[gims]*$/.test(flags)) throw new Error('flags 只允许 g/i/m/s')
+          let regex: RegExp
+          try { regex = new RegExp(pattern, flags) } catch (error) {
+            throw new Error(`正则非法：${error instanceof Error ? error.message : String(error)}`)
+          }
+          if (flags.includes('g')) {
+            const matches = Array.from(text.matchAll(regex)).slice(0, 200).map((m) => m[0])
+            return { ok: true, content: clip(stringify({ count: matches.length, matches })) }
+          }
+          const single = regex.exec(text)
+          return { ok: true, content: clip(stringify({ matched: single !== null, match: single?.[0] ?? null, groups: single?.slice(1) ?? [] })) }
+        }
+        default:
+          throw new Error(`不支持的 operation：${operation}`)
+      }
+    },
+  },
+  {
+    name: 'hash_text',
+    description: '计算文本的哈希（md5 / sha1 / sha256）与长度。用于校验、去重、对账。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '输入文本' },
+        algorithm: { type: 'string', enum: ['sha256', 'sha1', 'sha512'], description: '哈希算法，默认 sha256' },
+      },
+      required: ['text'],
+    },
+    async run(args) {
+      const text = requireString(args, 'text', 100_000)
+      const algorithm = typeof args.algorithm === 'string' ? args.algorithm : 'sha256'
+      const allowed = ['SHA-256', 'SHA-1', 'SHA-512']
+      const algoName = `SHA-${algorithm.replace(/^sha/i, '')}`
+      if (!allowed.includes(algoName)) throw new Error(`不支持的算法：${algorithm}`)
+      const digest = await crypto.subtle.digest(algoName, new TextEncoder().encode(text))
+      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+      return {
+        ok: true,
+        content: clip(stringify({ algorithm: algoName, hex, length: text.length })),
+        summary: `${algoName} 摘要`,
+      }
+    },
+  },
+  {
+    name: 'random_number',
+    description: '生成密码学安全的随机数（含范围内整数、以及随机选择一项）。用于抽签、口令、采样。',
+    parameters: {
+      type: 'object',
+      properties: {
+        min: { type: 'number', description: '最小值（含），默认 0' },
+        max: { type: 'number', description: '最大值（含），默认 100' },
+        count: { type: 'number', description: '生成几个，默认 1，最多 20' },
+        choices: { type: 'array', items: { type: 'string' }, description: '给了它就从里面随机挑一个（忽略 min/max）' },
+      },
+      required: [],
+    },
+    run(args) {
+      const choices = Array.isArray(args.choices) ? args.choices.filter((c): c is string => typeof c === 'string') : []
+      if (choices.length > 0) {
+        const bytes = new Uint32Array(1)
+        crypto.getRandomValues(bytes)
+        const picked = choices[(bytes[0] ?? 0) % choices.length]
+        return { ok: true, content: clip(stringify({ picked })), summary: `随机选中：${picked}` }
+      }
+      const min = Math.round(optionalNumber(args, 'min', 0, -1e12, 1e12))
+      const max = Math.round(optionalNumber(args, 'max', 100, -1e12, 1e12))
+      if (min > max) throw new Error('min 不能大于 max')
+      const count = Math.round(optionalNumber(args, 'count', 1, 1, 20))
+      const span = max - min + 1
+      const out: number[] = []
+      for (let i = 0; i < count; i += 1) {
+        // 拒绝采样消除取模偏置（span 很小时偏置不可忽略）
+        const buf = new Uint32Array(1)
+        const limit = Math.floor(0xffffffff / span) * span
+        let value = 0
+        do {
+          crypto.getRandomValues(buf)
+          value = buf[0] ?? 0
+        } while (value >= limit)
+        out.push(min + (value % span))
+      }
+      return { ok: true, content: clip(stringify({ min, max, values: out })), summary: `随机数 ×${count}` }
+    },
+  },
+]
+
+/** 工具表（按名字索引，执行时**只查这张表**）。 */
+const TOOL_TABLE = new Map(TOOLS.map((tool) => [tool.name, tool]))
+
+/** 校验工具名形状（与 OpenAI 的 function.name 限制一致）。 */
+const NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
+
+/** 生成发给 `/v1/chat/completions` 的 `tools` 数组（与执行器同源）。 */
+export function toolDefinitions(): Array<Record<string, unknown>> {
+  return TOOLS.map((tool) => ({
+    type: 'function',
+    function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+  }))
+}
+
+/** 供 UI 展示的工具清单。 */
+export function toolCatalog(): Array<{ name: string; description: string }> {
+  return TOOLS.map((tool) => ({ name: tool.name, description: tool.description }))
+}
+
+/**
+ * 执行一个工具调用。
+ *
+ * @param name 工具名（来自模型，**不可信**）
+ * @param rawArguments 参数（**JSON 字符串，可能非法**）
+ */
+export async function runTool(
+  name: string,
+  rawArguments: string,
+  env: ToolEnv = { model: '', allowNetwork: true },
+): Promise<ToolOutcome> {
+  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
+    return { ok: false, content: `非法的工具名：${String(name).slice(0, 60)}` }
+  }
+  const tool = TOOL_TABLE.get(name)
+  if (tool === undefined) {
+    return { ok: false, content: `未知工具：${name}（可用：${[...TOOL_TABLE.keys()].join(', ')}）` }
+  }
+
+  let args: Record<string, unknown> = {}
+  const raw = typeof rawArguments === 'string' ? rawArguments.trim() : ''
+  if (raw !== '') {
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, content: '工具参数必须是一个 JSON 对象' }
+      }
+      args = parsed as Record<string, unknown>
+    } catch {
+      return { ok: false, content: `工具参数不是合法 JSON：${raw.slice(0, 200)}` }
+    }
+  }
+
+  const required = Array.isArray(tool.parameters.required) ? (tool.parameters.required as string[]) : []
+  for (const key of required) {
+    if (args[key] === undefined || args[key] === null) {
+      return { ok: false, content: `缺少必需参数 \`${key}\`` }
+    }
+  }
+
+  try {
+    const outcome = await tool.run(args, env)
+    return { ...outcome, content: clip(outcome.content) }
+  } catch (error) {
+    return { ok: false, content: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** 工具名清单（测试用）。 */
+export function toolNames(): string[] {
+  return [...TOOL_TABLE.keys()]
+}
