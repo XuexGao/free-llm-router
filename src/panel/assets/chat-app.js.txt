@@ -255,7 +255,27 @@ async function api(path, options) {
         : `网络错误：${message}`,
     }
   }
-  const text = await res.text()
+  /*
+   * 🔴 **读响应体也要兜住**（真实缺陷，2026-12-11）。
+   *
+   * 原实现里 `await res.text()` 在 try **之外**。连接在响应体读到一半断开时
+   * 它会抛 `TypeError: network error`，于是 `api()` **reject** 而不是返回
+   * `{status:0}` —— 调用方的 `if (!res.ok)` 分支根本等不到。
+   *
+   * 后果很严重：`api()` 的契约是「永不抛出、错误用 status=0 表达」，
+   * 破坏它会让上游所有异常处理失效。实测症状是某个会话
+   * **只有用户消息、一条 assistant 都没有**（整轮在保存前就抛没了）。
+   */
+  let text
+  try {
+    text = await res.text()
+  } catch (error) {
+    return {
+      status: 0,
+      ok: false,
+      body: `读取响应失败（连接可能中断）：${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
   let body
   try { body = JSON.parse(text) } catch { body = text }
   return { status: res.status, ok: res.ok, body }
