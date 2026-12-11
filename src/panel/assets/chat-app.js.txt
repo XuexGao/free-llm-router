@@ -377,15 +377,61 @@ async function enterApp() {
  * ⚠️ 目录来自既有 `GET /v1/models`，**不硬编码**任何模型清单。
  * 加载失败时保留重试入口（而不是显示一个空列表让用户以为「没模型」）。
  */
-async function loadModels() {
-  const res = await api('/v1/models')
-  if (!res.ok || res.body === null || typeof res.body !== 'object' || !Array.isArray(res.body.data)) {
-    state.models = []
-    state.modelsFailed = true
-    updateModelLabels()
-    return
+/**
+ * 模型目录的本地缓存键。
+ *
+ * ⚠️ **按密钥指纹区分**，不能只用一个固定 key：模型目录受「该密钥对应的
+ * 账号池 + 用户停用配置」影响，不同密钥看到的目录可能不同。
+ * 混用缓存会让用户 B 看到用户 A 的目录（既错又泄漏信息）。
+ *
+ * 指纹只取密钥的哈希前缀（**不存明文**），碰撞概率可以忽略。
+ */
+const MODELS_CACHE_PREFIX = 'flr_models_'
+
+/** 缓存有效期：超过就只当兜底用，但仍然会后台刷新。 */
+const MODELS_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+
+/** 算一个不含明文的密钥指纹。 */
+async function keyFingerprint() {
+  if (state.key === '') return 'anon'
+  try {
+    const bytes = new TextEncoder().encode(state.key)
+    const digest = await crypto.subtle.digest('SHA-256', bytes)
+    return Array.from(new Uint8Array(digest).slice(0, 8), (b) => b.toString(16).padStart(2, '0')).join('')
+  } catch {
+    // 没有 SubtleCrypto（极老浏览器 / 非安全上下文）：退化成不缓存
+    return ''
   }
-  state.models = res.body.data
+}
+
+/** 读缓存。 */
+function readModelsCache(fingerprint) {
+  if (fingerprint === '') return undefined
+  try {
+    const raw = localStorage.getItem(MODELS_CACHE_PREFIX + fingerprint)
+    if (raw === null) return undefined
+    const parsed = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.models)) return undefined
+    return {
+      models: parsed.models.filter((m) => m !== null && typeof m === 'object' && typeof m.id === 'string'),
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** 写缓存（失败静默：配额满/隐私模式下 localStorage 会抛）。 */
+function writeModelsCache(fingerprint, models) {
+  if (fingerprint === '') return
+  try {
+    localStorage.setItem(MODELS_CACHE_PREFIX + fingerprint, JSON.stringify({ models, savedAt: Date.now() }))
+  } catch { /* 忽略 */ }
+}
+
+/** 把服务端返回的条目归一成内部形状。 */
+function normalizeModels(data) {
+  return data
     .filter((m) => m !== null && typeof m === 'object' && typeof m.id === 'string' && m.id !== '')
     .map((m) => ({
       id: m.id,
@@ -393,7 +439,55 @@ async function loadModels() {
       provider: typeof m.owned_by === 'string' ? m.owned_by : '',
       contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : 0,
     }))
+}
+
+/**
+ * 加载模型目录（**先给缓存，再后台刷新**）。
+ *
+ * ## 🔴 为什么要缓存（真实体验问题，2026-12-11）
+ *
+ * `/v1/models` 服务端要遍历两个 realm、逐供应商聚合上游目录，实测 **12–17 秒**。
+ * 用户每次打开 /chat 都要盯着空白的模型选择器等这么久，或者以为「没模型可用」。
+ *
+ * ## 为什么缓存放客户端而不是服务端
+ *
+ * 服务端缓存要按身份隔离 —— 目录受「该密钥对应的账号池 + 用户停用配置」影响。
+ * 按密钥分片缓存会让 DO/KV 里堆一堆一次性条目，而不隔离就是**跨用户泄漏**。
+ * 客户端缓存天然按浏览器隔离，且刷新逻辑简单。
+ *
+ * ⚠️ 缓存**只用于先显示**，从不阻止刷新：即使命中缓存也会立刻在后台拉一次，
+ * 拉到就替换。所以「刚登录了新账号」这种情况最多几秒后自动出现。
+ */
+async function loadModels() {
+  const fingerprint = await keyFingerprint()
+  const cached = readModelsCache(fingerprint)
+
+  // ① 先用缓存把界面填上（冷启动时用户立刻能选模型）
+  if (cached !== undefined && cached.models.length > 0) {
+    state.models = cached.models
+    state.modelsFailed = false
+    updateModelLabels()
+    // ⚠️ 缓存过期就不该继续当作「最新」——但也不清空，只在后台刷新时替换
+    if (Date.now() - cached.savedAt > MODELS_CACHE_TTL_MS) {
+      console.info('[chat] 模型目录缓存已过期，正在后台刷新')
+    }
+  }
+
+  // ② 后台刷新（有缓存时不阻塞首屏）
+  const res = await api('/v1/models')
+  if (!res.ok || res.body === null || typeof res.body !== 'object' || !Array.isArray(res.body.data)) {
+    // ⚠️ 刷新失败时**保留缓存**：目录短暂不可达不该让用户突然「没有模型」
+    if (state.models.length === 0) {
+      state.models = []
+      state.modelsFailed = true
+    }
+    updateModelLabels()
+    return
+  }
+  const models = normalizeModels(res.body.data)
+  state.models = models
   state.modelsFailed = false
+  writeModelsCache(fingerprint, models)
   updateModelLabels()
 }
 
@@ -1981,7 +2075,12 @@ async function streamOnce(allowTools = true) {
   //
   // ⚠️ **必须有上限**：模型可能反复调同一个工具（尤其参数一直不对时）。
   // 没有上限就是无限循环 + 无限烧 token。3 轮足够覆盖「查 → 算 → 答」。
-  const MAX_TOOL_ROUNDS = 3
+  /*
+   * ⚠️ 3 轮偏紧（真实反馈，2026-12-11）：模型第一次撞 `lru_cache` 缺失、
+   * 第二次撞递归深度、第三次撞内存 —— 三轮用完还没修好，用户看到的就是
+   * 「跑一半就终止」。给到 5 轮，配合工具描述里的限制说明，通常两轮就收敛。
+   */
+  const MAX_TOOL_ROUNDS = 5
   let toolRound = 0
   /*
    * 🔴 用一个 `try` 包住整个工具循环（真实缺陷，2026-12-11）。
@@ -2522,6 +2621,14 @@ $('set-key-change').addEventListener('click', () => {
   saveKey('')
   // ⚠️ 工具定义随密钥权限变化，必须清缓存重取
   resetToolCache()
+  /*
+   * ⚠️ 模型目录也要清空（缓存本身按密钥指纹分片，不会串；但**内存里的**
+   * `state.models` 属于上一个身份，必须立刻丢弃 —— 否则换密钥后的第一屏
+   * 会短暂显示上一个人的目录）。
+   */
+  state.models = []
+  state.modelsFailed = false
+  updateModelLabels()
   showGate('')
 })
 

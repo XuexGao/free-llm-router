@@ -44,8 +44,17 @@
 const MAX_OUTPUT_CHARS = 20_000
 /** 源码上限。 */
 const MAX_SOURCE_CHARS = 20_000
-/** Python 堆（字节）。1 MiB 够跑常规脚本，且远低于 Workers 的 128 MB 上限。 */
-const DEFAULT_HEAP = 1024 * 1024
+/**
+ * Python 堆（字节）。
+ *
+ * 🔴 **1 MiB 太小**（真实缺陷，2026-12-11）：模型写 `[True] * 1000000`（4 MB）
+ * 时直接 `MemoryError: memory allocation failed, allocating 4000004 bytes`。
+ * 用户看到的是「跑一半就终止」。
+ *
+ * 实测 16 MiB：初始化仍是 1–7 ms（堆是**按需增长**的，不会预先占满），
+ * 能容纳几百万元素的数据结构，且离 Workers 的 128 MB 上限还很远。
+ */
+const DEFAULT_HEAP = 16 * 1024 * 1024
 /** Python 栈。 */
 const DEFAULT_STACK = 8 * 1024
 

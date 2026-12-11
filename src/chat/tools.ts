@@ -650,9 +650,15 @@ const TOOLS: readonly ServerTool[] = [
       + '支持完整语法：变量/算术、if/elif/else、for/while（含 else）、break/continue、'
       + 'def（含默认参数、递归）、lambda、三元表达式、列表/字典/集合推导式（含多层）、'
       + '生成器表达式、元组与解包、多重比较、切片、f-string（含格式说明符）、'
-      + 'try/except/else/finally（含 as e）、class，以及 import math / json / time 等内置模块。'
-      + '注意：**没有网络与真实文件系统**（无 socket/urllib/subprocess，open 会报 ENOENT），'
-      + '也没有第三方包；没有自动打印（要看结果请用 print）。',
+      + 'try/except/else/finally（含 as e）、class。'
+      + '可用模块：math / json / time / re(精简) / functools(partial,reduce,wraps) / collections / itertools / random / hashlib / heapq / string。'
+      + '**限制（务必避开，否则会报错）**：'
+      + '① 没有 functools.lru_cache —— 用字典自己缓存；'
+      + '② 递归深度只有约 150 层 —— 深递归请改写成循环；'
+      + '③ 堆内存 16 MB —— 别构造过大的列表/字典；'
+      + '④ 没有网络与文件系统（无 socket/urllib/subprocess，open/os.listdir 会报 ENOENT）；'
+      + '⑤ 没有第三方包。'
+      + '没有自动打印（要看结果请用 print）。',
     parameters: {
       type: 'object',
       properties: {

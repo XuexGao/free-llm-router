@@ -846,6 +846,21 @@ html[data-theme='dark'] .tok-op  { color: #89ddff; }
 
 .composer-wrap {
   flex: 0 0 auto;
+  /*
+   * 🔴 **必须 `margin-top: auto`**（真实缺陷，2026-12-11）。
+   *
+   * 症状：加载会话时**输入框跑到顶部**，紧贴顶栏。
+   *
+   * 根因：`<main>` 是纵向 flex，中间区（`.thread` / `.empty`）负责占满剩余空间。
+   * 但加载会话的那一瞬间两者**都可能是隐藏的** —— `renderMessages()` 在消息
+   * 为空时把 `.thread` 隐藏，而空状态又要等数据回来才决定显不显示。
+   * 于是 `<main>` 里只剩顶栏 + 输入区，输入框自然贴在顶栏下面。
+   *
+   * ⇒ 让输入区自己「向下顶」：不管中间有没有内容、是否隐藏，它都贴底。
+   * 这比在 JS 里补一个「加载中」占位更可靠 —— 后者只覆盖一条路径，
+   * 而任何导致中间区消失的分支（首屏、报错、快速切换）都会重现这个问题。
+   */
+  margin-top: auto;
   padding: 0 20px max(12px, env(safe-area-inset-bottom));
   background: var(--bg);
 }
