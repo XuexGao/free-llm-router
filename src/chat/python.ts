@@ -73,6 +73,19 @@ class PyTypeValue {
   }
 }
 
+/**
+ * Python 元组。
+ *
+ * ⚠️ 继承 `Array` 是**刻意**的：元组与列表在「解包、索引、迭代、`in`」上
+ * 行为一致，复用数组实现能省掉一整层分支；`Array.isArray` 对它仍返回 true。
+ *
+ * 唯一的差异是**显示**：`print((1,2))` 必须是 `(1, 2)` 而不是 `[1, 2]`。
+ * 不区分就会出现「列表里的元组被打成嵌套列表」——
+ * 实测模型打印 `[('笔记本电脑', 3, 9000)]` 时得到 `[['笔记本电脑', 3, 9000]]`，
+ * 看起来像数据结构被改过。
+ */
+export class PyTuple extends Array<PyValue> {}
+
 /** Python 字典（用 Map 保证插入顺序，与 CPython 3.7+ 一致）。 */
 export class PyDict {
   readonly entries = new Map<string, PyValue>()
@@ -142,6 +155,24 @@ function tokenize(source: string): Token[] {
   const lines = source.split('\n')
   // 缩进栈：Python 用缩进定义块，必须精确跟踪（Tab 与空格混用直接报错）
   const indents: number[] = [0]
+  /**
+   * 未闭合的括号深度。
+   *
+   * 🔴 **这是多行字面量能用的前提**：Python 里 `(`、`[`、`{` 内部换行
+   * **不结束语句**，也不产生缩进层级（隐式续行）。
+   *
+   * 不实现它，凡是写成多行形态的字面量都会炸：
+   *
+   * ```python
+   * items = [
+   *     ("笔记本电脑", 3, 9000),
+   * ]
+   * ```
+   *
+   * 第 2 行会被当成一个新的缩进块 ⇒ 报「无法解析的记号 `indent`」。
+   * 实测模型写背包问题这类数据必然多行，于是一路失败。
+   */
+  let bracketDepth = 0
 
   for (let lineNo = 0; lineNo < lines.length; lineNo += 1) {
     const rawLine = lines[lineNo] ?? ''
@@ -162,18 +193,23 @@ function tokenize(source: string): Token[] {
     while (probe < rawLine.length && /\s/.test(rawLine[probe] ?? '')) probe += 1
     if (probe >= rawLine.length || (rawLine[probe] ?? '') === '#') continue
 
-    // 缩进变化
-    const current = indents[indents.length - 1] ?? 0
-    if (width > current) {
-      indents.push(width)
-      tokens.push({ type: 'indent', value: '', line })
-    } else if (width < current) {
-      while (indents.length > 1 && (indents[indents.length - 1] ?? 0) > width) {
-        indents.pop()
-        tokens.push({ type: 'dedent', value: '', line })
-      }
-      if ((indents[indents.length - 1] ?? 0) !== width) {
-        throw new PyError('缩进层级对不上（dedent 找不到匹配的层级）', line)
+    /*
+     * ⚠️ 只在**括号闭合**（深度 0）时处理缩进与行尾 NEWLINE。
+     * 括号内的一切都属同一逻辑行 —— 缩进在那里只是排版。
+     */
+    if (bracketDepth === 0) {
+      const current = indents[indents.length - 1] ?? 0
+      if (width > current) {
+        indents.push(width)
+        tokens.push({ type: 'indent', value: '', line })
+      } else if (width < current) {
+        while (indents.length > 1 && (indents[indents.length - 1] ?? 0) > width) {
+          indents.pop()
+          tokens.push({ type: 'dedent', value: '', line })
+        }
+        if ((indents[indents.length - 1] ?? 0) !== width) {
+          throw new PyError('缩进层级对不上（dedent 找不到匹配的层级）', line)
+        }
       }
     }
 
@@ -226,6 +262,12 @@ function tokenize(source: string): Token[] {
       // 运算符
       const op = OPERATORS.find((candidate) => rawLine.startsWith(candidate, i))
       if (op !== undefined) {
+        /*
+         * ⚠️ 跟踪括号深度：`(`/`[`/`{` 加一，`)`/`]`/`}` 减一。
+         * 深度 > 0 期间的换行**不结束语句**（Python 的隐式续行）。
+         */
+        if (op === '(' || op === '[' || op === '{') bracketDepth += 1
+        else if ((op === ')' || op === ']' || op === '}') && bracketDepth > 0) bracketDepth -= 1
         tokens.push({ type: 'op', value: op, line })
         i += op.length
         continue
@@ -234,7 +276,13 @@ function tokenize(source: string): Token[] {
       throw new PyError(`不认识的字符 \`${ch}\``, line)
     }
 
-    // 行末：只有在语句没被 `;` 结束、也不是续行时才产生 NEWLINE
+    /*
+     * 行末 NEWLINE 的产生条件。
+     *
+     * ⚠️ **括号未闭合时绝不产生 NEWLINE** —— 否则 `items = [\n ("a",1),\n]`
+     * 会在第 1 行就结束语句，解析器看到 `[` 后遇到 NEWLINE 直接报错。
+     */
+    if (bracketDepth > 0) continue
     if (i > 0 && (tokens[tokens.length - 1]?.type !== 'op' || ['}', ']', ')'].includes(tokens[tokens.length - 1]?.value ?? ''))) {
       const last = tokens[tokens.length - 1]
       if (last !== undefined && last.line === line && ![';', ':', ','].includes(last.value)) {
@@ -291,6 +339,7 @@ type Node =
   | { kind: 'ListComp', expr: Node, clauses: CompClause[], line: number }
   | { kind: 'DictComp', keyExpr: Node, valueExpr: Node, clauses: CompClause[], line: number }
   | { kind: 'SetComp', expr: Node, clauses: CompClause[], line: number }
+  | { kind: 'GeneratorExpr', expr: Node, clauses: CompClause[], line: number }
   | { kind: 'SetLiteral', items: Node[], line: number }
   | { kind: 'DictUnpack', entries: Array<[Node, Node] | Node>, line: number }
   | { kind: 'Try', body: Node[], handler: Node[] | undefined, finalizer: Node[] | undefined, orElse: Node[] | undefined, errorName: string | undefined, line: number }
@@ -898,7 +947,26 @@ class Parser {
               this.pos += 2
               kwargs.push([maybeName.value, this.parseExpression()])
             } else {
-              args.push(this.parseExpression())
+              const arg = this.parseExpression()
+              /*
+               * 🔴 **生成器表达式作为唯一参数**：`sum(x*x for x in xs)`。
+               *
+               * Python 里 `for` 直接跟在表达式后面、**不需要额外括号**。
+               * 不支持就会在 `for` 处报「期望 `)`，实际是 `for`」，
+               * 而那条代码完全正确 —— 实测模型写 `sum(...)`/`max(...)` 时就这样失败。
+               *
+               * ⚠️ 生成器是**这个 Call 的一个参数**（`sum` 是 func），
+               * 所以 push 进 `args`，随后照常构造 Call。
+               */
+              const isGenerator = args.length === 0 && kwargs.length === 0
+                && this.peek().type === 'name' && this.peek().value === 'for'
+              if (isGenerator) {
+                const clauses = this.parseCompClauses()
+                args.push({ kind: 'GeneratorExpr', expr: arg, clauses, line: token.line })
+                this.expectOp(')')
+                break
+              }
+              args.push(arg)
             }
             if (this.matchOp(',')) continue
             this.expectOp(')')
@@ -1328,6 +1396,7 @@ export function pyStr(value: PyValue): string {
     if (Number.isInteger(value)) return String(value)
     return String(value)
   }
+  if (value instanceof PyTuple) return `(${value.map((item) => pyRepr(item)).join(', ')})`
   if (Array.isArray(value)) return `[${value.map((item) => pyRepr(item)).join(', ')}]`
   // 错误对象 ⇒ 消息文本（`print(e)` 最自然的期望，而不是内部结构）
   if (value instanceof PyErrorValue) return value.error.message
@@ -1363,6 +1432,15 @@ function decodeDictKey(key: string): PyValue {
   if (prefix === 's:') return rest
   if (prefix === 'n:') return Number(rest)
   if (prefix === 'b:') return rest === 'true'
+  // 元组键：与 dictKey 对称地递归还原
+  if (prefix === 't:') {
+    try {
+      const parts = JSON.parse(rest) as string[]
+      return parts.map((part) => decodeDictKey(part))
+    } catch {
+      return null
+    }
+  }
   return null
 }
 
@@ -1613,8 +1691,13 @@ export class Interpreter {
       }
       case 'List':
         return node.items.map((item) => this.evaluate(item, env))
-      case 'Tuple':
-        return node.items.map((item) => this.evaluate(item, env))
+      case 'Tuple': {
+        const values = node.items.map((item) => this.evaluate(item, env))
+        // ⚠️ 用 PyTuple 而不是普通数组：显示形态要与 Python 一致
+        const tuple = new PyTuple()
+        tuple.push(...values)
+        return tuple
+      }
       case 'Dict': {
         const dict = new PyDict()
         for (const [key, valueNode] of node.pairs) {
@@ -1691,7 +1774,8 @@ export class Interpreter {
         return new PyFunction('<lambda>', node.params, [{ kind: 'Return', value: node.body, line: node.line }], env) as unknown as PyValue
       case 'ListComp':
       case 'DictComp':
-      case 'SetComp': {
+      case 'SetComp':
+      case 'GeneratorExpr': {
         const out: PyValue[] = []
         const dict = node.kind === 'DictComp' ? new PyDict() : undefined
         /*
@@ -1781,7 +1865,18 @@ export class Interpreter {
     if (typeof value === 'number') return `n:${value}`
     if (typeof value === 'boolean') return `b:${value}`
     if (value === null) return 'none'
-    throw new PyError('dict 的键只能是字符串、数字、布尔或 None')
+    /*
+     * 🔴 **元组作键**（`memo[(i, w)] = best`）。
+     *
+     * 这是动态规划「记忆化」的标准写法，模型写背包 / LCS 必用。
+     * 第一版只允许标量键 ⇒ 报「dict 的键只能是字符串、数字、布尔或 None」，
+     * 而那条代码完全正确（Python 里元组可哈希）。
+     *
+     * ⚠️ 编码必须**递归且无歧义**：直接 join(',') 会让 `(1,23)` 与 `(12,3)`
+     * 撞成同一个键 —— 哈希拼接的经典陷阱。用 JSON 化的子键数组则安全。
+     */
+    if (Array.isArray(value)) return `t:${JSON.stringify(value.map((item) => this.dictKey(item)))}`
+    throw new PyError('dict 的键只能是字符串、数字、布尔、None 或元组')
   }
 
   private toIndex(value: PyValue, length: number, line: number): number {
@@ -1883,6 +1978,29 @@ export class Interpreter {
       case 'not in': return !this.contains(right, left, line)
       default: break
     }
+    /*
+     * 🔴 **列表 / 元组的字典序比较**（`[v, items] > best`）。
+     *
+     * 「在若干候选里取最优」的标准写法，模型写 DP / 贪心必用：
+     *
+     * ```python
+     * if [value, chosen] > [best_value, best_chosen]: ...
+     * ```
+     *
+     * 第一版只允许数字与字符串 ⇒ 报「`[0, []]` 与 `[0, []]` 不能比较大小」。
+     *
+     * ⚠️ 语义：先比前 k 个元素；都相等时**短的更小**（`[1,2] < [1,2,3]`）。
+     */
+    if (Array.isArray(left) && Array.isArray(right)) {
+      const order = this.compareSequences(left, right)
+      switch (op) {
+        case '<': return order < 0
+        case '>': return order > 0
+        case '<=': return order <= 0
+        case '>=': return order >= 0
+        default: throw new PyError(`未知比较运算符 \`${op}\``, line)
+      }
+    }
     const bothNumbers = typeof left === 'number' && typeof right === 'number'
     const bothStrings = typeof left === 'string' && typeof right === 'string'
     if (!bothNumbers && !bothStrings) {
@@ -1895,6 +2013,26 @@ export class Interpreter {
       case '>=': return left >= right
       default: throw new PyError(`未知比较运算符 \`${op}\``, line)
     }
+  }
+
+  /**
+   * 序列的字典序比较：负数 / 0 / 正数。
+   *
+   * 逐项比较，某项不等即以此为准；全都相等时短的更小。
+   * ⚠️ 递归调用 compare 复用同一套规则，因此嵌套列表（`[[1],[2]]`）也对。
+   */
+  private compareSequences(left: PyValue[], right: PyValue[]): number {
+    const shared = Math.min(left.length, right.length)
+    for (let index = 0; index < shared; index += 1) {
+      const a = left[index] as PyValue
+      const b = right[index] as PyValue
+      if (this.deepEqual(a, b)) continue
+      if (this.compare('<', a, b, 0)) return -1
+      if (this.compare('>', a, b, 0)) return 1
+      // 混合类型（int 与 str）：按字符串兜个稳定顺序，而不是抛错
+      return pyStr(a) < pyStr(b) ? -1 : 1
+    }
+    return left.length - right.length
   }
 
   private deepEqual(left: PyValue, right: PyValue): boolean {
