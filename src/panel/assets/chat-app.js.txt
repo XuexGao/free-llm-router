@@ -1803,7 +1803,24 @@ async function streamAssistant(conversationId, userSavePromise) {
   /** 一轮请求的返回值：是否还需要继续（有工具要执行就继续）。 */
   const round = await streamOnce()
 
-  async function streamOnce() {
+  /**
+ * 发一轮请求。
+ *
+ * @param {boolean} allowTools
+ *   `false` = **明确不带 `tools`**。
+ *
+ *   🔴 这个开关是为一个真实缺陷加的（2026-12-11 用户报「老是显示
+ *   『工具已执行，但模型没有给出文字回答』」）。
+ *
+ *   根因不是我们在出错，而是**模型一直调工具**：每一轮它都返回
+ *   `tool_calls`，正文永远是空串；打到轮数上限后循环退出，
+ *   而此时 `content === ''` ⇒ 只能显示占位文案。
+ *
+ *   模型之所以一直调，是因为它「觉得还能再查一次」。把最后一轮变成
+ *   **不带工具**的请求后，它没有别的选择，只能拿已有结果写答案 ——
+ *   这也正是用户要的「先查清楚，然后告诉我结论」。
+ */
+async function streamOnce(allowTools = true) {
     const body = {
       model: state.model,
       messages: buildContext(),
@@ -1821,13 +1838,13 @@ async function streamAssistant(conversationId, userSavePromise) {
     // 进应用时那次加载可能因网络抖动失败。若就此不发 `tools`，
     // 模型永远收不到工具定义，只会说「我没有可用工具」——
     // 而界面一切正常，用户会以为模型不支持工具。
-    if (state.params.toolsEnabled !== false && state.toolDefinitions.length === 0) {
+    if (allowTools && state.params.toolsEnabled !== false && state.toolDefinitions.length === 0) {
       const reloaded = await loadToolDefinitions(api)
       state.toolDefinitions = reloaded.definitions
       state.toolCatalog = reloaded.catalog
       updateModelLabels()
     }
-    if (state.params.toolsEnabled !== false && state.toolDefinitions.length > 0) {
+    if (allowTools && state.params.toolsEnabled !== false && state.toolDefinitions.length > 0) {
       body.tools = state.toolDefinitions
       body.tool_choice = 'auto'
     }
@@ -2049,6 +2066,33 @@ async function streamAssistant(conversationId, userSavePromise) {
     // 工具执行/流式读帧抛出未预期异常：翻成一条可读的失败，而不是静默卡死
     if (failed === '') {
       failed = `处理工具调用时出错：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+
+  /*
+   * 🔴 **收尾：强制要一段文字结论**（真实缺陷，2026-12-11）。
+   *
+   * 症状（用户原话）：「老是显示『工具已执行，但模型没有给出文字回答』」。
+   *
+   * 根因不是我们出错，而是模型**一直在调工具**：每轮都返回 `tool_calls`、
+   * 正文永远空串。打到轮数上限后循环退出，`content` 仍是空 ⇒ 只能显示占位文案。
+   * 实测的真实数据就是这样：`seq=9` 有 3 个工具结果、正文长度 0。
+   *
+   * ⇒ 再发**一轮不带工具**的请求。模型没有调用工具这条路，就只能拿
+   * 已有结果写答案 —— 这正是「先查清楚再告诉我结论」应有的行为。
+   *
+   * ⚠️ 三个前提条件缺一不可：
+   * 1. `content === ''`：已经有正文就不该再花一次 token；
+   * 2. `failed === '' && !stopped`：出错/被停止时不要再打一次上游；
+   * 3. `toolResults.length > 0`：本轮确实跑过工具（否则空回答是别的原因）。
+   */
+  if (content === '' && failed === '' && !stopped && toolResults.length > 0) {
+    try {
+      await streamOnce(false)
+    } catch (error) {
+      if (failed === '') {
+        failed = `生成结论时出错：${error instanceof Error ? error.message : String(error)}`
+      }
     }
   }
 
