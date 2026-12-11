@@ -78,6 +78,53 @@ export interface MessageView {
   status: string
   model: string
   createdAt: number
+  /**
+   * 工具调用（已解析成数组，`[]` = 无）。
+   *
+   * ⚠️ 这里**解析成数组**而不是把 JSON 字符串透给前端：
+   * 前端要拿它重放上下文（`role: assistant` + `tool_calls`）与画卡片，
+   * 两处都得 parse —— 让每个调用方各写一遍是重复且容易漏。
+   * 解析失败回落 `[]`（脏数据不该让整个会话打不开）。
+   */
+  toolCalls: unknown[]
+  /** 工具执行结果（已解析成数组）。 */
+  toolResults: unknown[]
+}
+
+/** 把数据库里的 JSON 文本安全解析成数组。 */
+function parseJsonArray(raw: string): unknown[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+/** 单条工具结果/调用的最大字符数（落库前夹一道，防单行超 2 MB）。 */
+const MAX_TOOL_PAYLOAD_CHARS = 20_000
+
+/**
+ * 裁剪工具载荷（调用或结果）到安全体积。
+ *
+ * ⚠️ 为什么要在这里再夹一道（前端已经限过 4000 字符/条）：
+ * 一轮可能有**多个**工具调用，且 `arguments` 也可能很长。
+ * DO 的单行有 2 MB 上限，撞上会**写入失败**（而不是截断）——
+ * 那会让整条消息存不进去，用户看到「未保存」却不知道为什么。
+ */
+function trimToolPayload(value: unknown): unknown[] {
+  if (!Array.isArray(value)) return []
+  const out: unknown[] = []
+  for (const item of value) {
+    const text = JSON.stringify(item) ?? 'null'
+    if (text.length > MAX_TOOL_PAYLOAD_CHARS) {
+      // 保留结构但截断最长的字段，并标注出来
+      out.push({ truncated: true, note: `工具载荷过长已截断（原 ${text.length} 字符）`, preview: text.slice(0, MAX_TOOL_PAYLOAD_CHARS) })
+      continue
+    }
+    out.push(item)
+  }
+  return out
 }
 
 /**
@@ -131,6 +178,8 @@ function messageView(row: MessageRow): MessageView {
     status: row.status,
     model: row.model,
     createdAt: row.createdAt,
+    toolCalls: parseJsonArray(row.toolCalls),
+    toolResults: parseJsonArray(row.toolResults),
   }
 }
 
@@ -286,6 +335,10 @@ export class ChatStoreDO extends DurableObject<Env> {
     model: string
     now: number
     clientToken: string
+    /** 工具调用（数组；会被 JSON 序列化后落库）。 */
+    toolCalls?: unknown[]
+    /** 工具执行结果（数组）。 */
+    toolResults?: unknown[]
   }): Promise<{ message: MessageView; created: boolean; messageCount: number } | undefined> {
     const conversation = readConversation(this.sql, input.conversationId)
     if (conversation === undefined) return undefined
@@ -310,6 +363,11 @@ export class ChatStoreDO extends DurableObject<Env> {
       model: input.model,
       createdAt: input.now,
       clientToken: input.clientToken,
+      // ⚠️ 限长：工具结果可能很大（虽然前端已限 4000 字符/条），
+      // 而这里落的是**整轮**的全部结果。DO 的单行有 2 MB 上限，
+      // 真撞上会写入失败 —— 故在入口再夹一道。
+      toolCalls: JSON.stringify(trimToolPayload(input.toolCalls)),
+      toolResults: JSON.stringify(trimToolPayload(input.toolResults)),
     })
     if (result === undefined) return undefined
     const after = readConversation(this.sql, input.conversationId)
@@ -345,8 +403,10 @@ function readMessageByToken(sql: SqlLike, conversationId: string, clientToken: s
     status: string
     model: string
     created_at: number
+    tool_calls: string
+    tool_results: string
   }>(
-    `SELECT id, seq, role, content, reasoning, status, model, created_at
+    `SELECT id, seq, role, content, reasoning, status, model, created_at, tool_calls, tool_results
        FROM messages WHERE conversation_id = ? AND client_token = ?`,
     conversationId,
     clientToken,
@@ -362,5 +422,7 @@ function readMessageByToken(sql: SqlLike, conversationId: string, clientToken: s
     status: row.status,
     model: row.model,
     createdAt: row.created_at,
+    toolCalls: parseJsonArray(row.tool_calls),
+    toolResults: parseJsonArray(row.tool_results),
   }
 }

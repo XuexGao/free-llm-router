@@ -65,6 +65,65 @@ function fail(status: number, message: string, code: string): Response {
   return jsonError(status, message, code)
 }
 
+/** 单条工具记录的最大字符数（与 DO 侧的裁剪配合，双重保险）。 */
+const MAX_TOOL_FIELD_CHARS = 20_000
+
+/** 截断一个字符串字段（超长时保留头部并标注）。 */
+function clip(value: string): string {
+  return value.length > MAX_TOOL_FIELD_CHARS
+    ? `${value.slice(0, MAX_TOOL_FIELD_CHARS)}…（已截断，原长 ${value.length}）`
+    : value
+}
+
+/**
+ * 规范化 `toolCalls`（**只保留已知字段，全部转成字符串**）。
+ *
+ * ⚠️ 客户端能往这里塞任何东西（包括深层嵌套对象）。逐个字段重建而不是
+ * 直接透传，是这一层唯一的职责 —— 下面的 DO 存储不该为不可信形状兜底。
+ */
+function normalizeToolCalls(raw: unknown): Array<{ id: string; name: string; arguments: string }> {
+  if (!Array.isArray(raw)) return []
+  const out: Array<{ id: string; name: string; arguments: string }> = []
+  // 上限 20 个：一轮里真调 20 个以上工具，几乎必然是异常输入
+  for (const item of raw.slice(0, 20)) {
+    if (item === null || typeof item !== 'object') continue
+    const call = item as Record<string, unknown>
+    const id = typeof call.id === 'string' ? call.id.slice(0, 200) : ''
+    const name = typeof call.name === 'string' ? call.name.slice(0, 64) : ''
+    const args = typeof call.arguments === 'string' ? clip(call.arguments) : ''
+    // 名字为空就没法执行/重放，直接丢弃
+    if (name === '') continue
+    out.push({ id, name, arguments: args })
+  }
+  return out
+}
+
+/** 规范化 `toolResults`。 */
+function normalizeToolResults(raw: unknown): Array<{
+  id: string
+  name: string
+  arguments: string
+  content: string
+  ok: boolean
+}> {
+  if (!Array.isArray(raw)) return []
+  const out: Array<{ id: string; name: string; arguments: string; content: string; ok: boolean }> = []
+  for (const item of raw.slice(0, 20)) {
+    if (item === null || typeof item !== 'object') continue
+    const result = item as Record<string, unknown>
+    out.push({
+      id: typeof result.id === 'string' ? result.id.slice(0, 200) : '',
+      name: typeof result.name === 'string' ? result.name.slice(0, 64) : '',
+      arguments: typeof result.arguments === 'string' ? clip(result.arguments) : '',
+      content: typeof result.content === 'string' ? clip(result.content) : '',
+      // ⚠️ 严格判 `false`：缺字段时按**成功**处理（历史数据没有这个字段），
+      // 而 `undefined` 会让前端显示成一个既不是成功也不是失败的灰色状态。
+      ok: result.ok !== false,
+    })
+  }
+  return out
+}
+
 /**
  * 读请求体（带上限）。
  *
@@ -289,13 +348,40 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
 
         const role = normalizeRole(body.value.role)
         if (role === undefined) return fail(400, '`role` 必须是 user 或 assistant', 'invalid_request_error')
-        const content = normalizeContent(body.value.content)
+
+        const toolCalls = normalizeToolCalls(body.value.toolCalls)
+        const toolResults = normalizeToolResults(body.value.toolResults)
+
+        /**
+         * 正文校验。
+         *
+         * 🔴 **工具轮次的消息正文本来就是空的**（真实缺陷，2026-12-11）：
+         * 模型只说「我要调 calculate」，`content` 就是 `''`。
+         * 原先这里无条件要求非空 ⇒ 落库被 400 拒绝 ⇒ 工具轮次消息**从未保存**
+         * ⇒ 刷新后工具卡片消失，而且**上下文里缺了 `tool_calls`**，
+         * 于是模型会重复调用同一个工具。
+         *
+         * ⚠️ 症状极具迷惑性：页面上工具调用**显示完全正常**（那是内存状态），
+         * 只有刷新或看第二轮请求时才暴露；上游还会报一句
+         * `tool call and result not match`（因为结果挂到了下一轮消息上）。
+         *
+         * ⇒ 判据改成「**要么有正文，要么有工具调用**」：
+         * 两者都空才是非法消息（那确实是一条没有任何信息的记录）。
+         */
+        const rawContent = body.value.content
+        const content = typeof rawContent === 'string'
+          ? (rawContent === '' ? '' : normalizeContent(rawContent))
+          : normalizeContent(rawContent)
         if (content === undefined) {
           return fail(
             400,
-            `\`content\` 必须是非空字符串且不超过 ${MAX_CHAT_BODY_BYTES / 1024}K 字符`,
+            `\`content\` 必须是非空字符串且不超过 ${MAX_CHAT_BODY_BYTES / 1024}K 字符（工具轮次可传空串 + toolCalls）`,
             'invalid_request_error',
           )
+        }
+        const hasAnyTool = toolCalls.length > 0 || toolResults.length > 0
+        if (content === '' && !hasAnyTool) {
+          return fail(400, '消息既没有正文也没有工具调用，无法保存', 'invalid_request_error')
         }
         // ⚠️ reasoning 也限长：它和正文一样会进 UI，无上限等于允许无限存储。
         const rawReasoning = typeof body.value.reasoning === 'string' ? body.value.reasoning : ''
@@ -304,7 +390,27 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
         const rawId = body.value.id
         const messageId = typeof rawId === 'string' && isMessageId(rawId) ? rawId : newMessageId()
 
-        const result = await stub.appendMessage({
+        /**
+         * 工具调用 / 结果：**从不可信输入里只挑已知字段**。
+         *
+         * ⚠️ 不能直接把数组透传下去：那等于让客户端往 DO 里塞任意 JSON
+         * （体积、深层嵌套、原型污染都得自己兜）。这里逐个字段重建，
+         * 并全部强制成字符串 —— 前端与卡片渲染要的就是字符串。
+         */
+
+        /**
+         * 追加消息。
+         *
+         * ⚠️ 这里必须显式断言返回类型。原因：`DurableObjectStub<ChatStoreDO>` 会把
+         * DO 的方法签名做一次映射，而 `ChatStoreDO.appendMessage` 的入参里有
+         * `unknown[]`（工具载荷）—— 映射对该类型处理不好，导致整个返回值被推成
+         * `never`，于是后面 `result.created` 报「不存在于 never」。
+         *
+         * 断言而不是改 DO 签名：`unknown[]` 是这边**刻意**选的（工具载荷是
+         * 不可信外部输入，不该给它一个具体形状）。类型映射的瑕疵不该反过来
+         * 逼生产代码把类型放宽。
+         */
+        const appended = await stub.appendMessage({
           conversationId: id,
           id: messageId,
           role,
@@ -314,7 +420,10 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
           model: normalizeModel(body.value.model),
           now: Date.now(),
           clientToken: normalizeClientToken(body.value.clientToken),
-        })
+          toolCalls,
+          toolResults,
+        }) as { message: unknown; created: boolean; messageCount: number } | undefined
+        const result = appended
         if (result === undefined) {
           // ⚠️ 两种可能：会话不存在，或已达消息数上限。
           // 必须**区分**开 —— 前者是 404，后者是 409 且要告诉用户「该怎么办」。

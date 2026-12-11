@@ -80,7 +80,9 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
      status           TEXT NOT NULL DEFAULT 'done',
      model            TEXT NOT NULL DEFAULT '',
      created_at       INTEGER NOT NULL,
-     client_token     TEXT NOT NULL DEFAULT ''
+     client_token     TEXT NOT NULL DEFAULT '',
+     tool_calls       TEXT NOT NULL DEFAULT '[]',
+     tool_results     TEXT NOT NULL DEFAULT '[]'
    )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_conv
      ON messages (conversation_id, seq)`,
@@ -95,6 +97,40 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
 /** 建表（幂等，可在 DO 构造时重复调用）。 */
 export function migrateChat(sql: SqlLike): void {
   for (const statement of SCHEMA_STATEMENTS) sql.exec(statement)
+  applyColumnMigrations(sql)
+}
+
+/**
+ * 给**已存在**的表补列（SQLite 的 `CREATE TABLE IF NOT EXISTS` 不会干这件事）。
+ *
+ * ## 🔴 为什么必须单独做这一步（真实缺陷，2026-12-11）
+ *
+ * 工具调用是后加的能力，`messages` 表最初没有 `tool_calls` / `tool_results` 列。
+ * 我第一版只改了 `CREATE TABLE` 的语句 —— 对新库有效，但**对已经部署过的库
+ * 完全无效**：`IF NOT EXISTS` 看到表存在就直接跳过，新列永远不会被加上。
+ *
+ * 症状是**静默的数据丢失**：工具调用在页面上正常显示（那是内存里的状态），
+ * 但一刷新就没了 —— 因为落库时那两列不存在（或被 `INSERT` 忽略），
+ * 读回来永远是 `[]`。而**没有任何报错**。
+ *
+ * ⚠️ 这是「改了 schema 以为就生效」的经典陷阱。凡是给**已上线的表**加列，
+ * 都必须有独立的 `ALTER TABLE` 迁移，且要能重复执行（用
+ * `PRAGMA table_info` 先查再补）。
+ */
+function applyColumnMigrations(sql: SqlLike): void {
+  const wanted: Array<[string, string]> = [
+    ['tool_calls', `TEXT NOT NULL DEFAULT '[]'`],
+    ['tool_results', `TEXT NOT NULL DEFAULT '[]'`],
+  ]
+  // ⚠️ `PRAGMA table_info(...)` 在 node:sqlite 与平台 sql 上都能用，
+  // 但**参数绑定对 PRAGMA 不生效** —— 表名必须内联。这里是常量字面量，无注入面。
+  const columns = new Set(
+    sql.exec<{ name: string }>(`PRAGMA table_info(messages)`).map((row) => row.name),
+  )
+  for (const [name, definition] of wanted) {
+    if (columns.has(name)) continue
+    sql.exec(`ALTER TABLE messages ADD COLUMN ${name} ${definition}`)
+  }
 }
 
 // ─────────────────────────── 数据结构 ───────────────────────────
@@ -123,6 +159,16 @@ export interface MessageRow {
   model: string
   createdAt: number
   clientToken: string
+  /**
+   * 工具调用（JSON 文本，`[]` = 无）。
+   *
+   * ⚠️ 存的是**模型原样给出的** `tool_calls`（`id` / `name` / `arguments`），
+   * 不带执行结果 —— 两者分开存，因为「模型想调什么」与「实际得到什么」
+   * 是两件事，混在一个字段里就再也分不开（重放上下文时需要前者，展示时需要后者）。
+   */
+  toolCalls: string
+  /** 工具执行结果（JSON 文本，`[]` = 无）。 */
+  toolResults: string
 }
 
 // ─────────────────────────── 会话 ───────────────────────────
@@ -313,6 +359,10 @@ export function appendMessage(
     model: string
     createdAt: number
     clientToken: string
+    /** 工具调用（JSON 文本；不传则存 `[]`）。 */
+    toolCalls?: string
+    /** 工具执行结果（JSON 文本；不传则存 `[]`）。 */
+    toolResults?: string
   },
 ): { message: MessageRow; created: boolean } | undefined {
   const conversation = readConversation(sql, input.conversationId)
@@ -335,10 +385,13 @@ export function appendMessage(
   )[0]
   const seq = seqRow?.next ?? 1
 
+  const toolCalls = input.toolCalls ?? '[]'
+  const toolResults = input.toolResults ?? '[]'
+
   sql.exec(
     `INSERT INTO messages
-       (id, conversation_id, seq, role, content, reasoning, status, model, created_at, client_token)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, conversation_id, seq, role, content, reasoning, status, model, created_at, client_token, tool_calls, tool_results)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     input.id,
     input.conversationId,
     seq,
@@ -349,6 +402,8 @@ export function appendMessage(
     input.model,
     input.createdAt,
     input.clientToken,
+    toolCalls,
+    toolResults,
   )
   sql.exec(
     'UPDATE conversations SET message_count = message_count + 1, updated_at = ? WHERE id = ?',
@@ -368,6 +423,8 @@ export function appendMessage(
       model: input.model,
       createdAt: input.createdAt,
       clientToken: input.clientToken,
+      toolCalls,
+      toolResults,
     },
     created: true,
   }
@@ -494,6 +551,8 @@ interface RawMessage {
   model: string
   created_at: number
   client_token: string
+  tool_calls: string
+  tool_results: string
 }
 
 function mapConversation(row: RawConversation): ConversationRow {
@@ -520,5 +579,9 @@ function mapMessage(row: RawMessage): MessageRow {
     model: row.model,
     createdAt: row.created_at,
     clientToken: row.client_token,
+    // ⚠️ 旧数据（加列之前写入的行）这两列是 `NULL` 或缺失 —— 必须回落成 `[]`，
+    // 否则前端 `JSON.parse(undefined)` 会抛错，整个会话打不开。
+    toolCalls: typeof row.tool_calls === 'string' && row.tool_calls !== '' ? row.tool_calls : '[]',
+    toolResults: typeof row.tool_results === 'string' && row.tool_results !== '' ? row.tool_results : '[]',
   }
 }
