@@ -122,6 +122,22 @@
    *（表现为「域名解析不了」，与 Worker 本身无关）。
    */
 
+  /*
+   * ## 🟢 当前部署用的自定义域（2026-12-11，chat 预览实例）
+   *
+   * ⚠️ **`*.workers.dev` 在本账号所处的网络区域已经不可用**：实测同子域下
+   * **所有** Worker（含此前正常的 `nodewarden` / 生产 `free-llm-router`）
+   * 一律返回 `error code: 1101 Worker threw exception`，而 Cloudflare 的
+   * 分析数据里**根本没有这些请求**（`workersInvocationsAdaptive` 零记录）——
+   * 说明请求在**边缘就失败**，压根没进 Worker。换成自定义域立刻 200。
+   *
+   * ⇒ 部署到自有域名是这里唯一可用的入口，不是「可选的优化」。
+   *
+   * ⚠️ 下面这个域名是**本部署专用**的（chat 预览实例）。
+   * 克隆本仓库的人请按 `DEPLOY.md` 换成自己的域名 —— 占位符会导致
+   * `wrangler deploy` 报那句极具误导性的「Unable to fetch bindings…」。
+   */
+
   // 面板与聊天页的静态资源以**字符串**形式 import（见 src/panel/index.ts 的说明）。
   // 用 Text 模块规则而不是 Workers Static Assets：本项目只有几个文件，
   // 且必须挂在各自前缀（`/panel/*`、`/chat/*`）下并统一加安全头 —— Text import
