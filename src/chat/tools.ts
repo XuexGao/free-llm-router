@@ -646,8 +646,13 @@ const TOOLS: readonly ServerTool[] = [
   {
     name: 'run_python',
     description:
-      '执行一段 Python 代码并返回 print 输出。适合数据计算、字符串处理、循环与函数。'
-      + '注意：这是**子集**实现，不支持 import / class / try / with / 文件与网络访问；'
+      '执行一段 Python 代码并返回 print 输出。支持：变量/算术、if/elif/else、for/while（含 else）、'
+      + 'break/continue、def 函数（含默认参数、递归）、lambda、三元表达式、'
+      + '列表/字典/集合**推导式**（含多层嵌套）、元组与解包、多重比较、'
+      + 'f-string（含 {x:.2f} / {x:>8} / {x:,} / {x:.0%} / {x!r} 格式）、'
+      + 'try/except/else/finally（支持 `as e`）、list/dict/str 的常用方法、'
+      + '以及内置函数 len/sum/range/sorted/enumerate/zip/any/all/abs/round/min/max/sqrt/floor/ceil/type。'
+      + '注意：**不支持 import**（上述函数已是内置）、class、with、文件与网络访问；'
       + '没有自动打印（要看结果请用 print）。',
     parameters: {
       type: 'object',

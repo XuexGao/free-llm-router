@@ -365,6 +365,54 @@ test('Python：基础语法与语义正确', () => {
     ['print(sorted([3,1,2]))', '[1, 2, 3]\n'],
     ['print("-".join(["a","b"]))', 'a-b\n'],
     ['for i,v in enumerate(["a","b"]):\n    print(i,v)', '0 a\n1 b\n'],
+
+    // ── 推导式 / lambda / 三元（第一版缺失，模型实际踩到） ──
+    ['print([x*2 for x in range(3)])', '[0, 2, 4]\n'],
+    ['print([x for x in range(6) if x%2==0])', '[0, 2, 4]\n'],
+    ['print({str(i): i*i for i in range(3)})', "{'0': 0, '1': 1, '2': 4}\n"],
+    ['x=5\nprint("big" if x>3 else "small")', 'big\n'],
+    ['f = lambda x: x*2\nprint(f(3))', '6\n'],
+    ['print(sorted(["bb","a"], key=len))', "['a', 'bb']\n"],
+
+    // ── 元组 / 多重比较 / 解包 ──
+    ['def f():\n    return 1, 2\na, b = f()\nprint(a, b)', '1 2\n'],
+    ['a, b = 1, 2\nprint(a, b)', '1 2\n'],
+    ['print(1 < 2 < 3)', 'True\n'],
+    ['print(1 < 2 > 5)', 'False\n'],
+
+    // ── f-string 格式说明符 ──
+    ['x=3.14159\nprint(f"{x:.2f}")', '3.14\n'],
+    ['print(f"{42:>5}|")', '   42|\n'],
+
+    // ── try/except 与循环 else ──
+    ['try:\n    print(1/0)\nexcept:\n    print("caught")', 'caught\n'],
+    ['for i in []:\n    pass\nelse:\n    print("no break")', 'no break\n'],
+    // ⚠️ break 必须**跳过** else（Python 语义，写错会表现为「else 永远执行」）
+    ['for i in [1]:\n    break\nelse:\n    print("no break")', ''],
+
+    // ── 分号分隔（模型写单行代码时很常用） ──
+    ['a=1; b=2; print(a+b)', '3\n'],
+    ['if True: a=1; print(a)', '1\n'],
+    ['if True:\n    a=1; b=2\n    print(a+b)', '3\n'],
+
+    // ── 嵌套推导式 / 集合（第二轮补齐，模型实际踩到） ──
+    ['print([(x, y) for x in "ab" for y in (1, 2)])', "[['a', 1], ['a', 2], ['b', 1], ['b', 2]]\n"],
+    ['print({n % 3 for n in [1, 2, 3, 4]})', '{1, 2, 0}\n'],
+
+    // ── try/except as / else / finally ──
+    ['try:\n    x = int("abc")\nexcept ValueError as e:\n    print("err:", e)', "err: 不能把 'abc' 转成整数\n"],
+    ['try:\n    x = 1\nexcept:\n    pass\nelse:\n    print("ok")', 'ok\n'],
+    ['print(type(1).__name__)', 'int\n'],
+
+    // ── f-string 更多格式 ──
+    ['print(f"{0.000123:.2e}")', '1.23e-4\n'],
+    ['print(f"{1234567:,}")', '1,234,567\n'],
+    ['print(f"{0.925:.0%}")', '93%\n'],
+
+    // ── 字典解包（模型合并字典的高频写法） ──
+    ['a={"x":1}\nprint({**a,"y":2})', "{'x': 1, 'y': 2}\n"],
+    // ⚠️ 后面的必须覆盖前面的（Python 语义）
+    ['a={"x":1}\nprint({**a,"x":9})', "{'x': 9}\n"],
   ]
   for (const [code, expected] of cases) {
     const result = runPython(code)
@@ -373,13 +421,31 @@ test('Python：基础语法与语义正确', () => {
   }
 })
 
-test('🔴 Python：import / class / try / with 必须在解析阶段就被拒绝', () => {
-  // ⚠️ 拒绝 `import` 是整个沙箱模型的基石：没有 import 就没有 os/sys/socket
+/**
+ * ⚠️ dict 的内部键编码**不能泄漏到输出**。
+ *
+ * 真实的 bug（2026-12-11 自测发现）：`print({"a":1})` 输出 `{'s:a': 1}` ——
+ * 内部用 `s:` 前缀标记字符串键，直接打印就把它泄漏了，看起来像数据被改了。
+ */
+test('Python：dict 输出不得泄漏内部键编码', () => {
+  const result = runPython('print({"a": 1, "b": 2})')
+  assert.equal(result.ok, true)
+  assert.equal(result.output, "{'a': 1, 'b': 2}\n")
+  assert.equal(result.output.includes('s:'), false, '内部编码泄漏到输出')
+  assert.equal(result.output.includes('n:'), false, '内部编码泄漏到输出')
+})
+
+test('🔴 Python：import / class / with 必须在解析阶段就被拒绝', () => {
+  /*
+   * ⚠️ `import` 是整个沙箱模型的基石：没有 import 就没有 os/sys/socket。
+   *
+   * ⚠️ 这个列表**不含 `try`** —— 第二轮实现已经支持 try/except/finally，
+   * 把它留在「必须拒绝」里会让测试断言一个早已改变的行为（我第一版就漏改了）。
+   */
   for (const [code, keyword] of [
     ['import os', 'import'],
     ['from os import path', 'import'],
     ['class A: pass', 'class'],
-    ['try:\n    pass\nexcept:\n    pass', 'try'],
     ['with open("x") as f:\n    pass', 'with'],
   ] as Array<[string, string]>) {
     const result = runPython(code)
@@ -389,6 +455,12 @@ test('🔴 Python：import / class / try / with 必须在解析阶段就被拒�
       `错误信息应提到 ${keyword}：${result.error}`,
     )
   }
+  /*
+   * 拒绝 import 时**必须告诉模型「这些函数是内置的」** ——
+   * 否则它会换个写法再试一轮，白白多一次工具调用。
+   */
+  const importError = runPython('import math').error ?? ''
+  assert.ok(importError.includes('内置'), `import 报错应提示内置函数可用：${importError}`)
 })
 
 test('🔴 Python：死循环与无限递归必须被步数/深度上限拦住', () => {
