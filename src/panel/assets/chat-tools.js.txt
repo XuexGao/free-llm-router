@@ -101,6 +101,23 @@ export async function runToolRemotely(api, name, rawArguments, model) {
   if (res.status === 401) {
     return { ok: false, content: '密钥已失效，工具无法执行' }
   }
+  /*
+   * 🔴 **把「沙箱预算超了」翻译成模型能据此调整的话**（真实缺陷，2026-12-11）。
+   *
+   * 症状：模型跑一个对百万元素求和/筛法的脚本，Worker **CPU 超限被强制终止**
+   * （Free 计划 10 ms），前端只拿到 5xx 或空响应 —— 于是工具卡片显示一个
+   * **空白失败**，模型不知道发生了什么，只好重试同样的写法，几轮下来
+   * 用户看到的就是「运行一半就终止」。
+   *
+   * ⇒ 明确告诉模型「规模太大」并给出改法，它下一轮就会自动缩小规模。
+   */
+  if (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 0) {
+    return {
+      ok: false,
+      content: '沙箱执行超出预算被终止（脚本规模太大或网络中断）。'
+        + '请把规模降到约 10 万次基本操作以内，避免对百万元素做 sum/max/min/排序或百万级筛法。',
+    }
+  }
   if (res.body === null || typeof res.body !== 'object') {
     return { ok: false, content: `工具执行失败（HTTP ${res.status}）` }
   }

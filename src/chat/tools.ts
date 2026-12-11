@@ -658,6 +658,9 @@ const TOOLS: readonly ServerTool[] = [
       + '③ 堆内存 16 MB —— 别构造过大的列表/字典；'
       + '④ 没有网络与文件系统（无 socket/urllib/subprocess，open/os.listdir 会报 ENOENT）；'
       + '⑤ 没有第三方包。'
+      + '⚠️ **执行预算很小**（沙箱按每次调用计 CPU）：单次脚本请控制在**约 10 万次基本操作**以内；'
+      + '不要对百万元素做 sum/max/min/排序，不要跑百万级筛法 —— 那会超出预算并被强制终止。'
+      + '需要处理大数据时，取前几万条演示或改成分块。'
       + '没有自动打印（要看结果请用 print）。',
     parameters: {
       type: 'object',
