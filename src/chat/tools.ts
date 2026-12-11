@@ -23,6 +23,8 @@
  * 工具绝不能触碰账号池与凭据。它只依赖纯标准 API。
  */
 
+import { runPython } from './python.js'
+
 /** 工具执行环境（把可变行为显式传入，便于单测）。 */
 export interface ToolEnv {
   /** 当前模型名（部分工具会回显它）。 */
@@ -638,6 +640,41 @@ const TOOLS: readonly ServerTool[] = [
         ok: true,
         content: clip(stringify({ algorithm: algoName, hex, length: text.length })),
         summary: `${algoName} 摘要`,
+      }
+    },
+  },
+  {
+    name: 'run_python',
+    description:
+      '执行一段 Python 代码并返回 print 输出。适合数据计算、字符串处理、循环与函数。'
+      + '注意：这是**子集**实现，不支持 import / class / try / with / 文件与网络访问；'
+      + '没有自动打印（要看结果请用 print）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', description: '要执行的 Python 代码' },
+      },
+      required: ['code'],
+    },
+    run(args) {
+      const code = requireString(args, 'code', 20_000)
+      const result = runPython(code)
+      if (!result.ok) {
+        return {
+          ok: false,
+          content: clip(stringify({
+            error: result.error ?? '执行失败',
+            ...(result.output === '' ? {} : { partialOutput: result.output }),
+          })),
+        }
+      }
+      return {
+        ok: true,
+        content: clip(stringify({
+          output: result.output,
+          ...(result.output === '' ? { note: '代码执行成功，但没有任何 print 输出' } : {}),
+        })),
+        summary: `Python（${result.output.split('\n').length - 1} 行输出）`,
       }
     },
   },
