@@ -353,6 +353,7 @@ test('三个 JS 资源都能取到（且是真实代码）', () => {
     ['/chat/app.js', 'localStorage'],
     ['/chat/markdown.js', 'renderMarkdown'],
     ['/chat/highlight.js', 'highlightCode'],
+    ['/chat/tools.js', 'runTool'],
   ]) {
     const asset = chatAsset(path)
     assert.notEqual(asset, undefined, `${path} 应命中`)
@@ -373,7 +374,7 @@ test('未知路径返回 undefined（由调用方 404）', () => {
 test('🔴 聊天前端不使用任何 innerHTML 赋值', () => {
   // 这是本仓库的既有纪律（面板已有同样的断言）。
   // 聊天页渲染**模型输出**，风险更高 —— 一次 innerHTML 就是一次 XSS。
-  for (const path of ['/chat/app.js', '/chat/markdown.js', '/chat/highlight.js']) {
+  for (const path of ['/chat/app.js', '/chat/markdown.js', '/chat/highlight.js', '/chat/tools.js']) {
     const code = stripComments(chatAsset(path)?.body ?? '')
     const assignments = code.match(/\.innerHTML\s*=/g) ?? []
     assert.equal(assignments.length, 0, `${path} 发现 ${assignments.length} 处 innerHTML 赋值`)
@@ -419,7 +420,7 @@ test('🔴 三个前端模块必须是浏览器可直接解析的 JS（不能混
 
   const dir = mkdtempSync(join(tmpdir(), 'flr-chat-'))
   try {
-    for (const path of ['/chat/app.js', '/chat/markdown.js', '/chat/highlight.js']) {
+    for (const path of ['/chat/app.js', '/chat/markdown.js', '/chat/highlight.js', '/chat/tools.js']) {
       const body = chatAsset(path)?.body ?? ''
       const file = join(dir, `${path.split('/').pop() ?? 'x'}.mjs`)
       writeFileSync(file, body, 'utf8')
@@ -438,7 +439,7 @@ test('🔴 三个前端模块必须是浏览器可直接解析的 JS（不能混
 })
 
 test('🔴 聊天前端不使用 insertAdjacentHTML / document.write', () => {
-  for (const path of ['/chat/app.js', '/chat/markdown.js', '/chat/highlight.js']) {
+  for (const path of ['/chat/app.js', '/chat/markdown.js', '/chat/highlight.js', '/chat/tools.js']) {
     const code = stripComments(chatAsset(path)?.body ?? '')
     assert.equal(code.includes('insertAdjacentHTML'), false, `${path} 不得用 insertAdjacentHTML`)
     assert.equal(code.includes('document.write'), false, `${path} 不得用 document.write`)
@@ -909,4 +910,204 @@ test('聊天页 HTML 不引用任何外域资源（CSP default-src none 才成�
   const html = chatAsset('/chat/')?.body ?? ''
   const external = html.match(/(src|href)\s*=\s*["']https?:\/\//gi) ?? []
   assert.equal(external.length, 0, `HTML 里不得有外域资源：${external.join(', ')}`)
+})
+
+// ─────────────────────────── 工具调用（function calling） ───────────────────────────
+
+/**
+ * 工具模块的安全与正确性。
+ *
+ * ## 为什么这些断言重要
+ *
+ * 工具执行器把**模型输出**（不可信）变成**本机动作**（可信）。
+ * 这条边界是提示词注入唯一的落点，故必须逐条钉住：
+ * - 未知工具名必须拒绝（防「模型编一个名字」）；
+ * - 算术表达式**绝不能**走 `eval`（否则一句注入就是任意代码执行）；
+ * - 参数非法要给模型**可读的错误**（让它重试，而不是算出错答案）。
+ */
+test('🔴 工具执行器不得使用 eval / Function（提示词注入 = 任意代码执行）', () => {
+  const code = stripComments(chatAsset('/chat/tools.js')?.body ?? '')
+  // ⚠️ `eval(` 与 `new Function(` 是这条边界上最危险的两个 API
+  assert.equal(/\beval\s*\(/.test(code), false, '工具模块不得调用 eval')
+  assert.equal(/new\s+Function\s*\(/.test(code), false, '工具模块不得用 new Function')
+  assert.equal(/setTimeout\s*\(\s*["'`]/.test(code), false, '不得用字符串形式 setTimeout')
+})
+
+test('🔴 工具执行器只按名字查表，未知工具必须拒绝', () => {
+  const code = stripComments(chatAsset('/chat/tools.js')?.body ?? '')
+  assert.ok(code.includes('TOOL_TABLE.get('), '必须按名字查表（而不是动态分派）')
+  assert.ok(code.includes('未知工具'), '未知工具名必须明确报错')
+  assert.ok(code.includes('NAME_PATTERN'), '工具名必须先过形状校验')
+})
+
+test('⚠️ 工具参数是 JSON 字符串，解析失败必须报错而不是崩溃', () => {
+  const code = stripComments(chatAsset('/chat/tools.js')?.body ?? '')
+  assert.ok(code.includes('JSON.parse(raw)'), '必须自己解析参数')
+  assert.ok(code.includes('不是合法 JSON'), '解析失败要给出可读原因')
+  assert.ok(code.includes('必需参数'), '缺必需参数必须报错（不能拿 undefined 硬算）')
+})
+
+test('⚠️ 工具结果必须限长（否则会撑爆下一轮上下文）', () => {
+  const code = stripComments(chatAsset('/chat/tools.js')?.body ?? '')
+  assert.ok(code.includes('MAX_TOOL_RESULT_CHARS'), '必须有结果长度上限')
+  assert.ok(code.includes('已截断'), '截断时要在结果里说明')
+})
+
+test('⚠️ 工具定义与执行器同源（不能两处各写一份 schema）', () => {
+  const code = stripComments(chatAsset('/chat/tools.js')?.body ?? '')
+  // toolDefinitions 必须由 BUILTIN_TOOLS 投影出来
+  assert.ok(/BUILTIN_TOOLS\.map/.test(code), 'toolDefinitions 必须由 BUILTIN_TOOLS 投影')
+  assert.ok(code.includes('TOOL_TABLE'), '执行器必须查同一份 BUILTIN_TOOLS 建的表')
+})
+
+/**
+ * 真的跑一遍工具执行器（在子进程里，带超时）。
+ *
+ * ⚠️ 静态断言只能证明「代码里没有 eval」，证明不了「注入真的被挡住」。
+ * 这里用真实的恶意输入去试：如果哪天有人把解析器换成 eval，
+ * 这些用例会立刻暴露（而不仅仅是「看起来没问题」）。
+ */
+test('🔴 算术工具必须挡住代码注入', () => {
+  const nodeRequire = createRequire(import.meta.url)
+  const { execFileSync } = nodeRequire('node:child_process') as typeof import('node:child_process')
+  const { mkdtempSync, writeFileSync, rmSync, copyFileSync } = nodeRequire('node:fs') as typeof import('node:fs')
+  const { tmpdir } = nodeRequire('node:os') as typeof import('node:os')
+  const { join } = nodeRequire('node:path') as typeof import('node:path')
+
+  const dir = mkdtempSync(join(tmpdir(), 'flr-tools-'))
+  try {
+    copyFileSync(join(process.cwd(), 'src', 'panel', 'assets', 'chat-tools.js.txt'), join(dir, 'tools.mjs'))
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}', 'utf8')
+
+    const runner = join(dir, 'run.mjs')
+    writeFileSync(runner, `
+const { runTool, __testing } = await import('./tools.mjs')
+const out = { blocked: [], allowed: [], errors: [] }
+
+// ① 正常计算必须正确
+for (const [expr, expected] of [
+  ['1 + 2', 3],
+  ['(12 + 8) * 3 / 4', 15],
+  ['2 ^ 10', 1024],
+  ['sqrt(144)', 12],
+  ['max(3, 7, 5)', 7],
+  ['10 % 3', 1],
+  ['-5 + 3', -2],
+]) {
+  try {
+    const v = __testing.evalArithmetic(expr)
+    out.allowed.push({ expr, value: v, ok: Math.abs(v - expected) < 1e-9 })
+  } catch (e) { out.errors.push({ expr, error: e.message }) }
+}
+
+// ② 注入尝试必须全部被拒（不是「算错」，是**抛错**）
+for (const evil of [
+  'alert(1)',
+  'constructor',
+  '__proto__',
+  'process.exit(1)',
+  'require("fs")',
+  'globalThis',
+  'fetch("http://x")',
+  'this',
+  '[]',
+  '{}',
+  '(()=>{})()',
+  '1;alert(1)',
+  'window',
+  'document',
+  'eval(1)',
+  'Function("x")',
+  '\`\${alert(1)}\`',
+]) {
+  try {
+    __testing.evalArithmetic(evil)
+    out.blocked.push({ expr: evil, blocked: false })
+  } catch {
+    out.blocked.push({ expr: evil, blocked: true })
+  }
+}
+
+// ③ runTool 的端到端行为
+const cases = []
+cases.push({ name: 'unknown', r: await runTool('nope_tool', '{}') })
+cases.push({ name: 'bad_json', r: await runTool('calculate', '{not json') })
+cases.push({ name: 'missing_arg', r: await runTool('calculate', '{}') })
+cases.push({ name: 'ok_calc', r: await runTool('calculate', '{"expression":"2+2"}') })
+cases.push({ name: 'time', r: await runTool('get_current_time', '{}') })
+cases.push({ name: 'count', r: await runTool('count_text', '{"text":"你好 世界"}') })
+cases.push({ name: 'bad_name', r: await runTool('a b c', '{}') })
+
+console.log('@@' + JSON.stringify({ ...out, cases }))
+`, 'utf8')
+
+    const stdout = execFileSync(process.execPath, [runner], { timeout: 20000, stdio: 'pipe', encoding: 'utf8' })
+    const line = String(stdout).split('\n').find((l) => l.startsWith('@@'))
+    assert.ok(line !== undefined, `工具模块没有输出：${String(stdout).slice(0, 300)}`)
+    const result = JSON.parse(line.slice(2)) as {
+      allowed: Array<{ expr: string; value: number; ok: boolean }>
+      blocked: Array<{ expr: string; blocked: boolean }>
+      errors: Array<{ expr: string; error: string }>
+      cases: Array<{ name: string; r: { ok: boolean; result: string; error?: string } }>
+    }
+
+    // ① 正常计算
+    assert.equal(result.errors.length, 0, `正常表达式不该抛错：${JSON.stringify(result.errors)}`)
+    for (const item of result.allowed) {
+      assert.ok(item.ok, `${item.expr} 应等于期望值，实际 ${item.value}`)
+    }
+
+    // ② 注入全部被拒
+    const leaked = result.blocked.filter((b) => !b.blocked)
+    assert.equal(leaked.length, 0, `这些表达式没被挡住：${leaked.map((b) => b.expr).join(', ')}`)
+
+    // ③ runTool 端到端
+    const byName = new Map(result.cases.map((c) => [c.name, c.r]))
+    assert.equal(byName.get('unknown')?.ok, false, '未知工具必须失败')
+    assert.ok(String(byName.get('unknown')?.error).includes('未知工具'))
+    assert.equal(byName.get('bad_json')?.ok, false, '非法 JSON 必须失败')
+    assert.equal(byName.get('missing_arg')?.ok, false, '缺参数必须失败')
+    assert.equal(byName.get('ok_calc')?.ok, true, '正常计算应成功')
+    assert.ok(String(byName.get('ok_calc')?.result).includes('4'), '2+2 应得 4')
+    assert.equal(byName.get('time')?.ok, true, '时间工具应成功')
+    assert.equal(byName.get('count')?.ok, true, '统计工具应成功')
+    assert.equal(byName.get('bad_name')?.ok, false, '非法工具名必须失败')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('🔴 工具调用循环必须有轮数上限（防模型反复调同一个工具）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('MAX_TOOL_ROUNDS'), '必须有工具轮数上限常量')
+  assert.ok(/toolRound < MAX_TOOL_ROUNDS/.test(code), '循环必须受上限约束')
+})
+
+test('🔴 工具调用必须按 index 合并分片（单帧 parse 必然失败）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('toolCalls'), '必须累积 tool_calls')
+  assert.ok(/\.index/.test(code), '必须按 index 合并')
+  // 参数是分片字符串，必须 += 拼接
+  assert.ok(/arguments \+=/.test(code) || /arguments\s*\+=/.test(code), 'arguments 必须累加拼接')
+})
+
+test('🔴 工具结果必须以 role:tool + tool_call_id 回灌（否则模型会重复调用）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes("role: 'tool'"), '必须回灌 role: tool')
+  assert.ok(code.includes('tool_call_id'), '必须带 tool_call_id')
+  assert.ok(code.includes('tool_calls'), 'assistant 消息必须带回 tool_calls')
+})
+
+test('⚠️ 工具开关默认开启，且 false 是有效值（不能被 falsy 吞掉）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('toolsEnabled: true'), '默认应开启工具')
+  // ⚠️ 必须严格判布尔，`if (parsed.toolsEnabled)` 会把 false 当未设置
+  assert.ok(/typeof parsed\.toolsEnabled === 'boolean'/.test(code), '必须严格判布尔')
+})
+
+test('⚠️ 工具卡片必须展示参数与结果（用户要能验证回答）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('buildToolCards'), '必须有工具卡片渲染')
+  assert.ok(code.includes('调用参数'), '卡片要显示调用参数')
+  assert.ok(code.includes('返回结果'), '卡片要显示返回结果')
 })

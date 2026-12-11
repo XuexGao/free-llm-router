@@ -500,3 +500,123 @@ test('⚠️ 标题/内容里的 SQL 特殊字符不会破坏语句（参数绑�
   assert.equal(countLiveConversations(sql), 1, '表被 DROP 了，参数绑定失效')
   db.close()
 })
+
+// ─────────────────────────── 工具调用持久化 ───────────────────────────
+
+/**
+ * 🔴 工具调用必须能**落库并读回**（真实缺陷，2026-12-11）。
+ *
+ * ## 缺陷是什么
+ *
+ * 第一版 `messages` 表只有 `content` / `reasoning`，没有工具字段。
+ * 工具调用在页面上显示正常（那是内存状态），但**一刷新就消失** ——
+ * 因为落库时那两列不存在（或被 `INSERT` 忽略），读回来永远是空。
+ * 而且**没有任何报错**。
+ *
+ * ## 为什么这个测试特别容易漏掉关键点
+ *
+ * 只断言「插入成功了」是不够的 —— 必须**读回来再比对**。
+ * 另外必须覆盖 **schema 迁移**：`CREATE TABLE IF NOT EXISTS` 对已存在的表
+ * 不会加列，故老库要能被 `ALTER TABLE` 补上，否则升级后的老会话仍然丢数据。
+ */
+test('🔴 工具调用必须落库并能读回（否则刷新后卡片消失）', () => {
+  const { sql, db } = freshSql()
+  const cid = 'c000000000000000000000171'
+  insertConversation(sql, { id: cid, title: 't', model: 'm', params: '{}', now: NOW })
+
+  const toolCalls = [{ id: 'call_1', name: 'get_current_time', arguments: '{"timezone":"Asia/Shanghai"}' }]
+  const toolResults = [{
+    id: 'call_1', name: 'get_current_time',
+    arguments: '{"timezone":"Asia/Shanghai"}',
+    content: '{"local":"2026-05-22 15:34"}', ok: true,
+  }]
+
+  const inserted = appendMessage(sql, {
+    id: 'm000000000000000000000171', conversationId: cid, role: 'assistant',
+    content: '', reasoning: '', status: 'done', model: 'm', createdAt: NOW, clientToken: '',
+    toolCalls: JSON.stringify(toolCalls),
+    toolResults: JSON.stringify(toolResults),
+  })
+  assert.notEqual(inserted, undefined)
+
+  // ⚠️ 关键：从**数据库**读回来（不是看返回值）
+  const read = readMessage(sql, cid, 'm000000000000000000000171')
+  assert.notEqual(read, undefined, '读不到消息')
+  assert.equal(read?.toolCalls, JSON.stringify(toolCalls), '工具调用没落库')
+  assert.equal(read?.toolResults, JSON.stringify(toolResults), '工具结果没落库')
+
+  // 列表接口（前端打开会话走这条）也必须带上
+  const page = listMessages(sql, cid, { before: 0, limit: 10 })
+  assert.equal(page.messages.length, 1)
+  assert.equal(page.messages[0]?.toolCalls, JSON.stringify(toolCalls))
+  db.close()
+})
+
+test('⚠️ 不传工具字段时存空数组（不能是 NULL/undefined）', () => {
+  const { sql, db } = freshSql()
+  const cid = 'c000000000000000000000181'
+  insertConversation(sql, { id: cid, title: 't', model: 'm', params: '{}', now: NOW })
+  appendMessage(sql, {
+    id: 'm000000000000000000000181', conversationId: cid, role: 'user',
+    content: '只是一句话', reasoning: '', status: 'done', model: 'm',
+    createdAt: NOW, clientToken: '',
+  })
+  const read = readMessage(sql, cid, 'm000000000000000000000181')
+  // ⚠️ 前端会 `JSON.parse` 这两个字段；`undefined` 会让整个会话打不开
+  assert.equal(read?.toolCalls, '[]', '缺省必须是空数组字符串')
+  assert.equal(read?.toolResults, '[]', '缺省必须是空数组字符串')
+  db.close()
+})
+
+/**
+ * 🔴 **老库升级必须能补列**（真实缺陷的对照面）。
+ *
+ * 模拟「表已存在、但没有工具列」的线上老库：先按老 schema 建表并写入数据，
+ * 再跑 `migrateChat`，然后确认新列出现且**老数据完好**。
+ *
+ * ⚠️ 这条测试是唯一能证明「已部署实例不会丢历史工具调用」的方式 ——
+ * 本地全新库永远是新 schema，测不出 `CREATE TABLE IF NOT EXISTS` 的盲区。
+ */
+test('🔴 migrateChat 必须给已存在的旧表补上工具列（老库升级不丢数据）', () => {
+  const { DatabaseSync } = require('node:sqlite') as {
+    DatabaseSync: new (path: string) => { exec(q: string): void; prepare(q: string): { all(...a: unknown[]): unknown[] }; close(): void }
+  }
+  const db = new DatabaseSync(':memory:')
+  const sql = nodeSqlAdapter(db)
+
+  // ① 按**老 schema** 建表（没有 tool_calls / tool_results）
+  db.exec(`CREATE TABLE messages (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'done', model TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL, client_token TEXT NOT NULL DEFAULT ''
+  )`)
+  db.exec(`CREATE TABLE conversations (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+    params TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    message_count INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER NOT NULL DEFAULT 0
+  )`)
+  insertConversation(sql, { id: 'c000000000000000000000191', title: '老会话', model: 'm', params: '{}', now: NOW })
+  db.exec(`INSERT INTO messages (id, conversation_id, seq, role, content, created_at)
+           VALUES ('m000000000000000000000191','c000000000000000000000191',1,'user','老消息',${NOW})`)
+
+  // ② 升级：跑迁移（会 CREATE ... IF NOT EXISTS + ALTER TABLE 补列）
+  migrateChat(sql)
+
+  // ③ 老数据必须还在，且新列可读（回落成 '[]'）
+  const old = readMessage(sql, 'c000000000000000000000191', 'm000000000000000000000191')
+  assert.equal(old?.content, '老消息', '迁移把老数据弄丢了')
+  assert.equal(old?.toolCalls, '[]', '新列没补上 / 回落不对')
+
+  // ④ 补完列之后，工具调用能正常写入并读回
+  appendMessage(sql, {
+    id: 'm000000000000000000000192', conversationId: 'c000000000000000000000191',
+    role: 'assistant', content: '结论', reasoning: '', status: 'done', model: 'm',
+    createdAt: NOW + 1, clientToken: '',
+    toolCalls: JSON.stringify([{ id: 'c1', name: 'calculate', arguments: '{"expression":"2+2"}' }]),
+    toolResults: JSON.stringify([]),
+  })
+  const fresh = readMessage(sql, 'c000000000000000000000191', 'm000000000000000000000192')
+  assert.ok(String(fresh?.toolCalls).includes('calculate'), '补列后仍写不进工具调用')
+  db.close()
+})

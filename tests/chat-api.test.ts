@@ -143,6 +143,9 @@ function makeStoreStub() {
           messages: page.messages.map((m) => ({
             id: m.id, seq: m.seq, role: m.role, content: m.content, reasoning: m.reasoning,
             status: m.status, model: m.model, createdAt: m.createdAt,
+            // ⚠️ 列表路径也要带工具字段：前端「打开会话」走的就是这条
+            toolCalls: JSON.parse(m.toolCalls || '[]'),
+            toolResults: JSON.parse(m.toolResults || '[]'),
           })),
           hasMore: page.hasMore,
         }
@@ -150,14 +153,16 @@ function makeStoreStub() {
       async appendMessage(input: {
         conversationId: string; id: string; role: string; content: string; reasoning: string
         status: string; model: string; now: number; clientToken: string
+        toolCalls?: unknown[]; toolResults?: unknown[]
       }) {
         const conversation = readConversation(sql, input.conversationId)
         if (conversation === undefined) return undefined
         const existing = input.clientToken === '' ? undefined : sql.exec<{
           id: string; seq: number; role: string; content: string; reasoning: string
           status: string; model: string; created_at: number
+          tool_calls: string; tool_results: string
         }>(
-          'SELECT id, seq, role, content, reasoning, status, model, created_at FROM messages WHERE conversation_id = ? AND client_token = ?',
+          'SELECT id, seq, role, content, reasoning, status, model, created_at, tool_calls, tool_results FROM messages WHERE conversation_id = ? AND client_token = ?',
           input.conversationId, input.clientToken,
         )[0]
         if (existing !== undefined) {
@@ -166,11 +171,20 @@ function makeStoreStub() {
               id: existing.id, seq: existing.seq, role: existing.role, content: existing.content,
               reasoning: existing.reasoning, status: existing.status, model: existing.model,
               createdAt: existing.created_at,
+              toolCalls: JSON.parse(existing.tool_calls || '[]'),
+              toolResults: JSON.parse(existing.tool_results || '[]'),
             },
             created: false, messageCount: conversation.messageCount,
           }
         }
-        const result = appendMessage(sql, { ...input, createdAt: input.now })
+        // ⚠️ 工具字段必须序列化后传给 SQL 层（那两列是 TEXT）。
+        // 不传会让 `appendMessage` 用默认的 `'[]'` —— 那就测不到持久化。
+        const result = appendMessage(sql, {
+          ...input,
+          createdAt: input.now,
+          toolCalls: JSON.stringify(input.toolCalls ?? []),
+          toolResults: JSON.stringify(input.toolResults ?? []),
+        })
         if (result === undefined) return undefined
         const after = readConversation(sql, input.conversationId)
         return {
@@ -179,6 +193,9 @@ function makeStoreStub() {
             content: result.message.content, reasoning: result.message.reasoning,
             status: result.message.status, model: result.message.model,
             createdAt: result.message.createdAt,
+            // ⚠️ 工具字段必须一起返回，否则「存进去了但读不到」这类缺陷测不出来
+            toolCalls: JSON.parse(result.message.toolCalls || '[]'),
+            toolResults: JSON.parse(result.message.toolResults || '[]'),
           },
           created: result.created,
           messageCount: after?.messageCount ?? conversation.messageCount,
@@ -545,6 +562,77 @@ test('⚠️ 超长消息必须 400（而不是静默截断）', async () => {
     env, `/chat/api/conversations/${id}/messages`,
   )
   assert.equal(res?.status, 400, '超过 10 万字符必须明确拒绝')
+})
+
+/**
+ * 🔴 **工具轮次消息的正文是空的，必须能保存**（真实缺陷，2026-12-11）。
+ *
+ * 模型说「我要调 calculate」时，那条 assistant 消息的 `content` **就是 `''`**。
+ * 原实现无条件要求正文非空 ⇒ 落库被 400 拒绝 ⇒
+ * - 刷新后工具卡片消失（页面上显示的是内存状态）；
+ * - 上下文里缺 `tool_calls` ⇒ 模型重复调用同一个工具；
+ * - 上游报 `tool call and result not match`（结果挂到了下一轮消息上）。
+ *
+ * ⚠️ 修复的判据是「**要么有正文，要么有工具调用**」，
+ * 而不是简单地把校验去掉 —— 两者都空的消息确实没有信息量，该拒。
+ */
+test('🔴 空正文 + 工具调用必须能保存（工具轮次消息）', async () => {
+  const { env, key } = await setup()
+  const created = await handleChatApi(
+    req('/chat/api/conversations', { method: 'POST', key, body: { model: 'm' } }),
+    env, '/chat/api/conversations',
+  )
+  const id = ((await readJson(created)).conversation as Record<string, unknown>).id as string
+
+  const res = await handleChatApi(
+    req(`/chat/api/conversations/${id}/messages`, {
+      method: 'POST', key,
+      body: {
+        role: 'assistant',
+        content: '',
+        clientToken: 'tok-toolround1',
+        toolCalls: [{ id: 'call_1', name: 'calculate', arguments: '{"expression":"1+1"}' }],
+        toolResults: [{
+          id: 'call_1', name: 'calculate', arguments: '{"expression":"1+1"}',
+          content: '{"result":2}', ok: true,
+        }],
+      },
+    }),
+    env, `/chat/api/conversations/${id}/messages`,
+  )
+  assert.equal(res?.status, 201, `空正文 + 工具调用必须能落库，实际 ${res?.status}`)
+  const saved = (await readJson(res)).message as Record<string, unknown>
+  assert.equal(saved.content, '', '正文应是空串')
+  assert.equal((saved.toolCalls as unknown[]).length, 1, '工具调用必须存下')
+  assert.equal((saved.toolResults as unknown[]).length, 1, '工具结果必须存下')
+
+  // ⚠️ 读回来也必须在（这才是「刷新后仍在」的真正保证）
+  const listed = await handleChatApi(
+    req(`/chat/api/conversations/${id}/messages`, { key }), env, `/chat/api/conversations/${id}/messages`,
+  )
+  const messages = (await readJson(listed)).messages as Array<Record<string, unknown>>
+  const toolMsg = messages.find((m) => Array.isArray(m.toolCalls) && (m.toolCalls as unknown[]).length > 0)
+  assert.notEqual(toolMsg, undefined, '读回来的消息里没有工具调用')
+  assert.equal((toolMsg?.toolResults as unknown[]).length, 1, '读回来的工具结果丢了')
+
+  for (const holder of env.__stores.values()) holder.db.close()
+})
+
+test('⚠️ 正文与工具都为空的消息仍然要拒绝', async () => {
+  const { env, key } = await setup()
+  const created = await handleChatApi(
+    req('/chat/api/conversations', { method: 'POST', key, body: { model: 'm' } }),
+    env, '/chat/api/conversations',
+  )
+  const id = ((await readJson(created)).conversation as Record<string, unknown>).id as string
+  const res = await handleChatApi(
+    req(`/chat/api/conversations/${id}/messages`, {
+      method: 'POST', key, body: { role: 'assistant', content: '' },
+    }),
+    env, `/chat/api/conversations/${id}/messages`,
+  )
+  assert.equal(res?.status, 400, '既没正文也没工具的消息没有信息量，必须拒绝')
+  for (const holder of env.__stores.values()) holder.db.close()
 })
 
 test('请求体不是 JSON 对象必须 400', async () => {
