@@ -29,6 +29,20 @@ let cachedCatalog = null
 /**
  * 取工具定义。
  *
+ * ## 🔴 失败必须重试、且**不能把失败缓存下来**（真实缺陷，2026-12-11）
+ *
+ * 第一版只在进入应用时取一次，失败就返回空数组，而 `cachedDefinitions`
+ * 被置成 `[]`（非 `null`）⇒ **整个会话的工具能力被永久关掉**。
+ *
+ * 症状极具迷惑性：界面看起来完全正常（「工具 ×0」），但模型收到不带
+ * `tools` 的请求，只会说「我没有可用的工具」—— 用户以为是模型不支持。
+ *
+ * 在网络抖动时尤其容易触发：实测该端点偶发 5–10 s 或直接超时。
+ *
+ * ⇒ 两条纪律：
+ * 1. **只有成功才缓存**（失败保持 `null`，下次调用会重取）；
+ * 2. **带超时 + 重试**，避免一次抖动就把功能废掉一整场会话。
+ *
  * @param {(path: string, init?: object) => Promise<{ok: boolean, status: number, body: unknown}>} api
  *   调用方注入的请求函数（它负责带密钥；**本模块不碰密钥**）
  */
@@ -36,15 +50,29 @@ export async function loadToolDefinitions(api) {
   if (cachedDefinitions !== null) {
     return { definitions: cachedDefinitions, catalog: cachedCatalog ?? [] }
   }
-  const res = await api('/chat/api/tools')
-  if (!res.ok || res.body === null || typeof res.body !== 'object') {
-    // 加载失败不抛错：聊天照常可用，只是不带工具
-    return { definitions: [], catalog: [] }
+
+  // 重试 3 次：网络类失败通常是瞬时的，第 2/3 次往往就成功
+  const ATTEMPTS = 3
+  for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
+    const res = await api('/chat/api/tools')
+    const body = res.body
+    const definitions = body !== null && typeof body === 'object' && Array.isArray(body.definitions)
+      ? body.definitions
+      : []
+    if (res.ok && definitions.length > 0) {
+      cachedDefinitions = definitions
+      cachedCatalog = Array.isArray(body.tools) ? body.tools : []
+      return { definitions: cachedDefinitions, catalog: cachedCatalog }
+    }
+    // ⚠️ 401/403 是**权限问题**，重试没有意义 —— 直接放弃（但不缓存）
+    if (res.status === 401 || res.status === 403) break
+    if (attempt < ATTEMPTS) {
+      // 指数退避：0 抖动 → 直接短等，用户体验上无感
+      await new Promise((resolve) => setTimeout(resolve, attempt * 400))
+    }
   }
-  const body = res.body
-  cachedDefinitions = Array.isArray(body.definitions) ? body.definitions : []
-  cachedCatalog = Array.isArray(body.tools) ? body.tools : []
-  return { definitions: cachedDefinitions, catalog: cachedCatalog }
+  // ⚠️ 失败**不写缓存**：下次（例如发送消息前）还会重试
+  return { definitions: [], catalog: [] }
 }
 
 /** 丢掉缓存（换密钥/重连时调用）。 */

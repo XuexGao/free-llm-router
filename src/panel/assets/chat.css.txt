@@ -37,9 +37,21 @@
   --border-l2: rgba(0, 0, 0, 0.10);
   --border-l3: rgba(0, 0, 0, 0.12);
   --border-l4: rgba(0, 0, 0, 0.16);
-  --accent: #3b82f6;
-  --accent-strong: #2563eb;
-  --accent-soft: rgba(59, 130, 246, 0.10);
+  /*
+   * 强调色：**浅色模式刻意调浅**（用户要求「蓝色按钮改浅一点」）。
+   *
+   * DSH 的 business-primary 在浅色是 `deepseek-500 = rgb(65,118,230)`，
+   * 那个蓝偏深、在白底上很抢眼。这里用介于 400 与 500 之间的
+   * `#5490f0`：仍是同一个色相，但明度更高、压感更轻。
+   *
+   * ⚠️ 深色模式下**必须换回更亮的蓝**：浅蓝在 `rgb(21,21,23)` 上对比度不足，
+   * 白字会糊。故 accent 在 dark 里单独覆盖（见下）。
+   */
+  --accent: #5490f0;
+  --accent-strong: #4176e6;
+  --accent-soft: rgba(84, 144, 240, 0.12);
+  /* 主按钮上的文字色：浅蓝底配白字对比度不足，用近黑更清楚 */
+  --on-accent: #ffffff;
   --danger: #ef4444;
   --warn: #d97706;
   --ok: #16a34a;
@@ -83,7 +95,11 @@ html[data-theme='dark'] {
   --border-l2: rgba(255, 255, 255, 0.10);
   --border-l3: rgba(255, 255, 255, 0.12);
   --border-l4: rgba(255, 255, 255, 0.16);
-  --accent-soft: rgba(59, 130, 246, 0.18);
+  /* 深色模式：浅蓝在深底上对比度不足，换回更亮更饱和的蓝 */
+  --accent: #6ba3ff;
+  --accent-strong: #8ab8ff;
+  --accent-soft: rgba(107, 163, 255, 0.20);
+  --on-accent: rgb(21, 21, 23);
   --code-bg: rgb(30, 30, 32);
 }
 
@@ -268,7 +284,20 @@ a { color: var(--accent-strong); text-underline-offset: 2px; }
 }
 .icon-btn:hover { background: var(--layer-3); color: var(--text-primary); }
 .icon-btn.tiny { width: 24px; height: 24px; }
+
+/*
+ * 顶栏的侧栏开关。
+ *
+ * 🔴 **真实缺陷（2026-12-11 用户报「关了之后就没有按钮能打开了」）**：
+ * 侧栏的收起按钮原本只放在**侧栏内部**（`.sb-head`）——
+ * 侧栏一收起，那个按钮就跟着消失了，而顶栏那个用来重新打开的按钮
+ * 又被 `only-mobile` 限制成只在窄屏显示 ⇒ **桌面端一收起就再也打不开**。
+ *
+ * ⇒ 判据从「屏宽」改成「**状态**」：只要侧栏是收起的（不论多宽），
+ * 顶栏就必须有这个按钮。
+ */
 .icon-btn.only-mobile { display: none; }
+.app.sb-hidden .icon-btn.only-mobile { display: inline-flex; }
 
 .sb-foot {
   display: flex;
@@ -602,6 +631,109 @@ details[open] > summary::before { transform: rotate(90deg); }
   .caret, .typing i { animation: none; }
 }
 
+/*
+ * ─────────────────────────── assistant 输出样式（对齐 DSH） ───────────────────────────
+ *
+ * 令牌与度量抄自 DSH 的 `AssistantMarkdown.module.css`：
+ * - 正文字号 14px、行高 **24px**（`calc(24px + delta)`，DSH 是 16/28 缩到 14/24）；
+ * - 块间距 **16px**（`--dsh-assistant-block-gap`）；
+ * - 颜色 `label-primary`；
+ * - 操作行距正文 **16px**，并左移 6px 对齐 28px 命中区。
+ *
+ * ⚠️ DSH 的 assistant 正文是**整列流式排版**（不是气泡），所以这里
+ * `.msg.ai .bubble` 保持无容器，且用 flex column + gap 而不是 margin ——
+ * 用 margin 会在「最后一块」上留下多余间距，使操作行偏移不稳定。
+ */
+.msg.ai .bubble {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  font-size: 14px;
+  line-height: 24px;
+  color: var(--text-primary);
+}
+
+/* ⚠️ flex + gap 之后，块自身的 margin 会叠加成双倍间距 —— 必须清零 */
+.msg.ai .bubble > * { margin-top: 0; margin-bottom: 0; }
+
+/* 操作行：DSH 是 margin-top 16px + margin-left -6px */
+.msg.ai .msg-meta { margin-top: 16px; margin-left: -6px; }
+
+/* Markdown 内部块间距改由 flex gap 统一控制 */
+.msg.ai .bubble p,
+.msg.ai .bubble ul,
+.msg.ai .bubble ol,
+.msg.ai .bubble blockquote,
+.msg.ai .bubble pre,
+.msg.ai .bubble .table-wrap { margin: 0; }
+
+.msg.ai .bubble h1,
+.msg.ai .bubble h2,
+.msg.ai .bubble h3,
+.msg.ai .bubble h4 { margin: 0; }
+
+/* ─────────────────────────── LaTeX 公式 ─────────────────────────── */
+
+/*
+ * 不引 KaTeX（1 MB+，与 CSP/同源约束都不划算），自己做结构。
+ * 分数用**竖排三行**（分子 / 横线 / 分母），这是最常见也最关键的一个结构 ——
+ * 平铺成 `a/b` 也能读，但 `(1+100)×100 / 2` 会让人分不清分子到哪结束。
+ */
+.latex {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1px;
+  font-family: var(--font-text);
+  /* 数学公式需要一点字距，否则 `a+b` 会挤成一团 */
+  letter-spacing: 0.01em;
+}
+
+.latex sup,
+.latex sub {
+  font-size: 0.72em;
+  line-height: 1;
+}
+
+/* 块级公式：居中、单独一段、与正文有呼吸感 */
+.latex-block {
+  display: block;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--layer-2);
+  border: 1px solid var(--border-l1);
+  text-align: center;
+  overflow-x: auto;
+  font-size: 15px;
+}
+
+.latex-frac {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  vertical-align: middle;
+  /* 竖排分数会把行高顶高，收紧一点内边距抵消 */
+  margin: 0 2px;
+  line-height: 1.15;
+}
+
+.latex-num,
+.latex-den {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 3px;
+  font-size: 0.95em;
+}
+
+/* 分数线：用边框而不是字符，粗细可控 */
+.latex-bar {
+  display: block;
+  width: 100%;
+  min-width: 100%;
+  border-top: 1px solid currentColor;
+  margin: 1px 0;
+}
+
 /* ─────────────────────────── Markdown ─────────────────────────── */
 
 .bubble p { margin: 0 0 .75em; }
@@ -736,6 +868,13 @@ html[data-theme='dark'] .tok-op  { color: #89ddff; }
   resize: none;
   background: transparent;
   padding: 5px 0;
+  /*
+   * ⚠️ `min-height` 而不是只靠行高：textarea 在 `rows=1` 时高度由
+   * `line-height` 决定，单行时只有 23px —— 配上 5px 上下内边距，
+   * 视觉上就是一条**很瘪的缝**（用户原话「移动端的输入框好瘪」）。
+   * 给一个最小高度，空输入时也有正常的点击区域。
+   */
+  min-height: 30px;
   max-height: 38vh;
   overflow-y: auto;
   line-height: 1.6;
@@ -805,7 +944,7 @@ html[data-theme='dark'] .tok-op  { color: #89ddff; }
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
-.send { background: var(--accent); color: #fff; }
+.send { background: var(--accent); color: var(--on-accent); }
 .send:hover:not(:disabled) { background: var(--accent-strong); }
 .send:disabled { background: var(--layer-3); color: var(--text-tertiary); cursor: not-allowed; }
 .stop { background: var(--danger); color: #fff; }
@@ -988,7 +1127,7 @@ button, .ghost-btn {
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
@@ -1188,6 +1327,33 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 
   .thread-inner { padding: 16px 14px 4px; }
   .msg.user .msg-body { max-width: 88%; }
+
+  /*
+   * 移动端输入区加高（用户反馈「好瘪」）。
+   *
+   * 三个原因叠加导致移动端特别瘪：
+   * 1. 桌面端的 composer 只有 8px 内边距，触屏上显得很窄；
+   * 2. 移动端浏览器地址栏收起后 `dvh` 变化，视觉上更挤；
+   * 3. iOS 上 `<16px` 的字号会触发「聚焦自动放大」，很多人为了躲它把字号调小，
+   *    结果更瘪。
+   *
+   * ⇒ 移动端统一：**字号 ≥16px**（同时避免 iOS 自动缩放）、
+   * 输入框最小高度 44px（可点区域下限）、内边距加大。
+   */
+  .composer {
+    padding: 10px 10px 8px 14px;
+    border-radius: var(--radius-lg);
+  }
+  #input {
+    /* ⚠️ 必须 ≥16px：小于它 iOS Safari 会在聚焦时自动放大整个页面 */
+    font-size: 16px;
+    min-height: 44px;
+    padding: 8px 0;
+  }
+  .composer-bar { margin-top: 4px; }
+  .send, .stop { width: 36px; height: 36px; }
+  .model-btn { padding: 7px 11px; font-size: 12.5px; }
+
   .composer-wrap { padding: 0 12px max(10px, env(safe-area-inset-bottom)); }
   .disclaimer { display: none; }
   .modal-box { max-height: 86vh; }

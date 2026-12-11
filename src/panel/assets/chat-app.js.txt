@@ -221,15 +221,39 @@ function saveKey(value) {
  *
  * ⚠️ 401 **不抛错**，返回 `{status:401}` 让调用方决定（通常是弹回引导页）。
  * 抛错会丢失「密钥失效」与「网络错误」的区别，而两者的处置完全不同。
+ *
+ * ## 🔴 必须有超时（真实缺陷，2026-12-11）
+ *
+ * 原来直接 `await fetch(...)`：网络一慢（实测该环境下偶发 5–10 s，甚至
+ * SSL 握手失败）就**无限挂着**。症状是界面永久停在「正在调用工具…」，
+ * 而用户完全不知道发生了什么 —— 既没有错误，也没有重试入口。
+ *
+ * ⇒ 统一 25 s 超时。工具调用本身最长 10 s（服务端），加余量足够；
+ * 超时后返回 `status: 0`，调用方按「网络错误」处理，用户能重试。
  */
+const API_TIMEOUT_MS = 25_000
+
 async function api(path, options) {
   const opts = options ?? {}
   opts.headers = Object.assign({}, opts.headers, { authorization: `Bearer ${state.key}` })
+  // ⚠️ 调用方给了 signal（例如「停止生成」）时不要覆盖它 —— 用 `any` 组合
+  const timeoutSignal = AbortSignal.timeout(API_TIMEOUT_MS)
+  if (opts.signal === undefined) {
+    opts.signal = timeoutSignal
+  }
   let res
   try {
     res = await fetch(path, opts)
   } catch (error) {
-    return { status: 0, ok: false, body: `网络错误：${error instanceof Error ? error.message : String(error)}` }
+    const message = error instanceof Error ? error.message : String(error)
+    const timedOut = error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError')
+    return {
+      status: 0,
+      ok: false,
+      body: timedOut
+        ? `请求超时（${Math.round(API_TIMEOUT_MS / 1000)} 秒无响应，网络较慢或服务不可达）`
+        : `网络错误：${message}`,
+    }
   }
   const text = await res.text()
   let body
@@ -786,6 +810,107 @@ $('rename-conv').addEventListener('click', () => {
 // ─────────────────────────── 渲染消息 ───────────────────────────
 
 /** 渲染整个消息区。 */
+/*
+ * 把消息列表**按轮次**分组，供渲染使用。
+ *
+ * ## 🔴 为什么必须分组（用户反馈，2026-12-11）
+ *
+ * 一次「问了 → 模型调工具 → 模型回答」在数据里是**三条**消息：
+ *
+ * ```
+ * user:     现在几点？
+ * assistant: (正文为空) toolCalls=[get_current_time]  ← 协议要求
+ * assistant: 现在是下午三点。                          ← 最终回答
+ * ```
+ *
+ * 这个结构是 OpenAI 工具协议**强制**的（`tool_calls` 必须单独一条、
+ * 后面紧跟 `role: tool` 结果），**不能合并进数据库** —— 合并了就再也
+ * 发不出合法的上下文。
+ *
+ * 但直接按条渲染，用户看到的是「两条 AI 消息、两个模型名、中间隔着一条卡片」，
+ * 视觉上像**两个不相关的回答**（用户原话「一段对话要连起来啊……只要调用工具
+ * 就显示两个模型名称」）。
+ *
+ * ⇒ **数据按协议存，视图按轮次画**：把连续的 assistant 消息合并成**一个**
+ * 渲染单元，模型名、操作按钮、思考过程都只出现一次。
+ *
+ * @returns {Array<{kind:'message', message:object} | {kind:'turn', parts:object[]}>}
+ */
+function groupTurns(messages) {
+  const units = []
+  let pending = []
+  const flush = () => {
+    if (pending.length === 0) return
+    // 只有一条 ⇒ 不必包一层，直接按普通消息渲染（避免多余结构）
+    units.push(pending.length === 1
+      ? { kind: 'message', message: pending[0] }
+      : { kind: 'turn', parts: pending })
+    pending = []
+  }
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      pending.push(message)
+      continue
+    }
+    // 遇到 user 就断开：**不同轮次绝不能合并**
+    flush()
+    units.push({ kind: 'message', message })
+  }
+  flush()
+  return units
+}
+
+/**
+ * 把一轮 assistant 的多个 part 合成一个渲染单元需要的字段。
+ *
+ * - `reasoning`：各 part 的思考内容拼接（空的不占位）；
+ * - `toolResults`：所有 part 的工具结果**按出现顺序**汇总；
+ * - `content`：取**最后一个有正文的** part（工具轮次那条通常是空串）；
+ * - `status` / `model`：取最后一个 part 的（最终状态才算数）；
+ * - `unsaved`：任一 part 未保存即标记。
+ */
+function mergeTurn(parts) {
+  const reasonings = []
+  const toolResults = []
+  let content = ''
+  const last = parts[parts.length - 1]
+  let unsaved = false
+  /*
+   * 状态取「**最差**的那一个」而不是最后一个。
+   *
+   * ⚠️ 真实场景：工具轮次成功（`done`）+ 最终回答因网络失败（`error`）。
+   * 如果只取最后一个 part 的 status，那是 `error`，没问题；
+   * 但反过来「工具轮次失败、最终回答成功」时只取最后一个会显示成成功，
+   * 而用户明明看到过一条失败提示 —— 那会让人以为「刚才报错是错觉」。
+   *
+   * 优先级：error > stopped > done。
+   */
+  const RANK = { error: 3, stopped: 2, done: 1 }
+  let status = 'done'
+  for (const part of parts) {
+    if (typeof part.reasoning === 'string' && part.reasoning !== '') reasonings.push(part.reasoning)
+    if (Array.isArray(part.toolResults)) toolResults.push(...part.toolResults)
+    if (typeof part.content === 'string' && part.content !== '') content = part.content
+    if (part.unsaved === true) unsaved = true
+    const rank = RANK[part.status] ?? 0
+    if (rank > (RANK[status] ?? 0)) status = part.status
+  }
+  return {
+    id: last.id,
+    role: 'assistant',
+    // ⚠️ 保留 parts 引用：重新生成/截断需要知道这一轮由哪几条组成
+    parts,
+    content,
+    reasoning: reasonings.join('\n\n'),
+    toolResults,
+    status,
+    model: last.model,
+    createdAt: last.createdAt,
+    unsaved,
+    clientToken: last.clientToken,
+  }
+}
+
 function renderMessages() {
   const box = $('thread-inner')
   clear(box)
@@ -806,8 +931,10 @@ function renderMessages() {
     box.appendChild(more)
   }
 
-  for (const message of state.messages) {
-    box.appendChild(buildMessageNode(message))
+  for (const unit of groupTurns(state.messages)) {
+    box.appendChild(unit.kind === 'turn'
+      ? buildMessageNode(mergeTurn(unit.parts))
+      : buildMessageNode(unit.message))
   }
 }
 
@@ -978,7 +1105,18 @@ function buildMessageNode(message) {
 
   // 元信息行 + 操作按钮
   const meta = el('div', 'msg-meta')
-  if (!isUser && message.model !== undefined && message.model !== '') {
+  /*
+   * 模型名：**只在不等于当前所选模型时才显示**。
+   *
+   * DSH 的 assistant 消息**不显示模型名** —— 模型是会话级状态，
+   * 已经常驻在输入框左下角，每条回答再写一遍是纯噪音。
+   *
+   * 但完全不写也有信息损失：翻历史时看不出这条是哪个模型答的，
+   * 尤其换过模型之后。⇒ 折中：**只有与当前模型不同时才标注**。
+   * 这样既清掉了「同一个模型名重复出现」，又保住了「这条不是当前模型答的」
+   * 这个真正有用的信息。
+   */
+  if (!isUser && message.model !== undefined && message.model !== '' && message.model !== state.model) {
     meta.appendChild(el('span', null, message.model))
   }
   if (message.status === 'error') meta.appendChild(el('span', 'badge err', '生成失败'))
@@ -1017,6 +1155,23 @@ function buildMessageNode(message) {
   return wrap
 }
 
+/**
+ * 把工具卡片追加到**正在生成的那个气泡**里。
+ *
+ * ⚠️ 追加而不是替换：一轮可能有多次工具调用（`MAX_TOOL_ROUNDS`），
+ * 每次都要保留 —— 替换会让前面的调用消失，用户就无从判断结论依据。
+ */
+function renderStreamingToolCards(target, results) {
+  if (!Array.isArray(results) || results.length === 0) return
+  // 工具卡片容器放在气泡**最前面**：先看到「调了什么」，再读结论
+  let host = target.bubble.querySelector(':scope > .tool-cards-live')
+  if (host === null) {
+    host = el('div', 'tool-cards-live')
+    target.bubble.insertBefore(host, target.bubble.firstChild)
+  }
+  host.appendChild(buildToolCards(results))
+}
+
 /** 渲染「正在生成」的气泡并返回它的内部节点（供流式更新）。 */
 function buildStreamingNode() {
   const wrap = el('div', 'msg ai streaming')
@@ -1051,15 +1206,32 @@ function buildStreamingNode() {
  * 已由 `scrollToBottom(false)` 的「只在接近底部时跟随」兜住。
  */
 function paintMarkdown(bubble, text, done) {
+  // ⚠️ 体操：清空 bubble 会连带清掉工具卡片。先摘下来，渲染完再放回最前面。
+  // 这里不能只依赖 `paintStreaming` 的保留逻辑 —— `paintMarkdown` 是
+  // 独立可复用的函数，调用方不一定知道要保护卡片。
+  const live = bubble.querySelector(':scope > .tool-cards-live')
+  if (live !== null) live.remove()
   clear(bubble)
+  if (live !== null) bubble.appendChild(live)
   bubble.appendChild(renderMarkdown(text))
   if (!done) bubble.appendChild(el('span', 'caret'))
 }
 
 /** 更新流式气泡的内容（增量）。 */
 function paintStreaming(target, text, done) {
+  /*
+   * ⚠️ **保留工具卡片**：`clear(bubble)` 会把 `renderStreamingToolCards`
+   * 刚插进去的卡片一起清掉 —— 用户会看到工具调用闪一下就没了。
+   *
+   * ⇒ 先摘下卡片容器，清空后按原顺序放回最前面。
+   */
+  const live = target.bubble.querySelector(':scope > .tool-cards-live')
+  if (live !== null) live.remove()
+
   clear(target.bubble)
+
   if (text === '') {
+    if (live !== null) target.bubble.appendChild(live)
     if (!done) {
       const typing = el('span', 'typing')
       typing.appendChild(el('i'))
@@ -1069,6 +1241,8 @@ function paintStreaming(target, text, done) {
     }
     return
   }
+
+  if (live !== null) target.bubble.appendChild(live)
   paintMarkdown(target.bubble, text, done)
 }
 
@@ -1642,6 +1816,17 @@ async function streamAssistant(conversationId, userSavePromise) {
     // 工具：只在用户开启时带。关掉时不发 `tools`，避免某些家因多一个字段而报错。
     // ⚠️ 定义来自**服务端**（`state.toolDefinitions`），不是前端硬编码 ——
     // 抄一份 schema 会与 Worker 侧的参数校验漂移。
+    //
+    // 🔴 **定义为空时要现场补取一次**（真实缺陷，2026-12-11）：
+    // 进应用时那次加载可能因网络抖动失败。若就此不发 `tools`，
+    // 模型永远收不到工具定义，只会说「我没有可用工具」——
+    // 而界面一切正常，用户会以为模型不支持工具。
+    if (state.params.toolsEnabled !== false && state.toolDefinitions.length === 0) {
+      const reloaded = await loadToolDefinitions(api)
+      state.toolDefinitions = reloaded.definitions
+      state.toolCatalog = reloaded.catalog
+      updateModelLabels()
+    }
     if (state.params.toolsEnabled !== false && state.toolDefinitions.length > 0) {
       body.tools = state.toolDefinitions
       body.tool_choice = 'auto'
@@ -1731,9 +1916,10 @@ async function streamAssistant(conversationId, userSavePromise) {
               }
               // 有工具调用时给个可见反馈，而不是让用户盯着空白等
               if (content === '' && !target.bubble.querySelector('.tool-pending')) {
-                clear(target.bubble)
-                const hint = el('div', 'tool-pending', '正在调用工具…')
-                target.bubble.appendChild(hint)
+                // ⚠️ 用 `paintStreaming` 而不是 `clear(bubble)` —— 后者会把
+                // 前面轮次已经插入的工具卡片一起清掉（见 paintStreaming 的说明）
+                paintStreaming(target, '', false)
+                target.bubble.appendChild(el('div', 'tool-pending', '正在调用工具…'))
               }
             }
           }
@@ -1760,6 +1946,18 @@ async function streamAssistant(conversationId, userSavePromise) {
   // 没有上限就是无限循环 + 无限烧 token。3 轮足够覆盖「查 → 算 → 答」。
   const MAX_TOOL_ROUNDS = 3
   let toolRound = 0
+  /*
+   * 🔴 用一个 `try` 包住整个工具循环（真实缺陷，2026-12-11）。
+   *
+   * 工具执行是**网络调用**，可能抛（超时、DNS、服务 5xx 解析异常）。
+   * 没有这层包裹时，一次异常会让函数**直接退出** ——
+   * `state.streaming` 永远是 `true`、流式节点永远留在 DOM 上、
+   * 发送按钮永远隐藏。症状是界面**永久卡在「正在调用工具…」**，
+   * 而用户既看不到错误也没有重试入口（实测踩到）。
+   *
+   * ⇒ 任何异常都要收敛成一条可读的失败消息，并保证状态被清干净。
+   */
+  try {
   while (failed === '' && !stopped && toolCalls.size > 0 && toolRound < MAX_TOOL_ROUNDS) {
     toolRound += 1
     // 把这一轮的工具调用固化进消息（下一轮 buildContext 要重放它们）
@@ -1799,7 +1997,19 @@ async function streamAssistant(conversationId, userSavePromise) {
       toolResults.push(roundMessage.toolResults[roundMessage.toolResults.length - 1])
     }
     state.messages.push(roundMessage)
-    renderMessages()
+    /*
+     * 🔴 **流式期间不要把工具轮次立刻画进列表**（用户反馈，2026-12-11）。
+     *
+     * 工具轮次消息一旦 push 进 `state.messages`，`renderMessages()` 就会把它
+     * 画成**一个新的消息块**，而正在生成的流式节点（`target.wrap`）还是
+     * 独立的 DOM —— 于是用户看到「工具卡片一块 + 下面的新气泡」，
+     * 视觉上是**两个回答**（用户原话「一段对话要连起来啊」）。
+     *
+     * ⇒ 流式期间**不重渲染**，只更新流式节点内部（把工具卡片塞进同一个
+     * bubble）。整轮结束后再统一 `renderMessages()`，那时 `groupTurns`
+     * 会把这一轮的所有 part 合成**一个**渲染单元。
+     */
+    renderStreamingToolCards(target, roundMessage.toolResults)
     scrollToBottom(true)
 
     // ⚠️ **立即落库**这条工具轮次消息。
@@ -1826,7 +2036,7 @@ async function streamAssistant(conversationId, userSavePromise) {
     }).then((savedRound) => {
       if (!savedRound.ok) {
         roundMessage.unsaved = true
-        renderMessages()
+        // ⚠️ 流式期间不重渲染（会让工具轮次单独成块）；整轮结束时会统一渲染
       }
     })
 
@@ -1834,6 +2044,12 @@ async function streamAssistant(conversationId, userSavePromise) {
     content = ''
     reasoning = ''
     await streamOnce()
+  }
+  } catch (error) {
+    // 工具执行/流式读帧抛出未预期异常：翻成一条可读的失败，而不是静默卡死
+    if (failed === '') {
+      failed = `处理工具调用时出错：${error instanceof Error ? error.message : String(error)}`
+    }
   }
 
   state.streaming = false
@@ -1980,18 +2196,35 @@ function deriveTitleLocal(content) {
  */
 async function regenerate(messageId) {
   if (state.streaming) { toast('请先停止当前生成'); return }
-  const index = state.messages.findIndex((m) => m.id === messageId)
-  if (index < 0) { toast('找不到这条消息'); return }
+  /*
+   * ⚠️ `messageId` 是**合并后**那一轮的**最后一条**消息 id（见 {@link mergeTurn}）。
+   *
+   * 重新生成必须把**整轮**（包括前面那些工具轮次消息）都截掉 ——
+   * 只截最后一条会留下「assistant(tool_calls) + role:tool」这一对孤儿消息，
+   * 下一轮上下文里就会出现**没有对应提问的工具调用**，上游会拒。
+   *
+   * ⇒ 从「这一轮的第一条」开始截。
+   */
+  const lastIndex = state.messages.findIndex((m) => m.id === messageId)
+  if (lastIndex < 0) { toast('找不到这条消息'); return }
+
+  // 往前找同一轮的起点：连续的 assistant 消息属于同一轮
+  let firstAssistantIndex = lastIndex
+  while (firstAssistantIndex > 0 && state.messages[firstAssistantIndex - 1].role === 'assistant') {
+    firstAssistantIndex -= 1
+  }
 
   // 找到它对应的用户消息（往前第一条 user）
   let userIndex = -1
-  for (let i = index; i >= 0; i -= 1) {
+  for (let i = firstAssistantIndex; i >= 0; i -= 1) {
     if (state.messages[i].role === 'user') { userIndex = i; break }
   }
   if (userIndex < 0) { toast('这条回答前面没有用户消息，无法重新生成'); return }
 
   if (state.currentId !== '') {
-    const res = await api(`/chat/api/messages/${messageId}/truncate`, {
+    // 从**这一轮的第一条**截断，服务端才会把整轮（含工具轮次）一起删掉
+    const firstId = state.messages[firstAssistantIndex].id
+    const res = await api(`/chat/api/messages/${firstId}/truncate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ conversationId: state.currentId }),

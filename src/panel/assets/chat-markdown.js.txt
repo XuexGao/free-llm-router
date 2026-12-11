@@ -142,9 +142,77 @@ function newInlinePattern() {
  * @param {string} text
  */
 function renderInline(parent, text) {
+  /*
+   * ⚠️ 先把**行内公式**切出去，再走 Markdown 解析。
+   *
+   * 为什么不能把公式塞进 INLINE_SOURCE 的那一个正则：
+   * 公式里会出现 `*`、`_`、`\` 等 Markdown 元字符（`x_i * y` 极常见），
+   * 混在同一个正则里会让「谁是公式、谁是强调」变成后悔莫及的判定。
+   *
+   * ⇒ 两段式：公式优先、其余照旧。切出来的片段用占位符中转，
+   * 因为 `renderInline` 是基于字符串 replace 的，DOM 节点无法直接参与。
+   */
+  const mathNodes = new Map()
+  let counter = 0
+  /*
+   * 公式的**四种**写法都要认（模型混着用，实测同一条回答里会同时出现）：
+   *
+   * | 写法 | 常见来源 |
+   * |---|---|
+   * | `\[ ... \]` | ChatGPT / 多数中文模型 |
+   * | `$$ ... $$` | LaTeX / MathJax 习惯 |
+   * | `$ ... $` | 行内标准写法 |
+   * | `\( ... \)` | LaTeX 行内写法 |
+   *
+   * ⚠️ **顺序有意义**：`$$…$$` 必须排在 `$…$` 前面，否则 `$$x$$` 会被
+   * 当成「两个空的行内公式 + 中间一段文本」，渲染出一堆空节点。
+   *
+   * ⚠️ 四种写法都可能**出现在行中间**（`块级 \[ x \] 收尾`），
+   * 所以不能只靠块级解析的「行首」判据 —— 那会漏掉一半的真实输入。
+   */
+  const withPlaceholders = String(text ?? '').replace(
+    /(\$\$[\s\S]{1,400}?\$\$|\\\[[\s\S]{1,400}?\\\]|\$[^$\n]{1,200}\$|\\\([^\n]{1,300}?\\\))/g,
+    (whole) => {
+      /*
+       * ⚠️ **剥离定界符要按长度**，不能统一 `slice(2, -2)`：
+       * `$x$` 只有 1 个字符的定界符，`slice(2,-2)` 会把它整段切没；
+       * 反过来 `$$x$$` 用 `slice(1,-1)` 会留下 `$x$`。
+       *
+       * 之前的 bug 正是这个：`块级 \[ ... \]` 能过是因为它恰好是 2 字符定界符，
+       * 而行内 `$...$` 被切残，导致后面的上标解析在垃圾输入上误匹配。
+       */
+      let source
+      if (whole.startsWith('$$')) source = whole.slice(2, -2)
+      else if (whole.startsWith('\\[')) source = whole.slice(2, -2)
+      else if (whole.startsWith('\\(')) source = whole.slice(2, -2)
+      else source = whole.slice(1, -1)
+
+      const placeholder = `\u0001M${counter}\u0001`
+      mathNodes.set(placeholder, renderLatex(source))
+      counter += 1
+      return placeholder
+    },
+  )
+
   const pattern = newInlinePattern()
   let last = 0
-  let match = pattern.exec(text)
+  let match = pattern.exec(withPlaceholders)
+  const flushText = (chunk) => {
+    if (chunk === '') return
+    // 占位符还原：一段纯文本里可能夹着多个公式
+    const parts = chunk.split(/(\u0001M\d+\u0001)/)
+    for (const part of parts) {
+      if (part === '') continue
+      const node = mathNodes.get(part)
+      /*
+       * ⚠️ 直接用节点本身，**不要 `cloneNode`**：
+       * - 每个占位符在本次 `renderInline` 里只会被消费一次（切分是互斥的）；
+       * - `cloneNode` 在最小 DOM 桩里不存在，会让测试炸在一个与逻辑无关的地方。
+       */
+      if (node !== undefined) parent.appendChild(node)
+      else parent.appendChild(document.createTextNode(part))
+    }
+  }
   while (match !== null) {
     // ⚠️ **零宽匹配必须手动推进**，否则 `lastIndex` 不前进 ⇒ 死循环。
     // 本表达式理论上不会匹配空串，但递归 + 用户输入是不可信组合，
@@ -156,7 +224,7 @@ function renderInline(parent, text) {
     }
 
     if (match.index > last) {
-      parent.appendChild(document.createTextNode(text.slice(last, match.index)))
+      flushText(withPlaceholders.slice(last, match.index))
     }
 
     // ⚠️ 用 `groups`（命名分组）而不是位置解构 —— 见 INLINE_SOURCE 的说明。
@@ -216,9 +284,13 @@ function renderInline(parent, text) {
     }
 
     last = match.index + full.length
-    match = pattern.exec(text)
+    /*
+     * ⚠️ 必须用 `withPlaceholders` 推进 —— 用 `text` 会**错位**：
+     * 占位符比原公式短/长，两个串的下标不可互换。
+     */
+    match = pattern.exec(withPlaceholders)
   }
-  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)))
+  if (last < withPlaceholders.length) flushText(withPlaceholders.slice(last))
 }
 
 // ─────────────────────────── 块级解析 ───────────────────────────
@@ -268,6 +340,198 @@ function buildCodeBlock(code, lang) {
  * @param {string} text
  * @returns {DocumentFragment}
  */
+/**
+ * 极简 LaTeX 渲染（**不引入 KaTeX**）。
+ *
+ * ## 为什么不用 KaTeX
+ *
+ * KaTeX 的包体（含字体）约 1 MB 以上，而本项目的 CSP 严格要求
+ * `default-src 'none'`、所有资源同源 —— 塞进来会让 `/chat` 的首屏
+ * 体积翻几倍，只为渲染偶尔出现的公式。
+ *
+ * ## 支持什么
+ *
+ * 只把**最常见的数学写法**翻成可读的文本 + HTML：
+ * `\frac{a}{b}` → 分数（用上下排版本）、`x^{2}` → 上标、
+ * `x_{i}` → 下标、`\times`/`\cdot`/`\div`/`\pm` 等符号、
+ * `\sqrt{}` → √、希腊字母。
+ *
+ * ⚠️ 其余命令**原样保留**（不报错、不丢内容）：模型给的公式千奇百怪，
+ * 与其让用户看到一片空白，不如让他看到原文 —— 那至少还能读懂。
+ *
+ * ⚠️ 全程用 `textContent` / DOM API，**没有 innerHTML**：
+ * 公式内容来自模型，属于不可信输入。
+ */
+const LATEX_SYMBOLS = [
+  ['\\\\times', '×'], ['\\\\cdot', '·'], ['\\\\div', '÷'], ['\\\\pm', '±'],
+  ['\\\\mp', '∓'], ['\\\\leq', '≤'], ['\\\\geq', '≥'], ['\\\\neq', '≠'],
+  ['\\\\approx', '≈'], ['\\\\equiv', '≡'], ['\\\\infty', '∞'],
+  ['\\\\alpha', 'α'], ['\\\\beta', 'β'], ['\\\\gamma', 'γ'], ['\\\\delta', 'δ'],
+  ['\\\\epsilon', 'ε'], ['\\\\zeta', 'ζ'], ['\\\\eta', 'η'], ['\\\\theta', 'θ'],
+  ['\\\\lambda', 'λ'], ['\\\\mu', 'μ'], ['\\\\pi', 'π'], ['\\\\rho', 'ρ'],
+  ['\\\\sigma', 'σ'], ['\\\\tau', 'τ'], ['\\\\phi', 'φ'], ['\\\\omega', 'ω'],
+  ['\\\\Delta', 'Δ'], ['\\\\Omega', 'Ω'], ['\\\\Sigma', 'Σ'], ['\\\\Pi', 'Π'],
+  ['\\\\sum', '∑'], ['\\\\prod', '∏'], ['\\\\int', '∫'],
+  ['\\\\rightarrow', '→'], ['\\\\Rightarrow', '⇒'], ['\\\\leftarrow', '←'],
+  ['\\\\in', '∈'], ['\\\\subset', '⊂'], ['\\\\cup', '∪'], ['\\\\cap', '∩'],
+  ['\\\\forall', '∀'], ['\\\\exists', '∃'], ['\\\\nabla', '∇'],
+]
+
+/** 把一段 LaTeX 源码转成节点（分数/上下标用 DOM 结构，其余转文本）。 */
+function renderLatex(source) {
+  const wrap = el('span', 'latex')
+  let rest = String(source ?? '').trim()
+
+  /*
+   * ## 分两步：先切结构（分数/根号），再处理符号
+   *
+   * ⚠️ 分数**必须**先切出来并换成占位符，因为它要做成竖排 DOM；
+   * 而符号替换是纯文本操作，先做会破坏 `\frac` 的边界判断。
+   *
+   * ⚠️ 不能用 `dataset` 挂计数器（第一版就是）：`cleanup()` 会遍历并清掉
+   * 花括号，顺带把 `data-*` 里塞的东西也搅乱，且 `dataset` 在最小 DOM 桩里
+   * 并不总是存在。用**闭包变量 + 局部数组**最稳。
+   */
+  const fractions = []
+  const FRACTION = /\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/
+  let guard = 0
+  while (FRACTION.test(rest) && guard < 30) {
+    guard += 1
+    const match = FRACTION.exec(rest)
+    if (match === null) break
+    const [whole, numerator, denominator] = match
+    const node = el('span', 'latex-frac')
+    /*
+     * ⚠️ 分子/分母**也要跑一遍符号替换**。
+     *
+     * 真实的 bug（2026-12-11 自测发现）：顶层先做符号替换对分数**无效** ——
+     * `\times` 在 `\frac{…}{…}` 的捕获组里，一旦整段被换成占位符，
+     * 里面的符号就再也轮不到替换，用户看到的是 `(1+100)\times100`。
+     * 实测就是这么漏掉的（块级公式里 `\times` 原样残留）。
+     *
+     * ⇒ 用 `renderLatex` 递归处理分子分母：它们本身可能就是
+     * `\frac` 嵌套或带上下标（`a^{2}`），复用同一个函数最省事也最一致。
+     */
+    node.appendChild(el('span', 'latex-num'))
+    node.lastElementChild.appendChild(renderLatex(String(numerator)))
+    node.appendChild(el('span', 'latex-bar'))
+    node.appendChild(el('span', 'latex-den'))
+    node.lastElementChild.appendChild(renderLatex(String(denominator)))
+    const placeholder = `\u0002${fractions.length}\u0002`
+    fractions.push(node)
+    rest = rest.replace(whole, placeholder)
+  }
+
+  /*
+   * 符号替换（此时 `\frac` 已被换成占位符，不会被误伤）。
+   *
+   * ⚠️ 必须在**去花括号之前**做：`{a}\times{b}` 里 `\times` 紧贴 `}`，
+   * 若先把花括号删掉，`\times` 会与相邻字符粘连，边界条件就变了。
+   *
+   * ⚠️ 用 `\\` + 名字 + **非字母**边界，而不是裸的字符串替换：
+   * `\in` 是 `\infty` 的前缀（`\infty` 先替换才能正确），
+   * 而 `\pm` 与 `\pmod` 同理 —— 顺序 + 边界缺一个就会替换错。
+   */
+  const sorted = [...LATEX_SYMBOLS].sort((a, b) => b[0].length - a[0].length)
+  for (const [pattern, replacement] of sorted) {
+    rest = rest.replace(new RegExp(`${pattern}(?![A-Za-z])`, 'g'), replacement)
+  }
+  rest = rest.replace(/\\left|\\right|\\,|\\;|\\:|\\!/g, '')
+  /*
+   * 空白命令：`\quad` / `\qquad` 是**排版空白**，不是符号。
+   * 不处理的话会原样留在页面上（`\qquad`），因为模型很爱用它分隔条件。
+   * ⚠️ 顺序：`\qquad` 必须在 `\quad` 之前替换，否则 `\qquad` 会被切成
+   * 「`\q` + `uad`」这种残渣。
+   */
+  rest = rest.replace(/\\qquad/g, '　　')
+  rest = rest.replace(/\\quad/g, '　')
+  /*
+   * `\boxed{...}` / `\cdots` / `\ldots` —— 都是「内容外面套一层装饰」，
+   * 直接保留内容即可（不渲染盒子边框：在聊天里那层框只会增加噪音）。
+   */
+  rest = rest.replace(/\\boxed\s*\{([^{}]*)\}/g, '$1')
+  rest = rest.replace(/\\cdots|\\ldots|\\dots/g, '…')
+  rest = rest.replace(/\\text\s*\{([^{}]*)\}/g, '$1')
+  rest = rest.replace(/\\mathrm\s*\{([^{}]*)\}/g, '$1')
+  rest = rest.replace(/\\operatorname\s*\{([^{}]*)\}/g, '$1')
+  rest = rest.replace(/\\sqrt\s*\{([^{}]*)\}/g, '√($1)')
+  // 收尾：去掉残余花括号与多余空白
+  rest = rest.replace(/[{}]/g, '').replace(/[ \t]+/g, ' ').trim()
+
+  /*
+   * 上下标：按 `^` / `_` 切分。
+   * ⚠️ 用 `\^` 与 `_` 后面**必须**紧跟内容，否则 `2^` 这种残尾会切出一个
+   * 空 `<sup>`（渲染成一行空白上标）。
+   */
+  const pieces = rest.split(/(\^[A-Za-z0-9.+\-]+|_[A-Za-z0-9.+\-]+)/)
+  for (const piece of pieces) {
+    if (piece === '') continue
+    if (piece.startsWith('^') && piece.length > 1) {
+      wrap.appendChild(el('sup', null, piece.slice(1)))
+      continue
+    }
+    if (piece.startsWith('_') && piece.length > 1) {
+      wrap.appendChild(el('sub', null, piece.slice(1)))
+      continue
+    }
+    // 占位符还原（一段文本里可能夹多个分数）
+    const parts = piece.split(/(\u0002\d+\u0002)/)
+    for (const part of parts) {
+      if (part === '') continue
+      const index = /^\u0002(\d+)\u0002$/.exec(part)
+      if (index !== null) {
+        const node = fractions[Number(index[1])]
+        if (node !== undefined) wrap.appendChild(node)
+        continue
+      }
+      wrap.appendChild(document.createTextNode(part))
+    }
+  }
+  return wrap
+}
+
+/**
+ * 匹配块级公式的开头（`\[` 或 `$$`）。
+ *
+ * ⚠️ 不能用 `^\s*(?:\\\[|\$\$)\s*(.*)$` 这种「一次吃掉整行」的写法：
+ * 单行形态 `\[ x \]` 里，`.*` 会把闭合符也吞进去，而随后的
+ * 「是否已闭合」判断又去看 `body[0]` 的**结尾** —— 由于 `.*` 是贪心的，
+ * 那句判断依赖了正确的截取顺序，很容易写成「永远判不闭合」。
+ * 这里改成**显式找闭合符**，单行/多行两条路径都直白。
+ */
+const DISPLAY_MATH_OPEN = /^\s*(\\\[|\$\$)([\s\S]*)$/
+const DISPLAY_MATH_CLOSE = /(\\\]|\$\$)\s*$/
+
+/** 尝试从第 `i` 行起读取一段块级公式；不是公式则返回 `undefined`。 */
+function readDisplayMath(lines, i) {
+  const first = lines[i] ?? ''
+  const open = DISPLAY_MATH_OPEN.exec(first)
+  if (open === null) return undefined
+  const opener = open[1]
+  const closer = opener === '\\[' ? '\\]' : '$$'
+  const rest = open[2] ?? ''
+
+  // 单行闭合：`\[ x \]` —— 同一行里既有开也有闭
+  const inlineClose = new RegExp(`(?:\\\\\\]|\\$\\$)\\s*$`).exec(rest)
+  if (inlineClose !== null) {
+    return { source: rest.slice(0, rest.length - inlineClose[0].length).trim(), next: i + 1 }
+  }
+
+  // 多行：一直读到出现闭合符的那一行
+  const body = [rest]
+  for (let j = i + 1; j < lines.length; j += 1) {
+    const candidate = lines[j] ?? ''
+    const close = new RegExp(`(?:\\\\\\]|\\$\\$)\\s*$`).exec(candidate)
+    if (close !== null) {
+      body.push(candidate.slice(0, candidate.length - close[0].length))
+      return { source: body.join('\n').trim(), next: j + 1 }
+    }
+    body.push(candidate)
+  }
+  // 没找到闭合符：**原样交回给段落**（否则整段内容会被当成公式吞掉）
+  return undefined
+}
+
 export function renderMarkdown(text) {
   const fragment = document.createDocumentFragment()
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
@@ -354,6 +618,20 @@ export function renderMarkdown(text) {
       table.appendChild(tbody)
       wrap.appendChild(table)
       fragment.appendChild(wrap)
+      continue
+    }
+
+    // ── 块级公式（`\[ ... \]` 与 `$$ ... $$`） ──
+    //
+    // ⚠️ 必须在**段落累积之前**处理：否则 `\[` 会被当成普通文本进段落，
+    // 用户看到的就是一堆反斜杠（这正是用户反馈的现象）。
+    const mathBlock = readDisplayMath(lines, i)
+    if (mathBlock !== undefined) {
+      flushAll()
+      const block = el('div', 'latex-block')
+      block.appendChild(renderLatex(mathBlock.source))
+      fragment.appendChild(block)
+      i = mathBlock.next
       continue
     }
 
