@@ -430,13 +430,18 @@ curl -N https://<你的域名>/v1/chat/completions \
 而 Pyodide（CPython 编译成的 WASM）包体 6–10 MB，远超 Free 计划限制。
 所以自己实现了一个：词法 → 递归下降解析 → 求值树。
 
-**支持**：int/float/str/bool/None/list/dict/tuple、算术与比较、`if/elif/else`、
-`for-in`（含元组解包）、`while`、`break/continue`、`def`（含默认参数）、`return`、
-f-string、常用内置函数（`len`/`sum`/`range`/`sorted`/`enumerate`/`zip`/`min`/`max`…）
-与常用方法（`.upper()`/`.split()`/`.join()`/`.append()`/`.get()`…）。
+**支持**：int/float/str/bool/None/list/dict/set/tuple、算术与比较、`if/elif/else`、
+`for`/`while`（含 `else`）、`break/continue`、`def`（含默认参数、递归）、`return`、
+`lambda`、三元表达式、**列表/字典/集合推导式（含多层嵌套）**、元组与解包、
+多重比较、`try/except/else/finally`（含 `as e`）、分号分隔的单行语句、
+f-string（`{x:.2f}` / `{x:>8}` / `{x:,}` / `{x:.0%}` / `{x!r}`）、
+字典解包 `{**a, "k": v}`、常用内置函数与 `list`/`dict`/`str` 方法。
 
 **不支持**（工具描述里如实告知模型，免得它规划出用不了的方案）：
-`import`、`class`、`try/except`、`with`、生成器、装饰器、任何文件与网络访问。
+`import`、`class`、`with`、生成器、装饰器、任何文件与网络访问。
+
+> ⚠️ 拒绝 `import` 时错误信息会**说明哪些函数已是内置** ——
+> 否则模型会换个 import 再试一次，白白多消耗一轮工具调用。
 
 ⚠️ **沙箱是结构性的，不是「在真 Python 上加限制」。** 值域里只有
 数字/字符串/布尔/null/数组/Map —— **宿主对象永远不进入**。
