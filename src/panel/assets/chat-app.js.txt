@@ -27,6 +27,7 @@
 // 因为 markdown / highlight 由它（及其依赖）import 进来，浏览器按依赖图自动取。
 // 三个文件在服务端各自是一条路由，映射见 `src/panel/index.ts` 的 `chatAsset`。
 import { copyText, renderMarkdown } from './markdown.js'
+import { runTool, toolCatalog, toolDefinitions } from './tools.js'
 
 'use strict'
 
@@ -44,8 +45,15 @@ const MAX_MESSAGE_CHARS = 100000
 /** 分页条数（与服务端 `DEFAULT_PAGE_LIMIT` 一致）。 */
 const PAGE_LIMIT = 30
 
-/** 默认会话参数。 */
-const DEFAULT_PARAMS = { temperature: 0.7, max_tokens: 2048 }
+/**
+ * 默认会话参数。
+ *
+ * ⚠️ `toolsEnabled` **默认开**：工具调用是这个产品的核心卖点之一
+ * （时间/计算这类问题不调工具就是靠猜）。但它是**可关**的 ——
+ * 有些家对 `tools` 字段过敏（实测 `qodercn` 带 tools 会回空响应），
+ * 用户需要一个开关自救。
+ */
+const DEFAULT_PARAMS = { temperature: 0.7, max_tokens: 2048, toolsEnabled: true }
 
 // ─────────────────────────── 状态 ───────────────────────────
 
@@ -772,6 +780,82 @@ function renderMessages() {
 }
 
 /**
+ * 画工具调用卡片。
+ *
+ * ## 为什么要有这个卡片（不是「直接显示最终回答」就够）
+ *
+ * 工具调用是**模型之外的副作用**：它读了系统时间、跑了计算。
+ * 用户需要看到「它到底调了什么、参数是什么、拿到什么结果」才能判断
+ * 回答可不可信 —— 否则模型说「现在是下午三点」你无从验证。
+ *
+ * @param {Array<{id: string, name: string, arguments: string, content: string, ok: boolean}>} results
+ */
+function buildToolCards(results) {
+  const wrap = el('div', 'tool-cards')
+  for (const result of results) {
+    const card = el('details', `tool-card${result.ok === false ? ' failed' : ''}`)
+    /*
+     * ⚠️ **默认展开**（用户要求：能看到参数与结果）。
+     *
+     * 折叠时只剩一行「⚙ get_current_time timezone=Asia/Shanghai 完成」——
+     * 用户无法验证「它到底查到了什么」，而「可验证」正是展示工具调用的**全部意义**。
+     * 卡片本身有 max-height + 内部滚动，展开也不会把对话撑得很长。
+     */
+    card.open = true
+
+    // 摘要行：图标 + 工具名 + 参数（折叠时也能看出调了什么）
+    const summary = el('summary', 'tool-card-head')
+    const icon = el('span', 'tool-icon', result.ok === false ? '!' : '⚙')
+    summary.appendChild(icon)
+    summary.appendChild(el('span', 'tool-name', result.name))
+
+    // 参数压成一行显示（详情里给完整 JSON）
+    let argsPreview = ''
+    try {
+      const parsed = JSON.parse(result.arguments)
+      argsPreview = Object.entries(parsed)
+        .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
+        .join(', ')
+    } catch {
+      argsPreview = result.arguments
+    }
+    if (argsPreview !== '') summary.appendChild(el('span', 'tool-args', argsPreview))
+    summary.appendChild(el('span', 'tool-state', result.ok === false ? '失败' : '完成'))
+    card.appendChild(summary)
+
+    const detail = el('div', 'tool-card-body')
+
+    // 参数栏
+    const argsSection = el('div', 'tool-section')
+    argsSection.appendChild(el('div', 'tool-section-label', '调用参数'))
+    const argsCode = el('pre', 'tool-code')
+    try {
+      argsCode.textContent = JSON.stringify(JSON.parse(result.arguments), null, 2)
+    } catch {
+      argsCode.textContent = result.arguments === '' ? '(无参数)' : result.arguments
+    }
+    argsSection.appendChild(argsCode)
+    detail.appendChild(argsSection)
+
+    // 结果栏
+    const resultSection = el('div', 'tool-section')
+    resultSection.appendChild(el('div', 'tool-section-label', '返回结果'))
+    const resultCode = el('pre', 'tool-code')
+    try {
+      resultCode.textContent = JSON.stringify(JSON.parse(result.content), null, 2)
+    } catch {
+      resultCode.textContent = result.content
+    }
+    resultSection.appendChild(resultCode)
+    detail.appendChild(resultSection)
+
+    card.appendChild(detail)
+    wrap.appendChild(card)
+  }
+  return wrap
+}
+
+/**
  * 构造一条消息的 DOM。
  *
  * @param {object} message `{id, seq, role, content, reasoning, status, model, createdAt, unsaved?}`
@@ -781,9 +865,9 @@ function buildMessageNode(message) {
   const wrap = el('div', `msg ${isUser ? 'user' : 'ai'}`)
   wrap.dataset.id = message.id
 
-  if (!isUser) {
-    wrap.appendChild(el('div', 'avatar ai', 'AI'))
-  }
+  // ⚠️ **没有头像**：LibreChat / ChatGPT 都不用头像区分角色 ——
+  // 靠对齐（用户靠右）与容器（只有用户消息有底色）就够了。
+  // 加头像会把每条消息的左边距吃掉 30px，正文窄栏随之变窄。
 
   const body = el('div', 'msg-body')
 
@@ -795,16 +879,32 @@ function buildMessageNode(message) {
     body.appendChild(details)
   }
 
+  // ── 工具调用卡片（assistant 消息带的 toolCalls / toolResults） ──
+  //
+  // ⚠️ 先画卡片再画正文：用户读到「根据查询结果……」时，
+  // 上面那条工具调用就是他理解这句话的依据。
+  if (!isUser && Array.isArray(message.toolResults) && message.toolResults.length > 0) {
+    body.appendChild(buildToolCards(message.toolResults))
+  }
+
   const bubble = el('div', 'bubble')
   // ⚠️ 用户消息是**纯文本**（`white-space: pre-wrap` 在 CSS 里）：
   // 用户输入的 `*` 不该被当成 Markdown —— 他只说了字面上的那些字符。
   // AI 消息才渲染 Markdown。
+  //
+  // 🔴 **正文为空时不要挂空气泡**（真实缺陷，2026-12-11）：
+  // 工具轮次的那条 assistant 消息正文本来就是空的（模型只说「我要调工具」），
+  // 原实现无条件 `body.appendChild(bubble)` ⇒ 页面上出现一个**空白色块**，
+  // 看起来像渲染坏了。
+  // ⇒ 只有真的有内容时才挂 bubble；空正文 + 有工具卡片时，卡片自己就是内容。
+  const hasContent = typeof message.content === 'string' && message.content !== ''
   if (isUser) {
     bubble.textContent = message.content
-  } else if (typeof message.content === 'string' && message.content !== '') {
+    body.appendChild(bubble)
+  } else if (hasContent) {
     bubble.appendChild(renderMarkdown(message.content))
+    body.appendChild(bubble)
   }
-  body.appendChild(bubble)
 
   // 元信息行 + 操作按钮
   const meta = el('div', 'msg-meta')
@@ -850,7 +950,7 @@ function buildMessageNode(message) {
 /** 渲染「正在生成」的气泡并返回它的内部节点（供流式更新）。 */
 function buildStreamingNode() {
   const wrap = el('div', 'msg ai streaming')
-  wrap.appendChild(el('div', 'avatar ai', 'AI'))
+  // 同样不带头像（与 buildMessageNode 保持一致）
   const body = el('div', 'msg-body')
   const bubble = el('div', 'bubble')
   const typing = el('span', 'typing')
@@ -1021,13 +1121,56 @@ $('stop').addEventListener('click', () => stopStreaming())
  * ⚠️ **只带 user/assistant 两种角色**，且**只带成功的**消息：
  * - 失败/停止的半截回答不该进上下文（它会让模型顺着一段废话说下去）；
  * - `unsaved` 的消息也照带 —— 内容是真的，用户就是想让模型看到它。
+ *
+ * ## 工具调用的重放（`tool_calls` / `role: "tool"`）
+ *
+ * OpenAI 的多轮工具协议要求：assistant 那条消息**带回 `tool_calls`**，
+ * 紧接着一条 `role: "tool"` 的 `tool_call_id` 与会话对应。
+ *
+ * ⚠️ **必须原样重放**，不能只保留正文：只发正文会让模型看不到
+ * 「我上一条调了工具、结果是 X」，于是它会**再调一次**同一个工具
+ * —— 表现为「问一句天气，工具被调了三四次」。
  */
 function buildContext() {
   const messages = []
   for (const message of state.messages) {
     if (message.role !== 'user' && message.role !== 'assistant') continue
     if (message.role === 'assistant' && message.status !== 'done') continue
-    if (typeof message.content !== 'string' || message.content === '') continue
+    const hasContent = typeof message.content === 'string' && message.content !== ''
+    const toolCalls = Array.isArray(message.toolCalls) ? message.toolCalls : []
+
+    // 有工具调用的 assistant 消息：即使正文为空也必须带上（正文本来就可能为空）
+    if (message.role === 'assistant' && toolCalls.length > 0) {
+      messages.push({
+        role: 'assistant',
+        content: hasContent ? message.content : '',
+        tool_calls: toolCalls.map((call) => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      })
+      /*
+       * 🔴 **工具结果必须紧跟在同一条 assistant 消息之后**（真实缺陷，2026-12-11）。
+       *
+       * 第一版在这里 `continue` 了 —— 于是 `tool_calls` 发出去了，
+       * 对应的 `role: tool` 结果**一条都没发**。上游看到「模型要求调工具、
+       * 但没有结果」，直接回 400 `tool call and result not match`
+       * （题目里的第二轮就是这么失败的）。
+       *
+       * ⚠️ 协议顺序是硬性的：`assistant(tool_calls)` → `tool(id=...)` × N → 下一轮。
+       * 顺序错、缺一条、id 对不上，上游都拒。
+       */
+      const results = Array.isArray(message.toolResults) ? message.toolResults : []
+      for (const result of results) {
+        // ⚠️ 协议要求每条 tool 消息都带 `tool_call_id`；缺了上游无法配对
+        if (typeof result.id !== 'string' || result.id === '') continue
+        messages.push({ role: 'tool', tool_call_id: result.id, content: result.content })
+      }
+      continue
+    }
+
+    if (!hasContent) continue
     messages.push({ role: message.role, content: message.content })
   }
   return messages
@@ -1115,42 +1258,67 @@ async function streamAssistant(conversationId, userSavePromise) {
   let reasoning = ''
   let failed = ''
   let stopped = false
-  let firstChunk = false
 
-  const body = {
-    model: state.model,
-    messages: buildContext(),
-    stream: true,
-  }
-  // 参数只在用户确实设过时才带 —— 少发字段就少一次「某家不认这个字段」的风险
-  if (typeof state.params.temperature === 'number') body.temperature = state.params.temperature
-  if (typeof state.params.max_tokens === 'number') body.max_tokens = state.params.max_tokens
-  if (typeof state.params.top_p === 'number') body.top_p = state.params.top_p
+  /**
+   * 累积到的工具调用（按 `index` 合并分片）。
+   *
+   * ⚠️ 流式协议里 `tool_calls` 是**分片**到达的：第一帧给 `id`/`name`，
+   * 后续帧只给 `arguments` 的**字符串片段**（实测 raccoon 会把
+   * `{"city": "北京"}` 拆成七八帧）。故必须按 `index` 聚合后再 parse，
+   * 拿单帧去 JSON.parse 必然失败。
+   *
+   * @type {Map<number, {id: string, name: string, arguments: string}>}
+   */
+  const toolCalls = new Map()
+  /** 工具执行记录（用于展示与下一轮上下文）。 */
+  const toolResults = []
 
-  try {
-    const res = await fetch('/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${state.key}`,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
+  /** 一轮请求的返回值：是否还需要继续（有工具要执行就继续）。 */
+  const round = await streamOnce()
 
-    if (!res.ok) {
-      // 错误体是 JSON（网关统一形状）——读出来给用户看，别只显示状态码
-      let detail = `HTTP ${res.status}`
-      try {
-        const text = await res.text()
-        const parsed = JSON.parse(text)
-        if (parsed?.error?.message !== undefined) detail = parsed.error.message
-        else detail = text.slice(0, 300)
-      } catch { /* 保持状态码 */ }
-      failed = detail
-    } else if (res.body === null) {
-      failed = '服务端没有返回内容'
-    } else {
+  async function streamOnce() {
+    const body = {
+      model: state.model,
+      messages: buildContext(),
+      stream: true,
+    }
+    // 参数只在用户确实设过时才带 —— 少发字段就少一次「某家不认这个字段」的风险
+    if (typeof state.params.temperature === 'number') body.temperature = state.params.temperature
+    if (typeof state.params.max_tokens === 'number') body.max_tokens = state.params.max_tokens
+    if (typeof state.params.top_p === 'number') body.top_p = state.params.top_p
+    // 工具：只在用户开启时带。关掉时不发 `tools`，避免某些家因多一个字段而报错。
+    if (state.params.toolsEnabled !== false) {
+      body.tools = toolDefinitions()
+      body.tool_choice = 'auto'
+    }
+
+    try {
+      const res = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${state.key}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`
+        try {
+          const text = await res.text()
+          const parsed = JSON.parse(text)
+          if (parsed?.error?.message !== undefined) detail = parsed.error.message
+          else detail = text.slice(0, 300)
+        } catch { /* 保持状态码 */ }
+        failed = detail
+        return false
+      }
+      if (res.body === null) {
+        failed = '服务端没有返回内容'
+        return false
+      }
+
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
@@ -1161,7 +1329,6 @@ async function streamAssistant(conversationId, userSavePromise) {
         if (done) break
         buffer += decoder.decode(value, { stream: true })
 
-        // SSE：事件以空行分隔；`data: {...}`
         let boundary = buffer.indexOf('\n\n')
         while (boundary >= 0) {
           const chunk = buffer.slice(0, boundary)
@@ -1184,37 +1351,132 @@ async function streamAssistant(conversationId, userSavePromise) {
             if (delta === undefined) continue
 
             const piece = typeof delta.content === 'string' ? delta.content : ''
-            // 部分供应商把思考内容放在 reasoning_content 里
             const thinkPiece = typeof delta.reasoning_content === 'string'
               ? delta.reasoning_content
               : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
             if (piece !== '' || thinkPiece !== '') {
-              if (!firstChunk) { firstChunk = true }
               content += piece
               reasoning += thinkPiece
               paintStreaming(target, content, false)
               scrollToBottom(false)
+            }
+
+            // 工具调用分片：按 index 合并
+            if (Array.isArray(delta.tool_calls)) {
+              for (const piece2 of delta.tool_calls) {
+                const index = typeof piece2.index === 'number' ? piece2.index : 0
+                const current = toolCalls.get(index) ?? { id: '', name: '', arguments: '' }
+                if (typeof piece2.id === 'string' && piece2.id !== '') current.id = piece2.id
+                const fn = piece2.function
+                if (fn !== undefined) {
+                  if (typeof fn.name === 'string' && fn.name !== '') current.name += fn.name
+                  if (typeof fn.arguments === 'string') current.arguments += fn.arguments
+                }
+                toolCalls.set(index, current)
+              }
+              // 有工具调用时给个可见反馈，而不是让用户盯着空白等
+              if (content === '' && !target.bubble.querySelector('.tool-pending')) {
+                clear(target.bubble)
+                const hint = el('div', 'tool-pending', '正在调用工具…')
+                target.bubble.appendChild(hint)
+              }
             }
           }
           if (finished) break
         }
       }
       try { await reader.cancel() } catch { /* 已关闭 */ }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        stopped = true
+      } else if (controller.signal.aborted) {
+        stopped = true
+      } else {
+        failed = `网络中断：${error instanceof Error ? error.message : String(error)}`
+      }
+      return false
     }
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      stopped = true
-    } else if (controller.signal.aborted) {
-      stopped = true
-    } else {
-      // ⚠️ 网络中断：明确告知，而不是显示一个空回答
-      failed = `网络中断：${error instanceof Error ? error.message : String(error)}`
-    }
-  } finally {
-    state.streaming = false
-    state.abort = undefined
-    updateComposerState()
+    return true
   }
+
+  // ── 工具调用循环 ──
+  //
+  // ⚠️ **必须有上限**：模型可能反复调同一个工具（尤其参数一直不对时）。
+  // 没有上限就是无限循环 + 无限烧 token。3 轮足够覆盖「查 → 算 → 答」。
+  const MAX_TOOL_ROUNDS = 3
+  let toolRound = 0
+  while (failed === '' && !stopped && toolCalls.size > 0 && toolRound < MAX_TOOL_ROUNDS) {
+    toolRound += 1
+    // 把这一轮的工具调用固化进消息（下一轮 buildContext 要重放它们）
+    const calls = [...toolCalls.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, call]) => ({ id: call.id, name: call.name, arguments: call.arguments }))
+    toolCalls.clear()
+
+    const roundMessage = {
+      id: `local-tool-${newToken()}`,
+      role: 'assistant',
+      content,
+      reasoning,
+      status: 'done',
+      model: state.model,
+      createdAt: Date.now(),
+      toolCalls: calls,
+      toolResults: [],
+    }
+    // 执行每个工具调用
+    for (const call of calls) {
+      const outcome = await runTool(call.name, call.arguments)
+      roundMessage.toolResults.push({
+        id: call.id,
+        name: call.name,
+        arguments: call.arguments,
+        content: outcome.ok ? outcome.result : JSON.stringify({ error: outcome.error }),
+        ok: outcome.ok,
+      })
+      toolResults.push(roundMessage.toolResults[roundMessage.toolResults.length - 1])
+    }
+    state.messages.push(roundMessage)
+    renderMessages()
+    scrollToBottom(true)
+
+    // ⚠️ **立即落库**这条工具轮次消息。
+    //
+    // ## 为什么不能等最后统一保存（真实缺陷，2026-12-11）
+    //
+    // 第一版只在**最终**回答后保存一次，于是工具轮次那条消息（带 toolCalls/
+    // toolResults）**从未落库**。刷新后工具卡片凭空消失，而页面上明明刚显示过 ——
+    // 用户会以为「记录丢了」。
+    //
+    // 更糟的是：前端重放上下文（`buildContext`）依赖这条消息的 `toolCalls`。
+    // 不落库 ⇒ 刷新后上下文里没有工具调用记录 ⇒ 模型会**再调一次**同一个工具。
+    void saveMessage(conversationId, {
+      role: 'assistant',
+      content: roundMessage.content,
+      reasoning: roundMessage.reasoning,
+      status: 'done',
+      model: roundMessage.model,
+      clientToken: roundMessage.id.replace('local-', ''),
+      toolCalls: calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })),
+      toolResults: roundMessage.toolResults.map((r) => ({
+        id: r.id, name: r.name, arguments: r.arguments, content: r.content, ok: r.ok,
+      })),
+    }).then((savedRound) => {
+      if (!savedRound.ok) {
+        roundMessage.unsaved = true
+        renderMessages()
+      }
+    })
+
+    // 重置本轮的累积，再请求一次
+    content = ''
+    reasoning = ''
+    await streamOnce()
+  }
+
+  state.streaming = false
+  state.abort = undefined
+  updateComposerState()
 
   // 收尾渲染
   const status = failed !== '' ? 'error' : stopped ? 'stopped' : 'done'
@@ -1237,6 +1499,9 @@ async function streamAssistant(conversationId, userSavePromise) {
     assistantMessage.content = `⚠️ ${failed}`
   } else if (content === '' && status === 'stopped') {
     assistantMessage.content = '（已停止生成，没有收到任何内容）'
+  } else if (content === '' && toolResults.length > 0 && status === 'done') {
+    // 工具跑完了但模型没给结论：如实说明，不要显示一个空气泡
+    assistantMessage.content = '（工具已执行，但模型没有给出文字回答。工具结果见上方。）'
   }
 
   state.messages.push(assistantMessage)
@@ -1253,6 +1518,18 @@ async function streamAssistant(conversationId, userSavePromise) {
     status: assistantMessage.status,
     model: assistantMessage.model,
     clientToken: assistantToken,
+    /*
+     * ⚠️ **不要**把 toolResults 挂到这条最终消息上。
+     *
+     * 工具结果已经写进**工具轮次**那条消息了（上面 `void saveMessage(...)`），
+     * 而 OpenAI 协议要求「`role: tool` 的消息必须紧跟它所属的 assistant
+     * `tool_calls` 消息」。把同一批结果再挂到最终消息上，会得到一条
+     * **有 toolResults 但没有 toolCalls** 的记录 ⇒ 重放上下文时
+     * 上游直接报 `invalid params, tool call and result not match`
+     * （实测 raccoon 就是这样拒绝第二轮的）。
+     *
+     * ⇒ 一条消息要么带 `toolCalls`（发起调用），要么什么都不带（结论）。
+     */
   })
   if (saved.ok && saved.message !== undefined) {
     const target2 = state.messages.find((m) => m.clientToken === assistantToken)
@@ -1383,6 +1660,15 @@ async function retrySave(message) {
     status: message.status,
     model: message.model,
     clientToken: message.clientToken,
+    // 重试保存必须把工具字段也带上 —— 否则「重试成功」了但工具卡片还是丢失
+    ...(Array.isArray(message.toolCalls) && message.toolCalls.length > 0
+      ? { toolCalls: message.toolCalls }
+      : {}),
+    ...(Array.isArray(message.toolResults) && message.toolResults.length > 0
+      ? { toolResults: message.toolResults.map((r) => ({
+          id: r.id, name: r.name, arguments: r.arguments, content: r.content, ok: r.ok,
+        })) }
+      : {}),
   })
   if (!saved.ok) {
     const exists = await api(`/chat/api/conversations/${state.currentId}`)
@@ -1401,17 +1687,50 @@ async function retrySave(message) {
 
 // ─────────────────────────── 侧边栏 ───────────────────────────
 
+/** 是否处于移动端断点（与 CSS 的 `@media (max-width: 820px)` **同一阈值**）。 */
+function isMobileLayout() {
+  return window.matchMedia('(max-width: 820px)').matches
+}
+
+/**
+ * 展开侧边栏。
+ *
+ * 🔴 **遮罩只在移动端出现**（真实缺陷，2026-12-11）。
+ *
+ * 原实现无条件 `overlay.hidden = false` —— 而遮罩是
+ * `position: fixed; inset: 0` 的全屏半透明层，于是**桌面端整个主区
+ * 被压暗 45%**，看起来像「页面蒙了层灰」。
+ *
+ * ⚠️ 症状极具迷惑性：不报错、不位移，只是整体变暗 ——
+ * 第一反应一定是去改主题/配色令牌，而真实原因是这个元素一直在显示。
+ *
+ * ⇒ 桌面端侧栏是**常驻**的，根本不需要遮罩；只有移动端的抽屉才需要
+ * （点空白处关掉它）。
+ */
 function openSidebar() {
   $('app').classList.remove('sb-hidden')
-  $('overlay').hidden = false
+  $('overlay').hidden = !isMobileLayout()
   try { localStorage.setItem(SIDEBAR_STORAGE, 'open') } catch { /* ignore */ }
 }
 
 function closeSidebar() {
   $('app').classList.add('sb-hidden')
+  // 收起时遮罩必须一起消失（否则它盖在页面上且无法点掉）
   $('overlay').hidden = true
   try { localStorage.setItem(SIDEBAR_STORAGE, 'closed') } catch { /* ignore */ }
 }
+
+/**
+ * 窗口尺寸变化时修正遮罩状态。
+ *
+ * ⚠️ 没有这一步会出现「从手机宽度拖到桌面宽度后，遮罩还挂在页面上」——
+ * 而它只在**打开抽屉时**被置位，用户根本不会想到去点侧栏按钮。
+ */
+window.addEventListener('resize', () => {
+  if (!isMobileLayout() && !$('app').classList.contains('sb-hidden')) {
+    $('overlay').hidden = true
+  }
+})
 
 $('toggle-sidebar').addEventListener('click', () => {
   if ($('app').classList.contains('sb-hidden')) openSidebar()
@@ -1429,6 +1748,10 @@ function loadParams() {
     const out = { ...DEFAULT_PARAMS }
     if (typeof parsed.temperature === 'number') out.temperature = parsed.temperature
     if (typeof parsed.max_tokens === 'number') out.max_tokens = parsed.max_tokens
+    // ⚠️ 必须是严格布尔判定：`false` 是**有意义的值**（用户主动关掉了工具），
+    // 用 `if (parsed.toolsEnabled)` 会把 false 当成「没设」而回落默认的 true ——
+    // 正是 AGENTS.md §6.8 那个 falsy 陷阱的同族形态。
+    if (typeof parsed.toolsEnabled === 'boolean') out.toolsEnabled = parsed.toolsEnabled
     return out
   } catch {
     return { ...DEFAULT_PARAMS }
@@ -1445,8 +1768,23 @@ function openSettings() {
   $('set-temp-out').textContent = Number($('set-temp').value).toFixed(1)
   $('set-maxtok').value = String(state.params.max_tokens ?? DEFAULT_PARAMS.max_tokens)
   $('set-maxtok-out').textContent = String($('set-maxtok').value)
+  // 工具开关：默认开
+  $('set-tools').checked = state.params.toolsEnabled !== false
+  renderToolList()
   // 只显示前缀，完整密钥不渲染到 DOM（防截屏/共享屏幕时泄漏）
   $('set-key').value = state.key !== '' ? `${state.key.slice(0, 9)}…（已保存）` : '（未设置）'
+}
+
+/** 把可用工具列出来（让用户知道「开了工具」具体能干什么）。 */
+function renderToolList() {
+  const box = $('tool-list')
+  clear(box)
+  for (const tool of toolCatalog()) {
+    const row = el('div', 'tool-row')
+    row.appendChild(el('code', 'tool-row-name', tool.name))
+    row.appendChild(el('span', 'tool-row-desc', tool.description))
+    box.appendChild(row)
+  }
 }
 
 function closeSettings() { $('settings-modal').hidden = true }
@@ -1464,6 +1802,7 @@ $('settings-save').addEventListener('click', () => {
   state.params = {
     temperature: Number($('set-temp').value),
     max_tokens: Math.round(Number($('set-maxtok').value)),
+    toolsEnabled: $('set-tools').checked,
   }
   saveParams()
   if (state.currentId !== '') void patchConversation(state.currentId, { params: state.params }, false)
@@ -1478,6 +1817,10 @@ $('settings-reset').addEventListener('click', () => {
   $('set-temp-out').textContent = DEFAULT_PARAMS.temperature.toFixed(1)
   $('set-maxtok').value = String(DEFAULT_PARAMS.max_tokens)
   $('set-maxtok-out').textContent = String(DEFAULT_PARAMS.max_tokens)
+  // ⚠️ 重置也要把工具开关复位 —— 只重置滑杆会让「工具关着」这个状态
+  // 在用户点了「恢复默认」之后依然生效，而界面看起来已经全默认了。
+  $('set-tools').checked = DEFAULT_PARAMS.toolsEnabled !== false
+  renderToolList()
   toast('已恢复默认')
 })
 

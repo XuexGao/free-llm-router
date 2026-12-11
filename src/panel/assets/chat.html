@@ -221,6 +221,18 @@
         <p class="hint">单次回复的长度上限。调到最大值可能被部分模型拒绝，调小更稳。</p>
       </div>
       <div class="setting">
+        <div class="setting-head"><label for="set-tools">工具调用</label></div>
+        <label class="switch-row" for="set-tools">
+          <input id="set-tools" type="checkbox" checked>
+          <span>允许模型调用工具</span>
+        </label>
+        <p class="hint">
+          开启后模型可以查询当前时间、做精确计算、统计文本。工具在<b>浏览器里</b>执行，
+          碰不到服务端账号与凭据。若某个模型报错或回空，可试着关掉它。
+        </p>
+        <div class="tool-list" id="tool-list"></div>
+      </div>
+      <div class="setting">
         <div class="setting-head"><label for="set-key">当前密钥</label></div>
         <div class="key-row">
           <input id="set-key" type="password" readonly aria-label="当前密钥">

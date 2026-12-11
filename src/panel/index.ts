@@ -52,6 +52,7 @@ import chatCss from './assets/chat.css.txt'
 import chatApp from './assets/chat-app.js.txt'
 import chatMarkdown from './assets/chat-markdown.js.txt'
 import chatHighlight from './assets/chat-highlight.js.txt'
+import chatTools from './assets/chat-tools.js.txt'
 
 /**
  * 站点图标（内联 SVG，**HTML 与 /favicon.ico 共用同一份**）。
@@ -275,6 +276,8 @@ export function chatAsset(path: string): { body: string; contentType: string } |
       return { body: chatMarkdown, contentType: 'application/javascript; charset=utf-8' }
     case '/chat/highlight.js':
       return { body: chatHighlight, contentType: 'application/javascript; charset=utf-8' }
+    case '/chat/tools.js':
+      return { body: chatTools, contentType: 'application/javascript; charset=utf-8' }
     default:
       return undefined
   }
