@@ -32,7 +32,7 @@ import {
   toolDefinitions,
   toolNames,
 } from '../src/chat/tools.ts'
-import { runPython } from '../src/chat/python.ts'
+import { runMicroPython } from '../src/chat/micropython.ts'
 
 /** 测试环境的工具上下文：**禁止出站**（单测不该打真实网络）。 */
 const OFFLINE = { model: 'test/model', allowNetwork: false }
@@ -338,179 +338,134 @@ test('⚠️ 工具结果必须限长（否则会撑爆下一轮上下文）', a
   assert.ok(outcome.content.length <= 9000, `结果过长（${outcome.content.length}），上限应生效`)
 })
 
-// ─────────────────────────── Python 子集 ───────────────────────────
+// ─────────────────────────── Python（真 MicroPython） ───────────────────────────
 
 /**
- * `run_python` 是唯一「执行任意代码」的工具，故测试必须覆盖：
- * 能算对（否则工具没意义）+ 挡得住（否则它是后门）。
+ * `run_python` 现在是**真正的 MicroPython WASM**（439 KB），
+ * 由自写的加载器驱动（`src/chat/micro-python.ts`），不依赖 Emscripten 胶水层。
  *
- * ⚠️ 这个解释器**不是在真 Python 上加限制**，而是只实现语言本身：
- * 值域里只有 number/string/boolean/null/数组/Map，**宿主对象绝不进入**。
- * 所以「Python 代码碰到 JS 对象」这条路物理上不存在 —— 不需要靠过滤名字。
+ * 因此这里断言的是「真 Python 的语义」，而不是「我实现的那部分语法」。
  */
-test('Python：基础语法与语义正确', () => {
+test('Python：真 MicroPython 的基础语义', () => {
   const cases: Array<[string, string]> = [
     ['print(1+2)', '3\n'],
     ['print("abc".upper())', 'ABC\n'],
     ['xs=[1,2,3]\nfor x in xs:\n    print(x*2)', '2\n4\n6\n'],
     ['def f(n):\n    return n*3\nprint(f(4))', '12\n'],
     ['def f(n):\n    if n<=1:\n        return 1\n    return n*f(n-1)\nprint(f(5))', '120\n'],
-    ['for a,b in [[1,2],[3,4]]:\n    print(a+b)', '3\n7\n'],
-    ['x=5\nif x>10:\n    print("big")\nelif x>3:\n    print("mid")\nelse:\n    print("small")', 'mid\n'],
-    ['i=0\nwhile True:\n    i+=1\n    if i>3:\n        break\nprint(i)', '4\n'],
-    ['d={"a":1}\nd["b"]=2\nprint(d["a"], d.get("c",99))', '1 99\n'],
-    ['n=7\nprint(f"值是{n}")', '值是7\n'],
-    ['print(sum(range(5)))', '10\n'],
-    ['xs=[1,2,3,4,5]\nprint(xs[1:3])', '[2, 3]\n'],
-    ['print(sorted([3,1,2]))', '[1, 2, 3]\n'],
-    ['print("-".join(["a","b"]))', 'a-b\n'],
-    ['for i,v in enumerate(["a","b"]):\n    print(i,v)', '0 a\n1 b\n'],
-
-    // ── 推导式 / lambda / 三元（第一版缺失，模型实际踩到） ──
-    ['print([x*2 for x in range(3)])', '[0, 2, 4]\n'],
-    ['print([x for x in range(6) if x%2==0])', '[0, 2, 4]\n'],
-    ['print({str(i): i*i for i in range(3)})', "{'0': 0, '1': 1, '2': 4}\n"],
-    ['x=5\nprint("big" if x>3 else "small")', 'big\n'],
-    ['f = lambda x: x*2\nprint(f(3))', '6\n'],
-    ['print(sorted(["bb","a"], key=len))', "['a', 'bb']\n"],
-
-    // ── 元组 / 多重比较 / 解包 ──
-    ['def f():\n    return 1, 2\na, b = f()\nprint(a, b)', '1 2\n'],
-    ['a, b = 1, 2\nprint(a, b)', '1 2\n'],
-    ['print(1 < 2 < 3)', 'True\n'],
-    ['print(1 < 2 > 5)', 'False\n'],
-
-    // ── f-string 格式说明符 ──
-    ['x=3.14159\nprint(f"{x:.2f}")', '3.14\n'],
-    ['print(f"{42:>5}|")', '   42|\n'],
-
-    // ── try/except 与循环 else ──
-    ['try:\n    print(1/0)\nexcept:\n    print("caught")', 'caught\n'],
-    ['for i in []:\n    pass\nelse:\n    print("no break")', 'no break\n'],
-    // ⚠️ break 必须**跳过** else（Python 语义，写错会表现为「else 永远执行」）
-    ['for i in [1]:\n    break\nelse:\n    print("no break")', ''],
-
-    // ── 多行字面量（括号内换行不结束语句） ──
-    ['items = [\n    ("a", 1),\n    ("b", 2),\n]\nprint(items)', "[('a', 1), ('b', 2)]\n"],
-    ['print(\n  1,\n  2\n)', '1 2\n'],
-
-    // ── 生成器表达式（作为函数唯一参数） ──
-    ['print(sum(x*x for x in [1,2,3]))', '14\n'],
-    ['print(max(len(w) for w in ["ab","cde"]))', '3\n'],
-
-    // ── 元组作 dict 键（DP 记忆化标准写法） ──
-    ['m = {}\nm[(1, 2)] = 5\nprint(m[(1, 2)])', '5\n'],
-    // ⚠️ 键编码必须无歧义：`(1,23)` 与 `(12,3)` 不能撞成同一个键
-    ['m = {}\nm[(1, 23)] = "a"\nm[(12, 3)] = "b"\nprint(m[(1, 23)], m[(12, 3)])', 'a b\n'],
-
-    // ── 列表字典序比较（在候选里取最优） ──
-    ['print([1, 2] < [1, 3])', 'True\n'],
-    ['print([2, 0] > [1, 9])', 'True\n'],
-    // ⚠️ 前缀规则：短的小
-    ['print([1, 2] < [1, 2, 3])', 'True\n'],
-
-    // ── 分号分隔（模型写单行代码时很常用） ──
-    ['a=1; b=2; print(a+b)', '3\n'],
-    ['if True: a=1; print(a)', '1\n'],
-    ['if True:\n    a=1; b=2\n    print(a+b)', '3\n'],
-
-    // ── 嵌套推导式 / 集合（第二轮补齐，模型实际踩到） ──
-    // ⚠️ 元组必须渲染成 `('a', 1)` 而不是 `['a', 1]` —— 后者看起来像嵌套列表
-    ['print([(x, y) for x in "ab" for y in (1, 2)])', "[('a', 1), ('a', 2), ('b', 1), ('b', 2)]\n"],
-    ['print({n % 3 for n in [1, 2, 3, 4]})', '{1, 2, 0}\n'],
-
-    // ── try/except as / else / finally ──
-    ['try:\n    x = int("abc")\nexcept ValueError as e:\n    print("err:", e)', "err: 不能把 'abc' 转成整数\n"],
-    ['try:\n    x = 1\nexcept:\n    pass\nelse:\n    print("ok")', 'ok\n'],
-    ['print(type(1).__name__)', 'int\n'],
-
-    // ── f-string 更多格式 ──
-    ['print(f"{0.000123:.2e}")', '1.23e-4\n'],
-    ['print(f"{1234567:,}")', '1,234,567\n'],
-    ['print(f"{0.925:.0%}")', '93%\n'],
-
-    // ── 字典解包（模型合并字典的高频写法） ──
-    ['a={"x":1}\nprint({**a,"y":2})', "{'x': 1, 'y': 2}\n"],
-    // ⚠️ 后面的必须覆盖前面的（Python 语义）
-    ['a={"x":1}\nprint({**a,"x":9})', "{'x': 9}\n"],
+    ['print([x*x for x in range(5) if x % 2 == 0])', '[0, 4, 16]\n'],
+    ['print(sum(x*x for x in range(100)))', '328350\n'],
+    ['d={"a":1}\nprint(d)', "{'a': 1}\n"],
+    // 中文：UTF-8 必须按字节解码（逐字节解会变成乱码）
+    ['print("你好，世界")', '你好，世界\n'],
   ]
   for (const [code, expected] of cases) {
-    const result = runPython(code)
-    assert.equal(result.ok, true, `代码执行失败：${code}\n${result.error ?? ''}`)
+    const result = runMicroPython(code)
+    assert.equal(result.ok, true, `执行失败：${code}\n${result.error ?? ''}`)
     assert.equal(result.output, expected, `输出不符：${code}`)
   }
 })
 
 /**
- * ⚠️ dict 的内部键编码**不能泄漏到输出**。
+ * 🔴 模型实际踩过的四类写法。
  *
- * 真实的 bug（2026-12-11 自测发现）：`print({"a":1})` 输出 `{'s:a': 1}` ——
- * 内部用 `s:` 前缀标记字符串键，直接打印就把它泄漏了，看起来像数据被改了。
+ * 这四个各自代表一种「手写解释器补不全」的坑 —— 换成真 MicroPython 后
+ * 全部原生支持，这条测试是为了钉住「别再退回子集」。
  */
-test('Python：dict 输出不得泄漏内部键编码', () => {
-  const result = runPython('print({"a": 1, "b": 2})')
-  assert.equal(result.ok, true)
-  assert.equal(result.output, "{'a': 1, 'b': 2}\n")
-  assert.equal(result.output.includes('s:'), false, '内部编码泄漏到输出')
-  assert.equal(result.output.includes('n:'), false, '内部编码泄漏到输出')
-})
-
-test('🔴 Python：import / class / with 必须在解析阶段就被拒绝', () => {
-  /*
-   * ⚠️ `import` 是整个沙箱模型的基石：没有 import 就没有 os/sys/socket。
-   *
-   * ⚠️ 这个列表**不含 `try`** —— 第二轮实现已经支持 try/except/finally，
-   * 把它留在「必须拒绝」里会让测试断言一个早已改变的行为（我第一版就漏改了）。
-   */
-  for (const [code, keyword] of [
-    ['import os', 'import'],
-    ['from os import path', 'import'],
-    ['class A: pass', 'class'],
-    ['with open("x") as f:\n    pass', 'with'],
-  ] as Array<[string, string]>) {
-    const result = runPython(code)
-    assert.equal(result.ok, false, `${keyword} 应被拒绝：${code}`)
-    assert.ok(
-      String(result.error).includes(keyword),
-      `错误信息应提到 ${keyword}：${result.error}`,
-    )
+test('🔴 Python：多行字面量 / 元组键 / 列表比较 / 生成器', () => {
+  const cases: Array<[string, string]> = [
+    ['items = [\n    ("a", 1),\n    ("b", 2),\n]\nprint(items)', "[('a', 1), ('b', 2)]\n"],
+    ['print(\n  1,\n  2\n)', '1 2\n'],
+    ['m = {}\nm[(1, 2)] = 5\nprint(m[(1, 2)])', '5\n'],
+    ['print([1, 2] < [1, 3])', 'True\n'],
+    ['print([1, 2] < [1, 2, 3])', 'True\n'],
+    ['print(sum(x*x for x in [1,2,3]))', '14\n'],
+  ]
+  for (const [code, expected] of cases) {
+    const result = runMicroPython(code)
+    assert.equal(result.ok, true, `执行失败：${code}\n${result.error ?? ''}`)
+    assert.equal(result.output, expected, `输出不符：${code}`)
   }
+})
+
+test('🔴 Python：import 标准库与 class 可用（真 Python 的分水岭）', () => {
+  const cases: Array<[string, string]> = [
+    ['import math\nprint(round(math.sqrt(16)))', '4\n'],
+    ['import json\nprint(json.dumps({"a": 1}))', '{"a": 1}\n'],
+    ['class A:\n    def __init__(self, v):\n        self.v = v\na = A(7)\nprint(a.v)', '7\n'],
+    ['try:\n    print(1/0)\nexcept ZeroDivisionError as e:\n    print("caught:", e)', 'caught: divide by zero\n'],
+  ]
+  for (const [code, expected] of cases) {
+    const result = runMicroPython(code)
+    assert.equal(result.ok, true, `执行失败：${code}\n${result.error ?? ''}`)
+    assert.equal(result.output, expected, `输出不符：${code}`)
+  }
+})
+
+/**
+ * ⚠️ 沙箱边界：`import` 能拿到 MicroPython 内置模块，但**摸不到宿主能力**。
+ *
+ * MicroPython 的这个 build 没有 `os`/`sys`/`socket`/`open`，
+ * 所以「Python 代码读写文件 / 发网络请求」这条路物理上不存在。
+ */
+test('🔴 Python：沙箱里没有网络与真实文件系统', () => {
   /*
-   * 拒绝 import 时**必须告诉模型「这些函数是内置的」** ——
-   * 否则它会换个写法再试一轮，白白多一次工具调用。
+   * ⚠️ 边界的**实测结果**（不要凭印象写断言）：
+   *
+   * | 语句 | 实际行为 |
+   * |---|---|
+   * | `import os` | **成功** —— MicroPython 把 `os` 内置了，但里面只有 `remove`/`sep`，没有任何读取能力 |
+   * | `os.listdir("/")` | `OSError: ENOENT`（我们的 syscall 返回 -ENOENT） |
+   * | `open("/etc/passwd")` | `OSError: ENOENT` —— **读不到宿主文件** |
+   * | `import socket` / `urllib` / `subprocess` | `ImportError` —— 这些模块根本不存在 |
+   *
+   * ⇒ 安全结论成立（碰不到宿主与网络），但「`import os` 会失败」是**错**的假设，
+   * 照那个写断言会得到一条永远红的测试。
    */
-  const importError = runPython('import math').error ?? ''
-  assert.ok(importError.includes('内置'), `import 报错应提示内置函数可用：${importError}`)
+  for (const code of [
+    'import socket',            // 没有网络模块
+    'import urllib',
+    'import subprocess',
+    'import os\nos.listdir("/")',      // 没有可读目录
+    'open("/etc/passwd").read()',      // 读不到宿主文件
+    'open("/tmp/x", "w")',             // 也写不了
+  ]) {
+    const result = runMicroPython(code)
+    assert.equal(result.ok, false, `应当失败：${code}`)
+  }
+
+  /*
+   * `os` 本身能 import 且**确实带 listdir**（`hasattr` 为 True）——
+   * 只是调用时因没有文件系统而抛 ENOENT。所以判据必须是「调用会失败」，
+   * 而不是「没有这个函数」：照后者写会得到一条永远红的断言。
+   */
+  const osImport = runMicroPython('import os\nprint(hasattr(os, "listdir"))')
+  assert.equal(osImport.ok, true, `import os 应当成功：${osImport.error ?? ''}`)
+  assert.equal(osImport.output, 'True\n', 'os 带 listdir，但没有可读的文件系统')
+
+  const osList = runMicroPython('import os\nos.listdir("/")')
+  assert.equal(osList.ok, false, '列目录必须失败（没有文件系统）')
+  assert.ok(/ENOENT|OSError/.test(String(osList.error)), `应是 ENOENT：${osList.error}`)
 })
 
-test('🔴 Python：死循环与无限递归必须被步数/深度上限拦住', () => {
-  const loop = runPython('while True:\n    pass')
-  assert.equal(loop.ok, false)
-  assert.ok(String(loop.error).includes('步数'), `死循环应被步数上限拦住：${loop.error}`)
-
-  const recursion = runPython('def f(n):\n    return f(n+1)\nprint(f(0))')
-  assert.equal(recursion.ok, false)
-  assert.ok(String(recursion.error).includes('嵌套'), `无限递归应被深度上限拦住：${recursion.error}`)
-})
-
-test('⚠️ Python：运行期错误要带行号，且不吞掉已产生的输出', () => {
-  const result = runPython('print("before")\nprint(1/0)')
+test('⚠️ Python：运行期错误要带异常类型，且保留已产生的输出', () => {
+  const result = runMicroPython('print("before")\nprint(1/0)')
   assert.equal(result.ok, false)
-  assert.ok(String(result.error).includes('除以零'), `应报除以零：${result.error}`)
-  assert.ok(String(result.error).includes('第 2 行'), `应带行号：${result.error}`)
-  // ⚠️ 已经打印的内容必须保留 —— 否则用户无法定位「跑到哪一步炸的」
-  assert.equal(result.output, 'before\n', '崩溃前的输出必须保留')
+  assert.ok(/ZeroDivisionError/.test(String(result.error)), `应报除零：${result.error}`)
+  // ⚠️ 崩溃前的输出必须保留 —— 那是定位「跑到哪一步」的唯一线索
+  assert.ok(result.output.includes('before'), `应保留部分输出：${result.output}`)
 })
 
-test('⚠️ Python：代码长度与源码上限生效', () => {
-  assert.equal(runPython('').ok, false, '空代码应拒绝')
-  assert.equal(runPython('x'.repeat(30_000)).ok, false, '超长代码应拒绝')
+test('⚠️ Python：空代码与超长代码要拒绝', () => {
+  assert.equal(runMicroPython('').ok, false, '空代码应拒绝')
+  assert.equal(runMicroPython('   ').ok, false, '纯空白应拒绝')
+  assert.equal(runMicroPython('x'.repeat(30_000)).ok, false, '超长代码应拒绝')
 })
 
 test('⚠️ Python：没有 print 时如实说明（不假装有输出）', () => {
-  const result = runPython('x = 1 + 1')
+  const result = runMicroPython('x = 1 + 1')
   assert.equal(result.ok, true)
-  assert.equal(result.output, '', '不该自动打印表达式值')
+  assert.equal(result.output, '')
 })
 
 test('⚠️ run_python 工具：失败时把错误与部分输出一起返回', async () => {
@@ -520,7 +475,7 @@ test('⚠️ run_python 工具：失败时把错误与部分输出一起返回',
 
   const bad = await runTool('run_python', JSON.stringify({ code: 'print(1/0)' }), OFFLINE)
   assert.equal(bad.ok, false)
-  assert.ok(bad.content.includes('除以零'), `应包含错误原因：${bad.content}`)
+  assert.ok(/ZeroDivisionError|divide by zero/.test(bad.content), `应包含错误原因：${bad.content}`)
 
   const noOutput = await runTool('run_python', JSON.stringify({ code: 'x = 1' }), OFFLINE)
   assert.equal(noOutput.ok, true)

@@ -23,7 +23,7 @@
  * 工具绝不能触碰账号池与凭据。它只依赖纯标准 API。
  */
 
-import { runPython } from './python.js'
+import { runMicroPython } from './micropython.js'
 
 /** 工具执行环境（把可变行为显式传入，便于单测）。 */
 export interface ToolEnv {
@@ -646,14 +646,13 @@ const TOOLS: readonly ServerTool[] = [
   {
     name: 'run_python',
     description:
-      '执行一段 Python 代码并返回 print 输出。支持：变量/算术、if/elif/else、for/while（含 else）、'
-      + 'break/continue、def 函数（含默认参数、递归）、lambda、三元表达式、'
-      + '列表/字典/集合**推导式**（含多层嵌套）、元组与解包、多重比较、'
-      + 'f-string（含 {x:.2f} / {x:>8} / {x:,} / {x:.0%} / {x!r} 格式）、'
-      + 'try/except/else/finally（支持 `as e`）、list/dict/str 的常用方法、'
-      + '以及内置函数 len/sum/range/sorted/enumerate/zip/any/all/abs/round/min/max/sqrt/floor/ceil/type。'
-      + '注意：**不支持 import**（上述函数已是内置）、class、with、文件与网络访问；'
-      + '没有自动打印（要看结果请用 print）。',
+      '用**真正的 MicroPython 解释器**执行 Python 代码并返回 print 输出。'
+      + '支持完整语法：变量/算术、if/elif/else、for/while（含 else）、break/continue、'
+      + 'def（含默认参数、递归）、lambda、三元表达式、列表/字典/集合推导式（含多层）、'
+      + '生成器表达式、元组与解包、多重比较、切片、f-string（含格式说明符）、'
+      + 'try/except/else/finally（含 as e）、class，以及 import math / json / time 等内置模块。'
+      + '注意：**没有网络与真实文件系统**（无 socket/urllib/subprocess，open 会报 ENOENT），'
+      + '也没有第三方包；没有自动打印（要看结果请用 print）。',
     parameters: {
       type: 'object',
       properties: {
@@ -663,7 +662,7 @@ const TOOLS: readonly ServerTool[] = [
     },
     run(args) {
       const code = requireString(args, 'code', 20_000)
-      const result = runPython(code)
+      const result = runMicroPython(code)
       if (!result.ok) {
         return {
           ok: false,

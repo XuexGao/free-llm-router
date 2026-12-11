@@ -404,7 +404,7 @@ curl -N https://<你的域名>/v1/chat/completions \
 | `text_transform` | 大小写 / Base64 / URL 编解码 / JSON 格式化 / 正则提取 |
 | `hash_text` | SHA-256 / SHA-1 / SHA-512 摘要 |
 | `random_number` | 密码学安全的随机数（含随机挑选） |
-| `run_python` | **执行 Python 代码**（子集实现，见下） |
+| `run_python` | **执行 Python 代码**（真 MicroPython WASM，见下） |
 
 ⚠️ **工具在 Worker 里执行**，因此 `http_get` 必须挡住 SSRF：
 
@@ -424,37 +424,48 @@ curl -N https://<你的域名>/v1/chat/completions \
 
 #### Python 执行（`run_python`）
 
-模型可以写并运行 Python 代码：循环、函数、列表/字典、字符串处理、f-string 都能用。
+模型可以写并运行 Python 代码 —— 这是**真正的 MicroPython**，不是子集模拟。
 
-⚠️ **这是子集实现，不是 CPython。** Workers 里没有 Python 运行时，
-而 Pyodide（CPython 编译成的 WASM）包体 6–10 MB，远超 Free 计划限制。
-所以自己实现了一个：词法 → 递归下降解析 → 求值树。
+### 为什么是 MicroPython 而不是 Pyodide / 原生 CPython
 
-**支持**：int/float/str/bool/None/list/dict/set/tuple、算术与比较、`if/elif/else`、
-`for`/`while`（含 `else`）、`break/continue`、`def`（含默认参数、递归）、`return`、
-`lambda`、三元表达式、**列表/字典/集合推导式（含多层嵌套）**、元组与解包、
-多重比较、`try/except/else/finally`（含 `as e`）、分号分隔的单行语句、
-f-string（`{x:.2f}` / `{x:>8}` / `{x:,}` / `{x:.0%}` / `{x!r}`）、
-字典解包 `{**a, "k": v}`、常用内置函数与 `list`/`dict`/`str` 方法。
+| 方案 | 结论 |
+|---|---|
+| Workers 里没有 CPython 运行时 | 事实 |
+| Pyodide（CPython→WASM） | 包体 **13.5 MB**、初始化数百 ms，对 Free 计划的 10 ms CPU 不现实 |
+| Cloudflare Sandbox SDK | **仅 Paid 计划**可用 |
+| MicroPython WASM | **439 KB**，热态执行 1–8 ms ✅ |
 
-**不支持**（工具描述里如实告知模型，免得它规划出用不了的方案）：
-`import`、`class`、`with`、生成器、装饰器、任何文件与网络访问。
+### 加载器是自写的（约 250 行）
 
-> ⚠️ 拒绝 `import` 时错误信息会**说明哪些函数已是内置** ——
-> 否则模型会换个 import 再试一次，白白多消耗一轮工具调用。
+官方的 `micropython.mjs` 胶水层在初始化时判断运行环境，而 Workers 暴露 `process`
+⇒ 它走 Node 分支、用 `undefined` 去 `createRequire` ⇒ 直接崩。打补丁又会撞上
+另一条编译期绑死的环境检查。
 
-⚠️ **沙箱是结构性的，不是「在真 Python 上加限制」。** 值域里只有
-数字/字符串/布尔/null/数组/Map —— **宿主对象永远不进入**。
-所以「Python 代码碰到 JS 对象」这条路物理上不存在。
-`import` 在**解析阶段**就被拒绝（这就是为什么这里没有 `os` 和 `sys`）；
-属性访问只查显式白名单；步数/深度/输出都有上限，死循环会报错而不是打爆 CPU。
+⇒ 不用它。wasm 只 import 61 个函数，真正要实现的只有：`invoke_*`（函数指针跳板）、
+`longjmp`/`setThrew`（异常流）、`fd_write`（stdout）、随机数、时钟、内存增长。
+其余是桩。顺带**省掉 107 KB** 且全部可读。
 
-```python
-# 示例：统计 1..100 里能被 3 整除的数
-xs = [n for n in range(1, 101) if n % 3 == 0]   # 注意：列表推导式不支持
-```
+### 支持什么
+
+完整语法：`if/elif/else`、`for`/`while`（含 `else`）、`break/continue`、
+`def`（含默认参数、递归）、`lambda`、三元表达式、**推导式**（列表/字典/集合，含多层）、
+**生成器表达式**、元组与解包、多重比较、切片、f-string（含格式说明符）、
+`try/except/else/finally`（含 `as e`）、**`class`**、`import math` / `json` / `time` 等。
 
 > ⚠️ 没有自动打印（与 REPL 不同）：要看结果请显式 `print()`。
+
+### 沙箱边界（实测，不是推断）
+
+| 语句 | 实际行为 |
+|---|---|
+| `import math` / `json` / `time` | ✅ |
+| `import socket` / `urllib` / `subprocess` | ❌ `ImportError`（模块不存在） |
+| `open("/etc/passwd")` | ❌ `OSError: ENOENT` —— 读不到宿主文件 |
+| `import os` | ⚠️ 能 import 且有 `listdir`，但调用即 `ENOENT`（没有真实文件系统） |
+
+⚠️ **每个请求新建一个 wasm 实例**（3–6 ms）：复用会让用户 A 定义的变量
+被用户 B 看见，且堆只增不减会 OOM。
+
 
 #### 公式渲染
 
