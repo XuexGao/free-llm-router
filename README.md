@@ -424,48 +424,40 @@ curl -N https://<你的域名>/v1/chat/completions \
 
 #### Python 执行（`run_python`）
 
-模型可以写并运行 Python 代码 —— 这是**真正的 MicroPython**，不是子集模拟。
+模型可以写并运行**真正的 Python**（MicroPython，编译为 439 KB WASM），不是子集模拟。
+适合跑算法验证、数据处理、脚本演示。
 
-### 为什么是 MicroPython 而不是 Pyodide / 原生 CPython
+**语法**：`if/elif/else`、`for`/`while`（含 `else`）、`break/continue`、`def`（默认参数、递归）、
+`lambda`、三元表达式、推导式（列表/字典/集合，可多层）、生成器表达式、元组与解包、
+多重比较、切片、f-string（含格式说明符）、`try/except/else/finally`、`class`。
 
-| 方案 | 结论 |
+**标准库**：`math`、`json`、`time`、`random`、`string`、`re`、`itertools`、`collections`、
+`heapq`、`hashlib`、`functools`。常用的 `permutations`、`Counter`、`nlargest`、
+`findall`、`match.start()/end()`、`hexdigest()`、`lru_cache` 均已补齐。
+
+**输出**：用 `print()`，不会自动打印表达式的值。
+
+**限制**
+
+| 项 | 限制 |
 |---|---|
-| Workers 里没有 CPython 运行时 | 事实 |
-| Pyodide（CPython→WASM） | 包体 **13.5 MB**、初始化数百 ms，对 Free 计划的 10 ms CPU 不现实 |
-| Cloudflare Sandbox SDK | **仅 Paid 计划**可用 |
-| MicroPython WASM | **439 KB**，热态执行 1–8 ms ✅ |
+| 递归深度 | 约 150 层 |
+| 堆内存 | 16 MB |
+| 单次 CPU | Free 计划 10 ms ⇒ 约 10 万次基本操作 |
+| 文件 / 网络 | 无（`open`、`os.listdir` 报 `ENOENT`；无 `socket`/`urllib`/`subprocess`） |
+| 第三方包 | 无 |
+| 正则 | 不支持前瞻 / 后顾 / 命名分组 |
 
-### 加载器是自写的（约 250 行）
+```python
+from functools import lru_cache
 
-官方的 `micropython.mjs` 胶水层在初始化时判断运行环境，而 Workers 暴露 `process`
-⇒ 它走 Node 分支、用 `undefined` 去 `createRequire` ⇒ 直接崩。打补丁又会撞上
-另一条编译期绑死的环境检查。
+@lru_cache(maxsize=None)
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
 
-⇒ 不用它。wasm 只 import 61 个函数，真正要实现的只有：`invoke_*`（函数指针跳板）、
-`longjmp`/`setThrew`（异常流）、`fd_write`（stdout）、随机数、时钟、内存增长。
-其余是桩。顺带**省掉 107 KB** 且全部可读。
-
-### 支持什么
-
-完整语法：`if/elif/else`、`for`/`while`（含 `else`）、`break/continue`、
-`def`（含默认参数、递归）、`lambda`、三元表达式、**推导式**（列表/字典/集合，含多层）、
-**生成器表达式**、元组与解包、多重比较、切片、f-string（含格式说明符）、
-`try/except/else/finally`（含 `as e`）、**`class`**、`import math` / `json` / `time` 等。
-
-> ⚠️ 没有自动打印（与 REPL 不同）：要看结果请显式 `print()`。
-
-### 沙箱边界（实测，不是推断）
-
-| 语句 | 实际行为 |
-|---|---|
-| `import math` / `json` / `time` | ✅ |
-| `import socket` / `urllib` / `subprocess` | ❌ `ImportError`（模块不存在） |
-| `open("/etc/passwd")` | ❌ `OSError: ENOENT` —— 读不到宿主文件 |
-| `import os` | ⚠️ 能 import 且有 `listdir`，但调用即 `ENOENT`（没有真实文件系统） |
-
-⚠️ **每个请求新建一个 wasm 实例**（3–6 ms）：复用会让用户 A 定义的变量
-被用户 B 看见，且堆只增不减会 OOM。
-
+print(fib(50))                      # 12586269025
+print([x * x for x in range(5)])    # [0, 1, 4, 9, 16]
+```
 
 #### 公式渲染
 
@@ -474,15 +466,6 @@ curl -N https://<你的域名>/v1/chat/completions \
 
 ⚠️ 没有引 KaTeX（1 MB+，为偶尔出现的公式不值得）—— 自己做结构，
 **不认识的命令原样保留**，不会渲染成空白。
-
-- **图片**：以 OpenAI 的 `image_url`（Data URL）发给模型，气泡里可直接看大图；
-- **纯文本**（`.md` / `.json` / `.txt` / 代码等）：正文拼进消息；
-- 支持**粘贴**（截图后 Ctrl+V）与**拖放**；单文件 4 MiB 上限、最多 6 个。
-
-⚠️ 图片**不落库**：4 MB 的图片 base64 后约 5.3 MB，远超 Durable Object
-单行 2 MB 上限，写进去会直接失败。历史里保留 `[图片：名字]` 标注，
-重新打开会话时图片不会复原 —— 这是刻意取舍，不是 bug。
-文本附件的内容会完整保留在消息里。
 
 #### 上传文件与图片
 
@@ -494,6 +477,7 @@ curl -N https://<你的域名>/v1/chat/completions \
 单行 2 MB 上限，写进去会直接失败。历史里保留 `[图片：名字]` 标注，
 重新打开会话时图片不会复原 —— 这是刻意取舍，不是 bug。
 文本附件的内容会完整保留在消息里。
+
 ### 它**不**做什么（如实说明）
 
 - **不新增账号系统** —— 身份就是子 API Key，没有注册、登录、邮箱验证。
@@ -526,30 +510,16 @@ curl -N https://<你的域名>/v1/chat/completions \
 
 ---
 
-## CPU 预算（Free 计划 10 ms/请求）
+## CPU 预算
 
-Workers Free 计划每次调用的 CPU 上限是 **10 ms**（Paid 才是 30 s）。超了会直接
-报 `CPU time limit exceeded`，表现为「用着用着就报错」——不是服务挂了，是这一次
-请求的计算量越界了。
+Free 计划每次调用 CPU 上限 **10 ms**（Paid 才是 30 s）。超了报 `CPU time limit exceeded`，
+表现为「用着用着就报错」—— 不是服务挂了，是这一次请求的计算量越界。
 
-本服务为此做了几处针对性优化（都在主路径上，效果可测）：
+主路径为此做了针对性优化（`peekModel` 只读前 64 KiB、流式逐帧透传、不整包编码 body），
+实测 514 KiB 请求的模型预读从 **14.5 ms 降到 3.6 ms**。
 
-| 优化 | 改前 | 改后 | 说明 |
-|---|---|---|---|
-| **`peekModel` 只读前 64 KiB** | 整包 `clone().json()` 解析 | 读 64 KiB + 正则扫 `model` | 514 KiB 请求：peek **14.5 ms → 3.6 ms** |
-| **不无条件编码整个 body** | `TextEncoder().encode(text).length` 只为一个长度 | 先用 UTF-16 长度做廉价判定（≤ `limit/3` 直接放行） | 省掉一次全量编码 |
-| **流式逐帧透传** | — | 从不 `await response.text()` 整包缓冲 | 长回答不占 CPU |
-| **流空闲超时** | 裸 `reader.read()` 可无限挂 | 120 s 无数据即判失败 | 兼防「挂死」与「永远等」 |
-
-实测数据（Node，同构 JSON，1 MiB 请求含长上下文）：
-
-```
-解析一次 4.84 ms | 解析两次 9.68 ms   ← 几乎吃满全部 10 ms 预算
-```
-
-> ⚠️ **仍可能超限的场景**：超大请求体（接近 8 MiB 上限）叠加超大图片（base64 解码
-> 是纯 CPU）。这两项已在上游入口做体积限制，但**最坏情况仍可能撞线** ——
-> 若你经常发送接近上限的请求，建议改走 Paid 计划或在客户端压缩。
+> ⚠️ 超大请求体叠加超大图片时**仍可能撞线**（base64 解码是纯 CPU）。
+> 经常发送接近上限的请求，建议改走 Paid 计划或在客户端压缩。
 
 ---
 
