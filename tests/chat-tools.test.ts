@@ -408,6 +408,41 @@ test('🔴 Python：import 标准库与 class 可用（真 Python 的分水岭�
  * MicroPython 的这个 build 没有 `os`/`sys`/`socket`/`open`，
  * 所以「Python 代码读写文件 / 发网络请求」这条路物理上不存在。
  */
+/**
+ * 🔴 **标准库补全层**（2026-12-12 用户逐项指出缺失）。
+ *
+ * MicroPython 是裁剪版，实测缺：
+ * itertools 的 permutations/combinations/product/zip_longest/groupby、
+ * collections.Counter、heapq.nlargest/nsmallest、re.findall 与 match 的
+ * start/end/span/groups、hashlib.hexdigest、functools.lru_cache。
+ *
+ * `src/chat/py-prelude.ts` 用纯 Python 补齐；`itertools` 可直接打补丁，
+ * 而 heapq/re/hashlib/functools 是 **C 模块、不允许加属性**，只能替换
+ * `sys.modules` 里的条目（代理模块）。
+ *
+ * ⚠️ 这些断言必须走「import 之后再用」的真实路径 —— 直接调补丁函数
+ * 测不出「import 拿到的是哪个对象」这一层，而那一层正是最容易错的。
+ */
+test('🔴 Python：补全层让标准库对齐 CPython 常用面', () => {
+  const cases: Array<[string, string]> = [
+    ['import itertools as it\nprint(list(it.permutations([1,2], 2)))', '[(1, 2), (2, 1)]\n'],
+    ['import itertools as it\nprint(list(it.combinations("abc", 2)))', "[('a', 'b'), ('a', 'c'), ('b', 'c')]\n"],
+    ['import itertools as it\nprint(list(it.product([1], "ab")))', "[(1, 'a'), (1, 'b')]\n"],
+    ['import itertools as it\nprint(list(it.zip_longest([1,2], "a", fillvalue=0)))', "[(1, 'a'), (2, 0)]\n"],
+    ['from collections import Counter\nc = Counter("aab")\nprint(c["a"], c.most_common())', "2 [('a', 2), ('b', 1)]\n"],
+    ['import heapq\nprint(heapq.nlargest(2, [1,5,3]), heapq.nsmallest(1, [4,2]))', '[5, 3] [2]\n'],
+    ['import hashlib\nprint(hashlib.sha256(b"abc").hexdigest())', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n'],
+    ['from functools import lru_cache\n@lru_cache(maxsize=None)\ndef f(n):\n    return n if n < 2 else f(n-1) + f(n-2)\nprint(f(30))', '832040\n'],
+    ['import re\nprint(re.findall(r"[0-9]+", "a1b22"))', "['1', '22']\n"],
+    ['import re\nm = re.search(r"b+", "aabbbc")\nprint(m.start(), m.end(), m.span())', '2 5 (2, 5)\n'],
+    ['import re\nm = re.match(r"a(b+)(c)", "abbbc")\nprint(m.groups())', "('bbb', 'c')\n"],
+  ]
+  for (const [code, expected] of cases) {
+    const result = runMicroPython(code)
+    assert.equal(result.ok, true, `执行失败：${code}\n${result.error ?? ''}`)
+    assert.equal(result.output, expected, `输出不符：${code}`)
+  }
+})
 test('🔴 Python：沙箱里没有网络与真实文件系统', () => {
   /*
    * ⚠️ 边界的**实测结果**（不要凭印象写断言）：

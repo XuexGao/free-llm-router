@@ -40,6 +40,8 @@
  * `math`/`json`/`re` 等，摸不到宿主能力。
  */
 
+import { PYTHON_PRELUDE } from './py-prelude.js'
+
 /** 单次执行的输出上限（结果会进下一轮上下文）。 */
 const MAX_OUTPUT_CHARS = 20_000
 /** 源码上限。 */
@@ -376,6 +378,93 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
   exports.mp_js_init(DEFAULT_STACK, heapBytes)
   exports.proxy_c_init()
 
+  /**
+   * 注入**补全层**（每个实例一次）。
+   *
+   * ⚠️ 必须同步执行且**吞掉输出**：prelude 里的 `import` 可能打印警告，
+   * 那些不该出现在用户的程序输出里。
+   *
+   * ⚠️ 失败也不能让整个运行时不可用：补全层只是「多给几个模块」，
+   * 注入失败时用户仍能跑基础 Python —— 记一条日志比抛错更好。
+   */
+  const injectPrelude = (): void => {
+    try {
+      const result = execute(PYTHON_PRELUDE)
+      if (!result.ok) {
+        console.warn(`[python] 补全层注入失败：${result.error ?? '未知原因'}`)
+      }
+    } catch (error) {
+      console.warn(`[python] 补全层注入异常：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** 把一段源码交给 MicroPython 执行（内部用，含哨兵协议）。 */
+  function execute(source: string): PyRunResult {
+    output = []
+    outputChars = 0
+
+    /*
+     * 🔴 异常检测放在 **Python 侧**。
+     *
+     * `mp_js_do_exec` 在异常时不返回状态码（实测 `undefined`），
+     * 异常对象写进 `outPtr`，而解析那个指针的 C→JS 转换函数
+     * 属于 JS 互操作（我们刻意没实现）。
+     *
+     * ⇒ 用 try/except 把异常类型与消息**打印成一行哨兵**带回 JS。
+     */
+    const wrapped = [
+      `__mpy_src = ${JSON.stringify(source)}`,
+      'try:',
+      "    exec(compile(__mpy_src, '<tool>', 'exec'), {'__name__': '__main__'})",
+      'except Exception as __mpy_e:',
+      "    print('\\u0001MPYERR' + type(__mpy_e).__name__ + ': ' + str(__mpy_e))",
+    ].join('\n')
+
+    const runtime = exports as PyExports
+    const code = writeString(wrapped)
+    const outPtr = runtime.malloc(12)
+    let failedText = ''
+    try {
+      /*
+       * ⚠️ 补全层用的是**模块级** globals（它给 `itertools` 打补丁），
+       * 而用户代码走 `exec(..., {'__name__': '__main__'})` 的**新字典**。
+       * 两者互不干扰 —— 但补全层必须直接在 `__main__` 里跑（见 injectPrelude），
+       * 否则它改的是另一个命名空间里的模块对象（模块是全局单例，其实也生效）。
+       */
+      runtime.mp_js_do_exec(code.ptr, code.len, outPtr)
+    } catch (error) {
+      failedText = error instanceof Error ? error.message : String(error)
+    } finally {
+      runtime.free(code.ptr)
+      runtime.free(outPtr)
+    }
+
+    if (failedText !== '') {
+      return { ok: false, output: output.join(''), error: failedText }
+    }
+
+    const text = output.join('')
+    const sentinelIndex = text.indexOf('\u0001MPYERR')
+    if (sentinelIndex >= 0) {
+      const after = text.slice(sentinelIndex + 1)
+      const lineEnd = after.indexOf('\n')
+      const line = (lineEnd < 0 ? after : after.slice(0, lineEnd)).slice('MPYERR'.length)
+      return {
+        ok: false,
+        output: text.slice(0, sentinelIndex).trimEnd(),
+        error: line.trim() === '' ? 'Python 执行出错' : line.trim(),
+      }
+    }
+    return {
+      ok: true,
+      output: outputChars > MAX_OUTPUT_CHARS
+        ? `${text}\n…（输出已截断，共 ${outputChars} 字符）`
+        : text,
+    }
+  }
+
+  injectPrelude()
+
   return {
     run(source: string): PyRunResult {
       if (typeof source !== 'string' || source.trim() === '') {
@@ -385,62 +474,8 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
         return { ok: false, output: '', error: `代码超过 ${MAX_SOURCE_CHARS} 字符上限` }
       }
 
-      output = []
-      outputChars = 0
-
-      /*
-       * 🔴 异常检测放在 **Python 侧**。
-       *
-       * `mp_js_do_exec` 在异常时不返回状态码（实测 `undefined`），
-       * 异常对象写进 `outPtr`，而解析那个指针的 C→JS 转换函数
-       * 属于 JS 互操作（我们刻意没实现）。
-       *
-       * ⇒ 用 try/except 把异常类型与消息**打印成一行哨兵**带回 JS。
-       * 代价是多一层 exec，换来真实可读的错误。
-       */
-      const wrapped = [
-        `__mpy_src = ${JSON.stringify(source)}`,
-        'try:',
-        "    exec(compile(__mpy_src, '<tool>', 'exec'), {'__name__': '__main__'})",
-        'except Exception as __mpy_e:',
-        "    print('\\u0001MPYERR' + type(__mpy_e).__name__ + ': ' + str(__mpy_e))",
-      ].join('\n')
-
-      const runtime = exports as PyExports
-      const code = writeString(wrapped)
-      const outPtr = runtime.malloc(12)
-      try {
-        runtime.mp_js_do_exec(code.ptr, code.len, outPtr)
-      } catch (error) {
-        // C 侧 abort / longjmp：wasm 的执行状态已不可信，只能如实报告
-        return {
-          ok: false,
-          output: output.join(''),
-          error: error instanceof Error ? error.message : String(error),
-        }
-      } finally {
-        runtime.free(code.ptr)
-        runtime.free(outPtr)
-      }
-
-      const text = output.join('')
-      const sentinelIndex = text.indexOf('\u0001MPYERR')
-      if (sentinelIndex >= 0) {
-        const after = text.slice(sentinelIndex + 1)
-        const lineEnd = after.indexOf('\n')
-        const line = (lineEnd < 0 ? after : after.slice(0, lineEnd)).slice('MPYERR'.length)
-        return {
-          ok: false,
-          output: text.slice(0, sentinelIndex).trimEnd(),
-          error: line.trim() === '' ? 'Python 执行出错' : line.trim(),
-        }
-      }
-      return {
-        ok: true,
-        output: outputChars > MAX_OUTPUT_CHARS
-          ? `${text}\n…（输出已截断，共 ${outputChars} 字符）`
-          : text,
-      }
+      // 真正的执行逻辑在 execute() 里（它同时被补全层复用）
+      return execute(source)
     },
   }
 }
