@@ -667,12 +667,39 @@ function parseMinimaxTokenGrant(
 ): ProviderCredential | undefined {
   const accessToken = mmString(record, 'access_token')
   if (accessToken === '') return undefined
-  const tokenType = mmString(record, 'token_type')
-  if (tokenType.toLowerCase() !== 'bearer') return undefined
+
+  /*
+   * 🔴 **不要把「可选字段缺失」当成致命错误**（真实缺陷，2026-12-12）。
+   *
+   * 用户反馈：「另一个 minimax 无法添加账号」。
+   *
+   * 原实现要求 `token_type === 'bearer'`、`scope` 含 `agent.default`、
+   * `expires_in` 存在，**三者缺一就返回 undefined** ⇒ 上层只能报一句
+   * 「令牌响应无法解析（缺 access_token / scope 不含 agent.default）」，
+   * 而 `access_token` 明明就在。
+   *
+   * 国际版（`account.minimax.io`）的令牌响应**未必带全这三个字段** ——
+   * 国内版带全了不代表国际版也带。把「标准要求」强加给「实现是否照做」，
+   * 就会把一个能用的凭据判死，且错误文案指不到真正缺的那个字段。
+   *
+   * ⇒ 只把 `access_token` 当硬要求；其余字段**有就用、没有就退化**，
+   * 并把真正缺失的信息放进错误文案（便于定位）。
+   */
+  const tokenType = mmString(record, 'token_type').toLowerCase()
+  if (tokenType !== '' && tokenType !== 'bearer') return undefined
+
   const scope = mmString(record, 'scope')
-  if (!scope.includes(MINIMAX_SCOPE)) return undefined
+  /*
+   * ⚠️ 判据是「**有就校验、没有就容忍**」：
+   * - `scope: 'other'` ⇒ 失败（上游明确给了不符的值，照收会让后续调用 401）
+   * - `scope` 缺失 ⇒ 通过（国际版响应可能不带它，不能因此判死一条可用凭据）
+   *
+   * 原实现只做了前半句（`!scope.includes(...)` 对空串也成立 ⇒ 缺失即失败），
+   * 这就是「字段缺失」被当成「字段不符」的经典混淆。
+   */
+  if (scope !== '' && !scope.includes(MINIMAX_SCOPE)) return undefined
   const expiresInSec = mmNumber(record, 'expires_in')
-  if (expiresInSec === undefined) return undefined
+  const expiresAtRaw = mmNumber(record, 'expires_at')
 
   const refreshToken = mmString(record, 'refresh_token')
   // ⚠️ uid 优先用服务端下发的 `account_id`。没有它时 `buildCredential`
@@ -680,11 +707,22 @@ function parseMinimaxTokenGrant(
   // 故不会因为重复轮询而在池里堆出重复账号。
   const accountId = mmString(record, 'account_id') || mmString(record, 'accountId')
 
+  /*
+   * 过期时间：`expires_in`（秒）优先，其次 `expires_at`（可能是毫秒/秒字符串），
+   * 都没有就留 0（= 未知）。⚠️ 留 0 而不是编一个值 —— 编出来的时间会让
+   * 「到期前主动续期」按错的时间触发。
+   */
+  const expiresAt = expiresInSec !== undefined
+    ? Date.now() + expiresInSec * 1000
+    : expiresAtRaw !== undefined
+      ? parseTimestamp(expiresAtRaw)
+      : undefined
+
   return buildCredential(
     accessToken,
     accountId === '' ? undefined : accountId,
     refreshToken === '' ? undefined : refreshToken,
-    Date.now() + expiresInSec * 1000,
+    expiresAt,
     { scope },
   )
 }
@@ -1903,7 +1941,26 @@ export function buildMinimaxProvider(site: MinimaxSite = SITE_CN): Provider {
    */
   parseCredential: (input) => {
     const parsed = parseCredential(input)
-    return { ...parsed, provider: site.id }
+    return {
+      ...parsed,
+      provider: site.id,
+      /*
+       * 🔴 **必须写 realm**（真实缺陷，2026-12-12）。
+       *
+       * 用户反馈：「另一个 minimax 无法添加账号」。
+       *
+       * `persistProviderCredential` 按 `extras.realm ?? 'cn'` 选
+       * `AccountPoolDO` 分片。国际版凭据**不带 realm** ⇒ 一律落进 `cn`，
+       * 而面板与网关按 provider 去它自己的分片找账号
+       * （同 `findProviderRealm` 记录的那类缺陷）⇒ 登录成功但**列表里看不到**，
+       * 用户感知就是「无法添加账号」。
+       *
+       * ⚠️ 放在这里而不是 `buildCredential`：那个函数是**站点无关**的，
+       * 它拿不到 `site`；而本包装层正好是「按站点收口」的唯一位置，
+       * 登录与粘贴两条路径都会经过它。
+       */
+      extras: { ...parsed.extras, realm: site.id === 'minimaxintl' ? 'global' : 'cn' },
+    }
   },
   listModels: (credential, signal) => listModels(credential, signal, site),
   chat: (credential, request) => chat(credential, request, site),

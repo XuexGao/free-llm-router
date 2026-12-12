@@ -521,16 +521,57 @@ async function persistProviderCredential(
   now: number,
 ): Promise<Record<string, unknown>> {
   const providerId = credential.provider
-  const storageUid = storageUidFor(providerId, credential.uid)
-  const realm = credential.extras['realm'] ?? 'cn'
+  /*
+   * 🔴 **落库前补齐昵称**（真实缺陷，2026-12-12）。
+   *
+   * 用户反馈：「商汤和 qodercn 的用户名又不行了」。
+   *
+   * 根因：设备码/扫码登录的令牌响应里**没有用户名**，两个适配器都为此写了
+   * 补全函数（`fetchQoderUserNickname` / `enrichRaccoonCredential`），
+   * 但**没有任何地方调用它们** —— `fetchQoderUserNickname` 全仓库只有定义与注释。
+   *
+   * 于是 `nickname` 永远停在适配器的兜底值（qoder 是 `uid`，raccoon 是
+   * `Raccoon <uid>`），面板上显示成一串 UUID，看起来就是「用户名丢了」。
+   *
+   * ⚠️ 补全**必须在这里做**而不是在各登录分支：登录入口有 20 多处（设备码、
+   * 扫码、粘贴回调、API 密钥…），逐处加必然漏；而它们全部经由本函数落库。
+   *
+   * ⚠️ 补全失败**不能**影响落库（昵称只是展示信息）。
+   */
+  let finalCredential = credential
+  try {
+    if (providerId === 'qoder' || providerId === 'qodercn') {
+      const { fetchQoderUserNickname } = await import('./providers/qoder.js')
+      const name = await fetchQoderUserNickname(providerId, credential, AbortSignal.timeout(10_000))
+      if (name !== undefined && name.trim() !== '') {
+        finalCredential = { ...credential, nickname: name.trim() }
+      }
+    } else if (providerId === 'raccoon') {
+      const { enrichRaccoonCredential } = await import('./providers/raccoon.js')
+      const enriched = await enrichRaccoonCredential(credential, AbortSignal.timeout(10_000))
+      // ⚠️ 只有真拿到东西才采信：`enrich` 失败时**原样返回**，
+      // 直接赋值会把 uid 稳定化那次也算成功，实际什么都没补。
+      if (enriched.nickname !== credential.nickname || enriched.uid !== credential.uid) {
+        finalCredential = { ...credential, nickname: enriched.nickname }
+      }
+    }
+  } catch (error) {
+    console.warn(
+      `[login] ${providerId} 昵称补全失败（不影响登录）：`,
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+
+  const storageUid = storageUidFor(providerId, finalCredential.uid)
+  const realm = finalCredential.extras['realm'] ?? 'cn'
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
   await pool.createAccount(
-    { uid: storageUid, nickname: credential.nickname, realm, provider: providerId },
+    { uid: storageUid, nickname: finalCredential.nickname, realm, provider: providerId },
     now,
   )
   await pool.revive(storageUid, now)
-  await pool.putCredential(storageUid, credential, now)
-  return { done: true, provider: providerId, uid: storageUid, nickname: credential.nickname, realm }
+  await pool.putCredential(storageUid, finalCredential, now)
+  return { done: true, provider: providerId, uid: storageUid, nickname: finalCredential.nickname, realm }
 }
 
 /**
@@ -1799,7 +1840,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const providerId = body.provider ?? ''
     // ⚠️ 会话分片必须与**账号将要落入的分片**一致，否则轮询时找不到会话
     //（轮询按 realm 逐个分片查，见 `/admin/providers/login/poll`）。
-    const loginRealm = body.realm ?? (providerId === WORKBUDDY_INTL.id ? 'global' : 'cn')
+    /*
+     * ⚠️ 登录会话必须落在**账号将要落入的同一个分片**。
+     *
+     * `minimaxintl` 的凭据现在带 `extras.realm = 'global'`（见
+     * `minimax.ts` 的 `parseCredential` 包装），若会话仍存 `cn`，
+     * 就会出现「会话在 cn、账号在 global」的分裂 —— 轮询虽能跨分片找到会话，
+     * 但后续按 realm 的管理操作会两边都看不到完整状态。
+     */
+    const loginRealm = body.realm ?? (
+      providerId === WORKBUDDY_INTL.id || providerId === 'minimaxintl' ? 'global' : 'cn'
+    )
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(loginRealm))
 
     // ── qoder（阿里系，国际版）/ qodercn（中国版） ──
@@ -4035,6 +4086,62 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const counts = await stub.counts(realm, Date.now())
     return json({ realm, counts })
+  }
+
+  /*
+   * ── 回填昵称（一次性修复动作，可重复执行）──
+   *
+   * 用户反馈「商汤和 qodercn 的用户名不行」的**存量**数据修复。
+   *
+   * 根因见 `persistProviderCredential`：补全函数存在但从未被调用，
+   * 于是历史账号的 `nickname` 停留在 uid。上面的修复只对**新登录**生效，
+   * 已存在的账号要主动回填一次。
+   *
+   * ⚠️ 逐个账号走一次上游 `userinfo` —— 那是唯一能拿到真名的来源。
+   * 失败**不阻断**其余账号（用 allSettled 语义逐个 try）。
+   */
+  if (path === '/admin/accounts/refill-nicknames' && request.method === 'POST') {
+    const realm = url.searchParams.get('realm') ?? 'cn'
+    const refillPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const refillAccounts = await refillPool.listAccounts(realm, Date.now())
+    const results: Array<{ uid: string, from: string, to: string, ok: boolean }> = []
+    for (const account of refillAccounts) {
+      const pid = account.provider ?? ''
+      if (pid !== 'qoder' && pid !== 'qodercn' && pid !== 'raccoon') continue
+      try {
+        const cred = (await (refillPool.getCredential(account.uid) as Promise<unknown>)) as
+          | ProviderCredential
+          | undefined
+        if (cred === undefined) continue
+        let name: string | undefined
+        if (pid === 'qoder' || pid === 'qodercn') {
+          const { fetchQoderUserNickname } = await import('./providers/qoder.js')
+          name = await fetchQoderUserNickname(pid, cred, AbortSignal.timeout(10_000))
+        } else {
+          const { enrichRaccoonCredential } = await import('./providers/raccoon.js')
+          const enriched = await enrichRaccoonCredential(cred, AbortSignal.timeout(10_000))
+          if (enriched.nickname !== cred.nickname) name = enriched.nickname
+        }
+        const target = (name ?? '').trim()
+        if (target === '' || target === account.nickname) {
+          results.push({ uid: account.uid, from: account.nickname, to: account.nickname, ok: false })
+          continue
+        }
+        await refillPool.createAccount(
+          { uid: account.uid, nickname: target, realm, provider: pid },
+          Date.now(),
+        )
+        results.push({ uid: account.uid, from: account.nickname, to: target, ok: true })
+      } catch (error) {
+        results.push({
+          uid: account.uid,
+          from: account.nickname,
+          to: error instanceof Error ? error.message.slice(0, 80) : 'error',
+          ok: false,
+        })
+      }
+    }
+    return json({ realm, updated: results.filter((r) => r.ok).length, results })
   }
 
   // ── 账号列表 ──

@@ -362,4 +362,17 @@ export function nicknameWorthUpdating(current: string, next: string, uid: string
     || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmedCurrent)
     // `Raccoon pu-01a1365c-9780-…` / `qoder:pu-…` 这类「名字 + uuid」拼接
     || /^(Raccoon|qoder|qodercn|gemini)\s*[: ]?\s*(pu-)?[0-9a-f]{8}-[0-9a-f]{4}/i.test(trimmedCurrent)
+    /*
+     * 🔴 `<供应商>-<十六进制>` 也属于「没有信息量」（真实缺陷，2026-12-12）。
+     *
+     * 实测线上是 `raccoon-47470655` / `raccoon-129f45a5` —— 供应商名 + 8 位十六进制，
+     * 显然是兜底产物（由 `Raccoon ${uid}` 之类拼出来的），但**不匹配上面任何一条**：
+     * 它既不是纯 uuid（6 位以下），也没有 `pu-` 前缀。
+     *
+     * 结果就是回填时被判成「现有名字更有信息量」而跳过，
+     * 用户看到的是「修了但名字没变」。
+     *
+     * ⚠️ 限定为**已知供应商名 + 十六进制**，避免误伤真人取名（如 `alice-2`）。
+     */
+    || /^(raccoon|qoder|qodercn|gemini|minimax)[-_][0-9a-f]{6,}$/i.test(trimmedCurrent)
 }

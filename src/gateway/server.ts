@@ -1330,10 +1330,19 @@ async function handleProviderChat(input: {
             }
           }
         } catch (refreshError) {
-          console.error(
-            `[refresh] ${providerId} 续期失败：`,
-            refreshError instanceof Error ? refreshError.message : String(refreshError),
-          )
+          /*
+           * 🔴 **续期失败原因必须留给用户看**（真实缺陷，2026-12-12）。
+           *
+           * 这个 catch 分支以前只 `console.error`，`refreshFailure` 仍然是空串，
+           * 于是最终返回给用户的是**原始 401**（`invalid access token`）——
+           * 而真实原因可能是「refresh_token 已失效，请重新登录」。
+           * 两者的处置完全不同：前者让人以为账号坏了，后者是明确的重登录指引。
+           *
+           * 下面的 `!upstream.ok` 分支早就把 `refreshFailure` 拼进文案了
+           *（见 1564 行），只有这条 catch 路径漏了 —— 又是「同一个 bug 只修一半」。
+           */
+          refreshFailure = refreshError instanceof Error ? refreshError.message : String(refreshError)
+          console.error(`[refresh] ${providerId} 续期失败：`, refreshFailure)
         }
       }
 
@@ -1379,7 +1388,17 @@ async function handleProviderChat(input: {
         if (ctx !== undefined) ctx.waitUntil(t)
       }
 
-      lastError = { status: 502, message }
+      /*
+       * ⚠️ 有 `refreshFailure` 时必须拼进文案（catch 分支唯一能看到它的地方）。
+       * 否则用户只看到上游那句 `invalid access token`，而真相是
+       * 「refresh_token 已失效，请重新登录」—— 两者的下一步动作完全不同。
+       */
+      lastError = {
+        status: 502,
+        message: refreshFailure === ''
+          ? message
+          : `${message}（自动续期也失败了：${refreshFailure.slice(0, 200)}）`,
+      }
       // 传输层失败：换号可能有用（也可能是本地出口抖动）
       continue
     }
