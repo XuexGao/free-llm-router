@@ -1,0 +1,130 @@
+/**
+ * 服务端工具的**客户端封装**（纯传输层，不含任何工具实现）。
+ *
+ * ## 这个文件只做三件事
+ *
+ * 1. 从 `/chat/api/tools` 取工具定义（OpenAI `tools` 形状，**服务端下发**）；
+ * 2. 把定义原样放进 `/v1/chat/completions` 的请求体；
+ * 3. 把模型给的 `tool_calls` 交给 `/chat/api/tools` 在 **Worker 里**执行。
+ *
+ * ## ⚠️ 为什么工具实现不在这个文件里
+ *
+ * 第一版把工具（算术解析器、文本统计…）写在浏览器里，理由是「安全边界」。
+ * 那个判断带来一个真实代价：**工具能力被锁死在浏览器** ——
+ * HTTP 抓取、哈希、密码学随机都做不了，而它们恰恰是「有用」的那部分。
+ *
+ * ⇒ 改为服务端执行，安全责任显式化：
+ * - 工具实现不在客户端 ⇒ 改前端**绕不过** SSRF 校验；
+ * - 白名单 / 参数校验 / SSRF / 体积上限全在 `src/chat/tools.ts`；
+ * - 这个文件退化成传输层，**没有任何逻辑可被注入**。
+ *
+ * ⚠️ 定义**必须由服务端下发**：前端抄一份 schema 会与执行器的参数校验
+ * 必然漂移（症状是「模型调了但参数总对不上」，而两边代码看着都对）。
+ */
+
+/** 缓存的定义（一次会话内只取一次；失败允许重取）。 */
+let cachedDefinitions = null
+let cachedCatalog = null
+
+/**
+ * 取工具定义。
+ *
+ * ## 🔴 失败必须重试、且**不能把失败缓存下来**（真实缺陷，2026-12-11）
+ *
+ * 第一版只在进入应用时取一次，失败就返回空数组，而 `cachedDefinitions`
+ * 被置成 `[]`（非 `null`）⇒ **整个会话的工具能力被永久关掉**。
+ *
+ * 症状极具迷惑性：界面看起来完全正常（「工具 ×0」），但模型收到不带
+ * `tools` 的请求，只会说「我没有可用的工具」—— 用户以为是模型不支持。
+ *
+ * 在网络抖动时尤其容易触发：实测该端点偶发 5–10 s 或直接超时。
+ *
+ * ⇒ 两条纪律：
+ * 1. **只有成功才缓存**（失败保持 `null`，下次调用会重取）；
+ * 2. **带超时 + 重试**，避免一次抖动就把功能废掉一整场会话。
+ *
+ * @param {(path: string, init?: object) => Promise<{ok: boolean, status: number, body: unknown}>} api
+ *   调用方注入的请求函数（它负责带密钥；**本模块不碰密钥**）
+ */
+export async function loadToolDefinitions(api) {
+  if (cachedDefinitions !== null) {
+    return { definitions: cachedDefinitions, catalog: cachedCatalog ?? [] }
+  }
+
+  // 重试 3 次：网络类失败通常是瞬时的，第 2/3 次往往就成功
+  const ATTEMPTS = 3
+  for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
+    const res = await api('/chat/api/tools')
+    const body = res.body
+    const definitions = body !== null && typeof body === 'object' && Array.isArray(body.definitions)
+      ? body.definitions
+      : []
+    if (res.ok && definitions.length > 0) {
+      cachedDefinitions = definitions
+      cachedCatalog = Array.isArray(body.tools) ? body.tools : []
+      return { definitions: cachedDefinitions, catalog: cachedCatalog }
+    }
+    // ⚠️ 401/403 是**权限问题**，重试没有意义 —— 直接放弃（但不缓存）
+    if (res.status === 401 || res.status === 403) break
+    if (attempt < ATTEMPTS) {
+      // 指数退避：0 抖动 → 直接短等，用户体验上无感
+      await new Promise((resolve) => setTimeout(resolve, attempt * 400))
+    }
+  }
+  // ⚠️ 失败**不写缓存**：下次（例如发送消息前）还会重试
+  return { definitions: [], catalog: [] }
+}
+
+/** 丢掉缓存（换密钥/重连时调用）。 */
+export function resetToolCache() {
+  cachedDefinitions = null
+  cachedCatalog = null
+}
+
+/**
+ * 执行一个工具调用（**在 Worker 里跑**）。
+ *
+ * @returns `{ok, content, summary}`；`content` 永远是可回灌给模型的字符串
+ */
+export async function runToolRemotely(api, name, rawArguments, model) {
+  const res = await api('/chat/api/tools', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name,
+      // ⚠️ 传**字符串**：模型给的就是 JSON 字符串，
+      // 由服务端解析可以保证「谁来 parse」只有一处
+      arguments: typeof rawArguments === 'string' ? rawArguments : JSON.stringify(rawArguments ?? {}),
+      model: typeof model === 'string' ? model : '',
+    }),
+  })
+  if (res.status === 401) {
+    return { ok: false, content: '密钥已失效，工具无法执行' }
+  }
+  /*
+   * 🔴 **把「沙箱预算超了」翻译成模型能据此调整的话**（真实缺陷，2026-12-11）。
+   *
+   * 症状：模型跑一个对百万元素求和/筛法的脚本，Worker **CPU 超限被强制终止**
+   * （Free 计划 10 ms），前端只拿到 5xx 或空响应 —— 于是工具卡片显示一个
+   * **空白失败**，模型不知道发生了什么，只好重试同样的写法，几轮下来
+   * 用户看到的就是「运行一半就终止」。
+   *
+   * ⇒ 明确告诉模型「规模太大」并给出改法，它下一轮就会自动缩小规模。
+   */
+  if (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 0) {
+    return {
+      ok: false,
+      content: '沙箱执行超出预算被终止（脚本规模太大或网络中断）。'
+        + '请把规模降到约 10 万次基本操作以内，避免对百万元素做 sum/max/min/排序或百万级筛法。',
+    }
+  }
+  if (res.body === null || typeof res.body !== 'object') {
+    return { ok: false, content: `工具执行失败（HTTP ${res.status}）` }
+  }
+  const body = res.body
+  return {
+    ok: body.ok === true,
+    content: typeof body.content === 'string' ? body.content : '',
+    summary: typeof body.summary === 'string' ? body.summary : undefined,
+  }
+}

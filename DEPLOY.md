@@ -4,10 +4,68 @@
 
 | 项 | 值 |
 |---|---|
-| **对外入口** | <https://<你的域名>> |
-| **绑定方式** | **Worker Route**（`<你的域名>/*` → `free-llm-router`），**不是** Custom Domain |
-| 备用入口 | <https://free-llm-router.<你的子域>.workers.dev> |
-| 管理面板 | <https://<你的域名>/panel/> |
+| **对外入口** | **`https://api.xiegao.top`**（Worker Route，`api.xiegao.top/*` → `free-llm-router`） |
+| **管理面板** | <https://api.xiegao.top/panel/> |
+| **聊天应用** | <https://api.xiegao.top/chat/> |
+| 备用入口 | ⚠️ **`*.workers.dev` 在当前网络区域已不可用** —— 见下 |
+
+## 🔴 `*.workers.dev` 不可用时的排查与结论（2026-12-11 实测）
+
+**现象**：`https://<worker>.<subdomain>.workers.dev` 一律返回
+`error code: 1101 · Worker threw exception`，浏览器标题就是
+「Worker threw exception | …workers.dev | Cloudflare」。
+
+**排除过程**（每一步都在缩小范围，不要跳步）：
+
+| 检查 | 结果 | 说明 |
+|---|---|---|
+| 同一子域下的**其它** Worker（含此前正常的 `nodewarden`） | 同样 1101 | ⇒ 不是我这一个 Worker 的问题 |
+| 部署一个 **Hello World** Worker | 同样 1101 | ⇒ 不是代码问题 |
+| Cloudflare GraphQL `workersInvocationsAdaptive` | **这些请求一次都没被记录** | ⇒ 请求在**边缘**就失败，压根没进 Worker |
+| 换 **自定义域 / Route**（`api.xiegao.top`） | **立即 200** | ⇒ 不是账号、不是配额、不是代码 |
+| 账号状态 / subdomain / 迁移 / secrets | 全部正常 | ⇒ 平台侧账号无异常 |
+
+**结论**：`workers.dev` 这个**共享域名**在该账号所处的网络区域被阻断，
+而**自有域名走 Route 完全正常**。
+
+**⇒ 部署到自有域名是这里唯一可用的入口，不是「可选优化」。**
+
+⚠️ 排查时两个**假线索**会把人带偏，都实测遇到过：
+
+1. 经本机代理访问时返回的是 `500`（而不是 1101），**看起来像 Worker 崩了**；
+   而直连才发现是连接超时 / 边缘拒绝。⇒ 判断「服务端是否正常」时，
+   **先确认网络路径**，不要拿代理返回的状态码当结论。
+2. `wrangler tail` 在这个网络下**连不上**（`ETIMEDOUT`），拿不到实时日志。
+   ⇒ 改问 GraphQL 分析接口：**「请求有没有被记录」**这一个问题，
+   就能把「Worker 抛异常」与「请求没到 Worker」区分开 —— 而这两者的
+   修复方向完全相反。
+
+## 重新部署
+
+```bash
+# 认证（二选一）
+npx wrangler login
+# 或
+export CLOUDFLARE_API_TOKEN=<token>   # 需 "Edit Cloudflare Workers" 权限
+
+npm install
+npm run deploy
+```
+
+**secret 已设置**，重新部署不需要重设（`wrangler deploy` 不会清除已有 secret）。
+
+⚠️ **`/chat` 需要一个额外的 DO 迁移**：`ChatStoreDO` 是通过
+**追加的 `v2` tag** 落地的，见 `wrangler.jsonc` 的 `migrations`。
+不要改 `v1`（它已应用过，改动会被拒绝；删掉会丢账号池存储）。
+
+```bash
+# 部署后自检（含 /chat）
+BASE=https://api.xiegao.top
+KEY=<你的 API_KEY>
+curl -s "$BASE/healthz"
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE/chat/"
+curl -s -H "Authorization: Bearer $KEY" "$BASE/chat/api/status"   # {"ok":true,...}
+```
 
 > ⚠️ **绑定方式为什么是 Route 而不是 Custom Domain**（2026-10-11 变更）
 >
@@ -34,20 +92,6 @@
 
 > `/` 根路径返回 **401**（需密钥）—— 这是刻意的，避免被扫到。
 > 面板在 `/panel/`，它本身不含敏感数据，但所有数据接口都要 `Authorization`。
-
-## 重新部署
-
-```bash
-# 认证（二选一）
-npx wrangler login
-# 或
-export CLOUDFLARE_API_TOKEN=<token>   # 需 "Edit Cloudflare Workers" 权限
-
-npm install
-npm run deploy
-```
-
-**secret 已设置**，重新部署不需要重设。
 
 ## ⚠️ 两个容易踩的坑（都实测踩过）
 
@@ -76,11 +120,44 @@ curl -X PUT -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/j
 | secret | 用途 | 未设置的后果 |
 |---|---|---|
 | `API_KEY` | 面板与全部 API 的口令 | 所有请求 401（fail-closed） |
-| `CREDENTIAL_KEY` | 凭据 AES-GCM 加密密钥 | **拒绝写入凭据**（不静默明文落盘） |
+| `CREDENTIAL_KEY` | 凭据 AES-GCM 加密密钥，**同时**用于派生 `/chat` 的隔离分区 | **拒绝写入凭据**（不静默明文落盘）；`/chat` 返回 503 |
+
+> ⚠️ `CREDENTIAL_KEY` **定下来就不要换**：换掉之后已有凭据解不开，
+> 且 `/chat` 的分区名全部变化 —— 表现为「聊天记录全没了」
+>（其实还在旧分区里，只是再也走不到）。
 
 ```bash
 openssl rand -base64 32 | npx wrangler secret put API_KEY
 openssl rand -base64 32 | npx wrangler secret put CREDENTIAL_KEY
+```
+
+### `/chat` 需要额外的 DO 迁移（**已包含在 `wrangler.jsonc` 里**）
+
+`/chat` 用一个新的 Durable Object 类 `ChatStoreDO`（每个子 API Key 一个实例）。
+它的迁移是**追加**的 `v2`：
+
+```jsonc
+"migrations": [
+  { "tag": "v1", "new_sqlite_classes": ["AccountPoolDO", "TaskRunnerDO"] },
+  { "tag": "v2", "new_sqlite_classes": ["ChatStoreDO"] }
+]
+```
+
+> ⚠️ **不要改 `v1`**：那个 tag 已经在线上应用过，改动会被 Cloudflare 拒绝；
+> 而删掉它会让两个**已有 DO 的存储**失去归属 —— 那会丢账号池。
+> 新增的类一律**追加新 tag**。
+
+> ⚠️ 用 `new_sqlite_classes`（**不是** `new_classes`）：Free 计划只支持 SQLite 后端。
+
+部署后验证：
+
+```bash
+BASE=https://<你的域名>
+KEY=<你的 API_KEY>
+
+curl -s "$BASE/chat/" -o /dev/null -w '%{http_code}\n'                       # 200
+curl -s -H "Authorization: Bearer $KEY" "$BASE/chat/api/status"            # {"ok":true,...}
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE/chat/api/status"           # 401（未带密钥）
 ```
 
 ## 其他可选配置

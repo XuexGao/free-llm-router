@@ -1,14 +1,14 @@
 /**
- * 管理面板的静态资源与安全响应头。
+ * 管理面板与 `/chat` 的静态资源、安全响应头。
  *
  * ## 资源怎么进 Worker
  *
- * 用 Wrangler 的 **Text 模块规则**（`wrangler.jsonc` 的 `rules`）把三个文件
+ * 用 Wrangler 的 **Text 模块规则**（`wrangler.jsonc` 的 `rules`）把源文件
  * 作为字符串 import 进来，无需构建步骤、无需 Worker Static Assets。
  *
  * ⚠️ 为什么不用 Workers Static Assets：那需要额外的 `assets` binding 与路由优先级
- * 配置，而本项目只有 3 个文件、且必须挂在 `/panel/*` 前缀下并**统一加安全头**。
- * Text import 更直接，也让「安全头对所有面板响应生效」只有一处实现。
+ * 配置，而本项目只有少数几个文件、且必须挂在各自前缀下并**统一加安全头**。
+ * Text import 更直接，也让「安全头对所有响应生效」只有一处实现。
  *
  * ## 为什么 JS 单独一个文件，而不是内联进 HTML
  *
@@ -19,7 +19,7 @@
  * ## 为什么页面本身不需要鉴权，而数据接口必须鉴权
  *
  * 页面不含任何敏感信息（不知道有哪些账号、也不知道 token）。
- * 真正的数据都在 `/admin/*` 与 `/v1/*` 后面，**一律要 Bearer 密钥**。
+ * 真正的数据都在 `/admin/*`、`/v1/*` 与 `/chat/api/*` 后面，**一律要 Bearer 密钥**。
  * 用户把密钥粘进页面（存 localStorage），页面再带 `Authorization` 头请求。
  *
  * ⚠️ 刻意**不用 cookie**：cookie 会被浏览器自动附带，需要额外的 CSRF 防护；
@@ -34,34 +34,26 @@ import panelCss from './assets/style.css.txt'
 // ⚠️ 面板 JS 的源文件名带 `.txt` 后缀（`app.js.txt`）。
 // 原因：esbuild 对 `.js` 文件有自己的 loader 解析，**不会**套用 Wrangler 的
 // Text 规则 —— 实测报错 `No matching export in "app.js" for import "default"`。
-// 用 `.js.txt` 让 Text 规则生效；服务时仍以 `application/javascript` 返回
-// （见下方 panelAsset 的 content-type），因此浏览器侧完全无感。
+// 用 `.js.txt` 让 Text 规则生效；服务时仍以 `application/javascript` 返回。
 import panelJs from './assets/app.js.txt'
 import loginHtml from './assets/login.html'
 import loginJs from './assets/login.js.txt'
 
-/**
- * 内容安全策略（严格版，**无需 unsafe-inline**）。
- *
- * - `default-src 'none'`：默认全禁，逐个开口；
- * - `script-src 'self'`：只跑同源的 `app.js`；
- * - `style-src 'self' 'unsafe-inline'`：允许内联样式属性（**不会导致脚本执行**）；
- * - `connect-src 'self'`：前端 fetch 只能打本服务（防把密钥发去外部域）；
- * - `frame-ancestors 'none'`：禁止被 iframe 嵌套（防点击劫持）；
- * - `base-uri 'none'`：禁止注入 `<base>` 改写相对路径；
- * - `form-action 'none'`：**仅用于不含表单的页面**（面板 app.js 全用 fetch，没有 `<form>`）。
- *
- * ⚠️⚠️ **登录页必须用另一套 CSP**（见 `CSP_LOGIN`）——
- * `/login` 有一个真实的 `<form>`，而 `form-action 'none'` 会把它**拦掉**：
- * 浏览器每提交一次都在控制台报一条 CSP 违规。实测（Firefox + BiDi 审计）：
- * 点「登录」后固定出现
- * `blocked ... (form-action) at /login because it violates "form-action 'none'"`。
- *
- * 功能上它「碰巧能用」——因为 `login.js` 在 `onsubmit` 里
- * `e.preventDefault()` 后用 fetch 自己发请求，表单从未真的导航。
- * 但这是一条**真实上报的错误**，且把「全站 form-action:none」
- * 这个真实防线退化成了噪音：真正的表单劫持会被淹没。
- */
+// ── /chat 的资源 ──
+import chatHtml from './assets/chat.html'
+import chatCss from './assets/chat.css.txt'
+// ⚠️ 聊天前端拆成**四个文件**（app / markdown / highlight / 未来可能更多）。
+// 每个都必须单独一条 Text 规则（见 wrangler.jsonc 的 `rules` 通配），
+// 且必须**按依赖顺序**在 HTML 里加载或用 ES module 的 import 串起来。
+//
+// 这里的取舍：用 **原生 ES module**（`type="module"` + `import`），
+// 而不是四个 `<script>` 顺序加载 —— 后者依赖加载顺序，一旦某个文件被
+// 缓存成旧版本就会出现「函数未定义」的诡异报错，而 module 的依赖图由浏览器保证。
+import chatApp from './assets/chat-app.js.txt'
+import chatMarkdown from './assets/chat-markdown.js.txt'
+import chatHighlight from './assets/chat-highlight.js.txt'
+import chatTools from './assets/chat-tools.js.txt'
+
 /**
  * 站点图标（内联 SVG，**HTML 与 /favicon.ico 共用同一份**）。
  *
@@ -98,6 +90,32 @@ export const FAVICON_DATA_URI =
   + 'bGUgY3g9IjE4IiBjeT0iNSIgcj0iMiIvPjxwYXRoIGQ9Ik04IDE5aDZhNCA0IDAgMCAwIDAtOEgxMGE0'
   + 'IDQgMCAwIDEgMC04aDYiLz48L2c+PC9zdmc+'
 
+/**
+ * 内容安全策略（严格版，**无需 unsafe-inline**）。
+ *
+ * - `default-src 'none'`：默认全禁，逐个开口；
+ * - `script-src 'self'`：只跑同源的脚本；
+ * - `style-src 'self' 'unsafe-inline'`：允许内联样式属性（**不会导致脚本执行**）；
+ * - `connect-src 'self'`：前端 fetch 只能打本服务（防把密钥发去外部域）；
+ * - `img-src 'self' data:`：不加载远端图片（与「不渲染 Markdown 图片」一致）；
+ * - `frame-ancestors 'none'`：禁止被 iframe 嵌套（防点击劫持）；
+ * - `base-uri 'none'`：禁止注入 `<base>` 改写相对路径；
+ * - `form-action 'none'`：**仅用于不含表单的页面**（面板 app.js 全用 fetch）。
+ *
+ * ⚠️⚠️ **登录页必须用另一套 CSP**（见 `CSP_LOGIN`）——
+ * `/login` 有一个真实的 `<form>`，而 `form-action 'none'` 会把它**拦掉**：
+ * 浏览器每提交一次都在控制台报一条 CSP 违规。实测（Firefox + BiDi 审计）：
+ * 点「登录」后固定出现
+ * `blocked ... (form-action) at /login because it violates "form-action 'none'"`。
+ *
+ * 功能上它「碰巧能用」——因为 `login.js` 在 `onsubmit` 里
+ * `e.preventDefault()` 后用 fetch 自己发请求，表单从未真的导航。
+ * 但这是一条**真实上报的错误**，且把「全站 form-action:none」
+ * 这个真实防线退化成了噪音：真正的表单劫持会被淹没。
+ */
+/**
+ * 站点图标常量见上（`FAVICON_SVG`）。
+ */
 export const CSP =
   "default-src 'none'; " +
   "script-src 'self'; " +
@@ -121,6 +139,30 @@ export const CSP =
  * 真正要防的东西，只是把边界从「完全不能提交」放宽到「只能提交给自己」。
  */
 export const CSP_LOGIN =
+  "default-src 'none'; " +
+  "script-src 'self'; " +
+  "style-src 'self' 'unsafe-inline'; " +
+  "connect-src 'self'; " +
+  "img-src 'self' data:; " +
+  "form-action 'self'; " +
+  "frame-ancestors 'none'; " +
+  "base-uri 'none'"
+
+/**
+ * `/chat` 专用的 CSP：与 `CSP` 只差 `form-action`。
+ *
+ * ## 为什么聊天页需要放开 `form-action`
+ *
+ * 聊天页的「连接密钥」是一个真实的 `<form>`（用户按 Enter 提交）。
+ * 与登录页**完全同因**：`form-action 'none'` 会把它拦掉并持续在控制台报错。
+ *
+ * ⚠️ 同样只放开到 `'self'` —— 即便 JS 失效，表单也绝不可能把密钥
+ * 提交到外部域名。
+ *
+ * ⚠️ 其余项**必须与 `CSP` 逐字一致**：聊天页渲染的是**不可信内容**
+ *（模型输出），它的 XSS 面比面板更大，绝不能顺手放宽 `script-src`。
+ */
+export const CSP_CHAT =
   "default-src 'none'; " +
   "script-src 'self'; " +
   "style-src 'self' 'unsafe-inline'; " +
@@ -173,6 +215,17 @@ export function loginSecurityHeaders(): Record<string, string> {
   return { ...securityHeaders(), 'content-security-policy': CSP_LOGIN }
 }
 
+/**
+ * 聊天页的安全头（与 `securityHeaders()` 只差 CSP 的 `form-action`）。
+ *
+ * ⚠️ `referrer-policy: no-referrer` 对聊天页尤其重要：消息内容可能在
+ * URL 里（当前没有，但将来若做「分享会话」就会），Referer 泄漏会把
+ * 会话 id 带给第三方。这里提前钉死。
+ */
+export function chatSecurityHeaders(): Record<string, string> {
+  return { ...securityHeaders(), 'content-security-policy': CSP_CHAT }
+}
+
 /** 面板静态资源路由表（路径 → 内容与类型）。 */
 export function panelAsset(path: string): { body: string; contentType: string } | undefined {
   switch (path) {
@@ -188,6 +241,43 @@ export function panelAsset(path: string): { body: string; contentType: string } 
       return { body: loginHtml, contentType: 'text/html; charset=utf-8' }
     case '/panel/login.js':
       return { body: loginJs, contentType: 'application/javascript; charset=utf-8' }
+    default:
+      return undefined
+  }
+}
+
+/**
+ * `/chat` 静态资源路由表。
+ *
+ * ## 为什么三个 JS 文件都走 `/chat/` 前缀而不是各自建目录
+ *
+ * 它们只在聊天页用，且必须共享同一个 CSP 与缓存策略。
+ * 放在一个前缀下让「哪些资源属于聊天应用」一目了然 ——
+ * 将来要整体下线 `/chat` 只需删掉这一个函数与它的路由。
+ *
+ * ## ⚠️ 缓存策略：`no-store` 而不是长缓存
+ *
+ * 聊天前端的 JS 与 HTML **必须**每次校验。原因是这三者是一个整体：
+ * 若 HTML 被缓存成新版而 JS 是旧版（或反之），会出现「函数不存在」
+ * 这类极难归因的报错。`securityHeaders()` 已经给了 `no-store`，这里继承。
+ */
+export function chatAsset(path: string): { body: string; contentType: string } | undefined {
+  switch (path) {
+    case '/chat':
+    case '/chat/':
+      return { body: chatHtml, contentType: 'text/html; charset=utf-8' }
+    case '/chat/style.css':
+      return { body: chatCss, contentType: 'text/css; charset=utf-8' }
+    case '/chat/app.js':
+      return { body: chatApp, contentType: 'application/javascript; charset=utf-8' }
+    // ⚠️ 三个模块文件：浏览器按 `import` 图自己去取，路径必须与
+    // chat-app.js.txt 里的 import 说明符**逐字一致**。
+    case '/chat/markdown.js':
+      return { body: chatMarkdown, contentType: 'application/javascript; charset=utf-8' }
+    case '/chat/highlight.js':
+      return { body: chatHighlight, contentType: 'application/javascript; charset=utf-8' }
+    case '/chat/tools.js':
+      return { body: chatTools, contentType: 'application/javascript; charset=utf-8' }
     default:
       return undefined
   }

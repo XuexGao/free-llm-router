@@ -26,7 +26,7 @@ for f in tests/*.test.ts; do
     --bundle --format=esm --platform=node \
     --external:cloudflare:workers \
     --loader:.html=text --loader:.css.txt=text --loader:.js.txt=text \
-    --loader:.wasm=file \
+    --loader:.wasm=base64 --define:__MPY_WASM_BASE64__=true \
     --outfile="$OUT/$name.test.mjs" --log-level=warning
 done
 

@@ -1321,26 +1321,37 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   const payload = new TextEncoder().encode(JSON.stringify(body))
   const url = `${CODEARTS_CHAT_BASE}/chat/completions`
 
-  const extraSignedHeaders = isCodeArtsBenefitModel(request.model) ? { maas_type: 'benefit' } : undefined
-  const signed = await signRequestHuawei(
-    credential.extras.ak ?? '',
-    credential.extras.sk ?? '',
-    credential.accessToken,
-    'POST',
-    url,
-    payload,
-    extraSignedHeaders,
-  )
-  const headers = signedHeadersToHeaders(signed)
-  headers.set('Content-Type', 'application/json')
-  // Chat-Id / Session-Id 参与服务端的前缀缓存与并发会话计数
-  // （`llm-adapter.ts:1162-1164`）；每次请求新生成即可。
-  headers.set('Chat-Id', crypto.randomUUID().replaceAll('-', ''))
-  headers.set('Session-Id', crypto.randomUUID().replaceAll('-', ''))
-  headers.set('lang', 'en')
+  const isBenefit = isCodeArtsBenefitModel(request.model)
 
-  try {
+  /**
+   * 发一次请求；`benefit` 为真时带上 `maas_type`（且该头参与签名）。
+   *
+   * ⚠️ 这个内联函数存在的唯一理由是**能发两次**（见下面的回退）。
+   */
+  const send = async (benefit: boolean): Promise<Response> => {
+    const extraSignedHeaders = benefit ? { maas_type: 'benefit' } : undefined
+    const signed = await signRequestHuawei(
+      credential.extras.ak ?? '',
+      credential.extras.sk ?? '',
+      credential.accessToken,
+      'POST',
+      url,
+      payload,
+      extraSignedHeaders,
+    )
+    const headers = signedHeadersToHeaders(signed)
+    headers.set('Content-Type', 'application/json')
+    // Chat-Id / Session-Id 参与服务端的前缀缓存与并发会话计数
+    // （`llm-adapter.ts:1162-1164`）；每次请求新生成即可。
+    headers.set('Chat-Id', crypto.randomUUID().replaceAll('-', ''))
+    headers.set('Session-Id', crypto.randomUUID().replaceAll('-', ''))
+    headers.set('lang', 'en')
     return await fetch(url, { method: 'POST', headers, body: payload, signal: request.signal })
+  }
+
+  let response: Response
+  try {
+    response = await send(isBenefit)
   } catch (error) {
     throw new ProviderError({
       provider: 'codearts',
@@ -1348,6 +1359,42 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
       retryable: true,
     })
   }
+
+  /*
+   * ## benefit 专用的**一次性回退**（新增，2026-12-11）
+   *
+   * 实测现象：`glm-5.3-flash`（benefit 模型）恒回
+   * `InferHub.APIG.0101.404 The API does not exist or has not been published
+   * in the environment`，而同一账号打 `deepseek-v4.1-flash` 回的是
+   * `TM.000010051 无权调用该模型` —— **两种错误、同一个账号**，
+   * 说明是一条通道没发布、另一条发布了但无权限。
+   *
+   * 参考实现只处理了「HTTP 200 + 流内 `InferHub.4004.200 benefit not found`」
+   * 这一种形态（去掉头重试）。而 APIG 的 0101 是**非 2xx**，
+   * 原实现直接把它透传出去，于是用户看到「API 不存在」这种无从下手的报错。
+   *
+   * ⇒ 这里补一条：**benefit 请求返回非 2xx 时，去掉头重试一次**。
+   *
+   * ⚠️ 三条约束，缺一条都会变糟：
+   * 1. **只重试一次**（无限重试会把上游打成风控目标）；
+   * 2. **只在发出了 benefit 头时才重试**（否则是无意义的重复请求）；
+   * 3. **重试前先把响应体读完并丢弃** —— 不读会在 Workers 上泄漏连接
+   *    （referenced: 本项目在别处记录的「未消费 body」问题）。
+   */
+  if (isBenefit && !response.ok) {
+    try { await response.arrayBuffer() } catch { /* 读不到也无所谓，本来就要丢弃 */ }
+    try {
+      const retry = await send(false)
+      if (retry.ok) return retry
+      // 重试也失败：把**重试的**响应返回（它的报错更可能是真实原因：
+      // 不走 benefit 通道时的鉴权/配额错误）
+      return retry
+    } catch {
+      // 重试网络失败：保留原始响应（至少它带着 4xx/5xx 的可读原因）
+    }
+  }
+
+  return response
 }
 
 // ── 积分：余额与签到 ──

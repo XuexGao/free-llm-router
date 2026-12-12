@@ -1,0 +1,1397 @@
+/*
+ * /chat 样式 —— **照 DSH 自身的设计令牌复刻**。
+ *
+ * ## 令牌来源（不是猜的）
+ *
+ * 取自 `@deepseek-ai/dsh-client-ui-theme` 的 `design-platform.css`
+ * 与 `base.css`（逐值抄录）：
+ *
+ * | 令牌 | 浅色 | 深色 |
+ * |---|---|---|
+ * | 底色 | `#ffffff` | `rgb(21,21,23)` |
+ * | 层 1/2/3 | `#ffffff` / `#ffffff` / `#ffffff` | `#232324` / `#2c2c2e` / `#353536` |
+ * | 边框 l1/l2/l3/l4 | 黑 4% / 10% / 12% / 16% | 白 8% / 10% / 12% / 16% |
+ * | 主蓝 | `#3b82f6`（500）/ `#2563eb`（600） | 同 |
+ *
+ * 圆角：`4 / 8 / 12 / 16 / 20 / 28`（xs/sm/md/lg/xl/panel）。
+ * 字体：系统栈；代码字体刻意**不带裸 `monospace`**（Windows 中文会落到宋体）。
+ * 过渡：`0.2s cubic-bezier(.4,0,.2,1)`。
+ *
+ * ## 为什么「复刻」比「好看」难
+ *
+ * 观感差异几乎全在**间距与克制**上，不在颜色：
+ * 用色不超过「底色 + 3 层 + 1 个强调色」，圆角只用令牌值，
+ * 阴影几乎不用（用边框分层）。多加一个渐变或阴影就会立刻不像。
+ */
+
+:root {
+  /* ── 色板（DSH neutral-bluish） ── */
+  --bg: #ffffff;
+  --layer-1: #ffffff;
+  --layer-2: #f9fafb;
+  --layer-3: #f5f6f7;
+  --text-primary: #16181d;
+  --text-secondary: rgb(97, 102, 107);
+  --text-tertiary: rgb(129, 133, 140);
+  --border-l1: rgba(0, 0, 0, 0.04);
+  --border-l2: rgba(0, 0, 0, 0.10);
+  --border-l3: rgba(0, 0, 0, 0.12);
+  --border-l4: rgba(0, 0, 0, 0.16);
+  /*
+   * 强调色：**浅色模式刻意调浅**（用户要求「蓝色按钮改浅一点」）。
+   *
+   * DSH 的 business-primary 在浅色是 `deepseek-500 = rgb(65,118,230)`，
+   * 那个蓝偏深、在白底上很抢眼。这里用介于 400 与 500 之间的
+   * `#5490f0`：仍是同一个色相，但明度更高、压感更轻。
+   *
+   * ⚠️ 深色模式下**必须换回更亮的蓝**：浅蓝在 `rgb(21,21,23)` 上对比度不足，
+   * 白字会糊。故 accent 在 dark 里单独覆盖（见下）。
+   */
+  --accent: #5490f0;
+  --accent-strong: #4176e6;
+  --accent-soft: rgba(84, 144, 240, 0.12);
+  /* 主按钮上的文字色：浅蓝底配白字对比度不足，用近黑更清楚 */
+  --on-accent: #ffffff;
+  --danger: #ef4444;
+  --warn: #d97706;
+  --ok: #16a34a;
+
+  /* ── 圆角 ── */
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-panel: 28px;
+  --radius-pill: 999px;
+
+  /* ── 字体 ── */
+  --font-text: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-code: 'SF Mono', 'JetBrains Mono', 'Fira Code', Consolas, 'Liberation Mono',
+    Menlo, Courier, 'PingFang SC', 'Microsoft YaHei';
+
+  /* ── 运动 ── */
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur: 0.2s;
+  --dur-fast: 0.1s;
+
+  /* ── 布局 ── */
+  --sidebar-w: 260px;
+  --thread-max: 48rem;
+  --code-bg: #f6f8fa;
+}
+
+/* 深色：DSH 的 dark 令牌 */
+html[data-theme='dark'] {
+  --bg: rgb(21, 21, 23);
+  --layer-1: rgb(35, 35, 36);
+  --layer-2: rgb(44, 44, 46);
+  --layer-3: rgb(53, 54, 56);
+  --text-primary: rgb(235, 238, 242);
+  --text-secondary: rgb(151, 157, 166);
+  --text-tertiary: rgb(129, 133, 140);
+  --border-l1: rgba(255, 255, 255, 0.08);
+  --border-l2: rgba(255, 255, 255, 0.10);
+  --border-l3: rgba(255, 255, 255, 0.12);
+  --border-l4: rgba(255, 255, 255, 0.16);
+  /* 深色模式：浅蓝在深底上对比度不足，换回更亮更饱和的蓝 */
+  --accent: #6ba3ff;
+  --accent-strong: #8ab8ff;
+  --accent-soft: rgba(107, 163, 255, 0.20);
+  --on-accent: rgb(21, 21, 23);
+  --code-bg: rgb(30, 30, 32);
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme='light']) {
+    --bg: rgb(21, 21, 23);
+    --layer-1: rgb(35, 35, 36);
+    --layer-2: rgb(44, 44, 46);
+    --layer-3: rgb(53, 54, 56);
+    --text-primary: rgb(235, 238, 242);
+    --text-secondary: rgb(151, 157, 166);
+    --text-tertiary: rgb(129, 133, 140);
+    --border-l1: rgba(255, 255, 255, 0.08);
+    --border-l2: rgba(255, 255, 255, 0.10);
+    --border-l3: rgba(255, 255, 255, 0.12);
+    --border-l4: rgba(255, 255, 255, 0.16);
+    --accent-soft: rgba(59, 130, 246, 0.18);
+    --code-bg: rgb(30, 30, 32);
+  }
+}
+
+* { box-sizing: border-box; }
+
+/*
+ * ⚠️ `[hidden]` 必须压过任何作者样式的 `display`。
+ * `.overlay { display: flex }` 这类优先级高于浏览器默认，会让 hidden 静默失效
+ *（本项目已经踩过一次：桌面端整页被遮罩压暗）。
+ */
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text-primary);
+  font: 14.5px/1.6 var(--font-text);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+button, input, textarea, select { font: inherit; color: inherit; }
+a { color: var(--accent-strong); text-underline-offset: 2px; }
+
+/* ─────────────────────────── 布局 ─────────────────────────── */
+
+.app {
+  display: flex;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+/* ─────────────────────────── 侧边栏 ─────────────────────────── */
+
+.sidebar {
+  width: var(--sidebar-w);
+  flex: 0 0 var(--sidebar-w);
+  display: flex;
+  flex-direction: column;
+  background: var(--layer-2);
+  border-right: 1px solid var(--border-l1);
+  min-height: 0;
+  transition: margin-left var(--dur) var(--ease), opacity var(--dur) var(--ease);
+}
+
+.app.sb-hidden .sidebar {
+  margin-left: calc(-1 * var(--sidebar-w));
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sb-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 6px;
+}
+
+/* 新对话：DSH 是描边幽灵按钮（不用实心主色，否则抢焦点） */
+.new-chat {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1;
+  padding: 7px 12px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 500;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.new-chat:hover { background: var(--layer-3); border-color: var(--border-l4); }
+
+.sb-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 10px 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-tertiary);
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.sb-search:focus-within { border-color: var(--accent); }
+.sb-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font-size: 12.5px;
+}
+
+.sb-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 8px 8px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-l3) transparent;
+}
+
+.sb-more { padding: 0 10px 8px; }
+
+/* 会话项：紧凑单行，hover 高亮（不是卡片） */
+.sb-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  margin-bottom: 1px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  border: 1px solid transparent;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease);
+}
+.sb-item:hover { background: var(--layer-3); }
+.sb-item.active { background: var(--bg); border-color: var(--border-l2); }
+
+.sb-item-body { flex: 1; min-width: 0; }
+.sb-item-title {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-item-sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-item-actions { display: flex; gap: 1px; flex: 0 0 auto; opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
+.sb-item:hover .sb-item-actions,
+.sb-item.active .sb-item-actions { opacity: 1; }
+@media (hover: none) { .sb-item-actions { opacity: 1; } }
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  flex: 0 0 auto;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.icon-btn:hover { background: var(--layer-3); color: var(--text-primary); }
+.icon-btn.tiny { width: 24px; height: 24px; }
+
+/*
+ * 顶栏的侧栏开关。
+ *
+ * 🔴 **真实缺陷（2026-12-11 用户报「关了之后就没有按钮能打开了」）**：
+ * 侧栏的收起按钮原本只放在**侧栏内部**（`.sb-head`）——
+ * 侧栏一收起，那个按钮就跟着消失了，而顶栏那个用来重新打开的按钮
+ * 又被 `only-mobile` 限制成只在窄屏显示 ⇒ **桌面端一收起就再也打不开**。
+ *
+ * ⇒ 判据从「屏宽」改成「**状态**」：只要侧栏是收起的（不论多宽），
+ * 顶栏就必须有这个按钮。
+ */
+.icon-btn.only-mobile { display: none; }
+.app.sb-hidden .icon-btn.only-mobile { display: inline-flex; }
+
+.sb-foot {
+  display: flex;
+  gap: 2px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-l1);
+}
+.sb-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-decoration: none;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.sb-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/*
+ * 🔴 侧栏图标**不许被压缩**（真实缺陷，2026-12-11）。
+ *
+ * `.sb-link` 是 `flex: 1`（basis 0）的横向 flex，两个按钮平分宽度；
+ * 空间紧张时浏览器会按 `flex-shrink: 1` **压缩唯一的可压缩项** ——
+ * 那个 `<svg>`。于是图标看起来「变窄了」。
+ *
+ * 我换用 DSH 的 16×16 图标时把描边从 1.8 降到了 1，视觉上又细了一圈，
+ * 两个因素叠加就成了用户说的「设置按钮怎么又变窄了」。
+ *
+ * ⇒ 三处一起固定：`flex: 0 0 auto`（不参与压缩）、显式 16px、描边 1.3
+ * （DSH 的 medium 权重，比 regular 的 1px 更清楚）。
+ */
+.sb-link svg { flex: 0 0 auto; width: 16px; height: 16px; }
+.sb-link svg [stroke='currentColor'] { stroke-width: 1.3; }
+.sb-link:hover { background: var(--layer-3); color: var(--text-primary); }
+
+.overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: rgba(0, 0, 0, 0.4);
+}
+
+/* ─────────────────────────── 主区 ─────────────────────────── */
+
+.main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  position: relative;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-l1);
+  background: var(--bg);
+  flex: 0 0 auto;
+  min-height: 50px;
+  padding-top: max(8px, env(safe-area-inset-top));
+}
+
+.title-wrap { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; }
+#conv-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-right { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+
+/* ─────────────────────────── 空状态 ─────────────────────────── */
+
+.empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  min-height: 0;
+}
+.empty-inner { text-align: center; max-width: 420px; }
+.empty-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-lg);
+  background: var(--layer-2);
+  color: var(--accent);
+  border: 1px solid var(--border-l2);
+}
+.empty-inner h2 { margin: 0 0 6px; font-size: 19px; font-weight: 600; }
+.muted { color: var(--text-secondary); margin: 0; font-size: 13.5px; }
+
+/* ─────────────────────────── 对话区 ─────────────────────────── */
+
+.thread {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-l3) transparent;
+}
+
+/* 窄栏是 DSH/LibreChat 观感的核心：48rem 居中 */
+.thread-inner {
+  max-width: var(--thread-max);
+  margin: 0 auto;
+  padding: 24px 20px 8px;
+  /*
+   * ⚠️ 底部留白：最后一条消息若紧贴输入框，会被 composer 的边框「压住」
+   * 视觉上像是被裁掉一截。留一口气比贴边好看。
+   */
+  padding-bottom: 28px;
+}
+
+.thread-bottom { height: 8px; }
+
+.msg {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 26px;
+}
+.msg.user { align-items: flex-end; }
+
+.msg-body { min-width: 0; max-width: 100%; width: 100%; }
+.msg.user .msg-body { width: auto; max-width: 80%; }
+
+/* assistant 消息**没有容器**；只有用户消息有气泡 */
+.bubble { overflow-wrap: anywhere; }
+.msg.user .bubble {
+  background: var(--layer-2);
+  border: 1px solid var(--border-l1);
+  border-radius: var(--radius-md);
+  padding: 9px 13px;
+  white-space: pre-wrap;
+}
+.msg.ai .bubble { padding: 0; }
+
+.msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.msg.user .msg-meta { justify-content: flex-end; }
+
+.msg-actions { display: flex; gap: 1px; opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
+.msg:hover .msg-actions,
+.msg-actions:focus-within { opacity: 1; }
+@media (hover: none) { .msg-actions { opacity: 1; } }
+
+.act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.act:hover { background: var(--layer-2); color: var(--text-primary); border-color: var(--border-l2); }
+
+.badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  border: 1px solid var(--border-l2);
+  color: var(--text-secondary);
+}
+.badge.err { color: var(--danger); border-color: var(--danger); }
+.badge.stopped { color: var(--warn); border-color: var(--warn); }
+
+/*
+ * 思考过程 / 工具调用：**默认收起**（用户要求）。
+ * 用 `details`（不是自定义折叠）：键盘可达、免 JS 状态维护。
+ */
+.reasoning,
+.tool-card {
+  border: 1px solid var(--border-l1);
+  border-radius: var(--radius-sm);
+  background: var(--layer-2);
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+
+.reasoning > summary,
+.tool-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+.reasoning > summary::-webkit-details-marker,
+.tool-card > summary::-webkit-details-marker { display: none; }
+.reasoning > summary:hover,
+.tool-card > summary:hover { background: var(--layer-3); }
+
+/* 展开三角（用 CSS 画，避免字体缺字形） */
+.reasoning > summary::before,
+.tool-card > summary::before {
+  content: '';
+  width: 0;
+  height: 0;
+  border-left: 4px solid currentColor;
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+  transition: transform var(--dur-fast) var(--ease);
+  flex: 0 0 auto;
+}
+details[open] > summary::before { transform: rotate(90deg); }
+
+.reasoning-body {
+  padding: 0 11px 9px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.tool-icon {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 10px;
+}
+.tool-card.failed .tool-icon { background: rgba(239, 68, 68, 0.12); color: var(--danger); }
+
+.tool-name {
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: 0 0 auto;
+}
+.tool-args {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-code);
+  font-size: 11px;
+}
+.tool-state { flex: 0 0 auto; font-size: 10.5px; color: var(--text-tertiary); }
+.tool-card.failed .tool-state { color: var(--danger); }
+
+.tool-card-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border-l1);
+}
+.tool-section { min-width: 0; }
+.tool-section-label { font-size: 10.5px; color: var(--text-tertiary); margin: 0 0 4px; }
+.tool-code {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--code-bg);
+  border: 1px solid var(--border-l1);
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow: auto;
+  white-space: pre;
+  max-height: 180px;
+}
+
+@media (max-width: 640px) {
+  .tool-card-body { grid-template-columns: minmax(0, 1fr); }
+}
+
+.tool-pending { color: var(--text-tertiary); font-size: 12.5px; }
+
+/* 光标 / 打字指示 */
+.caret {
+  display: inline-block;
+  width: 6px;
+  height: 15px;
+  background: var(--accent);
+  vertical-align: text-bottom;
+  margin-left: 2px;
+  border-radius: 1px;
+  animation: blink 1s steps(1) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+
+.typing { display: inline-flex; gap: 4px; align-items: center; height: 16px; }
+.typing i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  animation: bounce 1.2s infinite;
+}
+.typing i:nth-child(2) { animation-delay: .15s; }
+.typing i:nth-child(3) { animation-delay: .3s; }
+@keyframes bounce {
+  0%, 60%, 100% { opacity: .35; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caret, .typing i { animation: none; }
+}
+
+/*
+ * ─────────────────────────── assistant 输出样式（对齐 DSH） ───────────────────────────
+ *
+ * 令牌与度量抄自 DSH 的 `AssistantMarkdown.module.css`：
+ * - 正文字号 14px、行高 **24px**（`calc(24px + delta)`，DSH 是 16/28 缩到 14/24）；
+ * - 块间距 **16px**（`--dsh-assistant-block-gap`）；
+ * - 颜色 `label-primary`；
+ * - 操作行距正文 **16px**，并左移 6px 对齐 28px 命中区。
+ *
+ * ⚠️ DSH 的 assistant 正文是**整列流式排版**（不是气泡），所以这里
+ * `.msg.ai .bubble` 保持无容器，且用 flex column + gap 而不是 margin ——
+ * 用 margin 会在「最后一块」上留下多余间距，使操作行偏移不稳定。
+ */
+.msg.ai .bubble {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  font-size: 14px;
+  line-height: 24px;
+  color: var(--text-primary);
+}
+
+/* ⚠️ flex + gap 之后，块自身的 margin 会叠加成双倍间距 —— 必须清零 */
+.msg.ai .bubble > * { margin-top: 0; margin-bottom: 0; }
+
+/* 操作行：DSH 是 margin-top 16px + margin-left -6px */
+.msg.ai .msg-meta { margin-top: 16px; margin-left: -6px; }
+
+/* Markdown 内部块间距改由 flex gap 统一控制 */
+.msg.ai .bubble p,
+.msg.ai .bubble ul,
+.msg.ai .bubble ol,
+.msg.ai .bubble blockquote,
+.msg.ai .bubble pre,
+.msg.ai .bubble .table-wrap { margin: 0; }
+
+.msg.ai .bubble h1,
+.msg.ai .bubble h2,
+.msg.ai .bubble h3,
+.msg.ai .bubble h4 { margin: 0; }
+
+/* ─────────────────────────── LaTeX 公式 ─────────────────────────── */
+
+/*
+ * 不引 KaTeX（1 MB+，与 CSP/同源约束都不划算），自己做结构。
+ * 分数用**竖排三行**（分子 / 横线 / 分母），这是最常见也最关键的一个结构 ——
+ * 平铺成 `a/b` 也能读，但 `(1+100)×100 / 2` 会让人分不清分子到哪结束。
+ */
+.latex {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1px;
+  font-family: var(--font-text);
+  /* 数学公式需要一点字距，否则 `a+b` 会挤成一团 */
+  letter-spacing: 0.01em;
+}
+
+.latex sup,
+.latex sub {
+  font-size: 0.72em;
+  line-height: 1;
+}
+
+/* 块级公式：居中、单独一段、与正文有呼吸感 */
+.latex-block {
+  display: block;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--layer-2);
+  border: 1px solid var(--border-l1);
+  text-align: center;
+  overflow-x: auto;
+  font-size: 15px;
+}
+
+.latex-frac {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  vertical-align: middle;
+  /* 竖排分数会把行高顶高，收紧一点内边距抵消 */
+  margin: 0 2px;
+  line-height: 1.15;
+}
+
+.latex-num,
+.latex-den {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 3px;
+  font-size: 0.95em;
+}
+
+/* 分数线：用边框而不是字符，粗细可控 */
+.latex-bar {
+  display: block;
+  width: 100%;
+  min-width: 100%;
+  border-top: 1px solid currentColor;
+  margin: 1px 0;
+}
+
+/* ─────────────────────────── Markdown ─────────────────────────── */
+
+.bubble p { margin: 0 0 .75em; }
+.bubble > :last-child { margin-bottom: 0; }
+.bubble h1, .bubble h2, .bubble h3, .bubble h4 {
+  margin: 1.15em 0 .5em;
+  line-height: 1.35;
+  font-weight: 600;
+}
+.bubble h1 { font-size: 1.35em; }
+.bubble h2 { font-size: 1.19em; }
+.bubble h3 { font-size: 1.06em; }
+.bubble h4 { font-size: 1em; }
+.bubble > :first-child { margin-top: 0; }
+
+.bubble ul, .bubble ol { margin: 0 0 .75em; padding-left: 1.4em; }
+.bubble li { margin: .2em 0; }
+.bubble li > p { margin: 0 0 .3em; }
+
+.bubble blockquote {
+  margin: 0 0 .75em;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--border-l3);
+  color: var(--text-secondary);
+}
+
+.bubble hr { border: 0; border-top: 1px solid var(--border-l2); margin: 1.1em 0; }
+
+.bubble code {
+  font-family: var(--font-code);
+  font-size: .88em;
+  padding: .12em .34em;
+  background: var(--code-bg);
+  border: 1px solid var(--border-l1);
+  border-radius: var(--radius-xs);
+  overflow-wrap: anywhere;
+}
+
+.bubble pre {
+  margin: 0 0 .85em;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--border-l1);
+  background: var(--code-bg);
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-l1);
+  font-size: 11px;
+  color: var(--text-tertiary);
+  background: var(--layer-2);
+}
+.code-copy {
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 2px 7px;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.code-copy:hover { color: var(--text-primary); border-color: var(--accent); }
+
+.bubble pre > code {
+  display: block;
+  padding: 11px 12px;
+  border: 0;
+  background: transparent;
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+  white-space: pre;
+  border-radius: 0;
+}
+
+.table-wrap { overflow-x: auto; margin: 0 0 .85em; }
+.bubble table { border-collapse: collapse; font-size: 13px; min-width: 100%; }
+.bubble th, .bubble td { border: 1px solid var(--border-l2); padding: 6px 10px; text-align: left; }
+.bubble th { background: var(--layer-2); font-weight: 600; }
+
+/* 语法高亮 token */
+.tok-key { color: #9333ea; }
+.tok-str { color: #16a34a; }
+.tok-num { color: #c2410c; }
+.tok-com { color: var(--text-tertiary); font-style: italic; }
+.tok-fn  { color: #2563eb; }
+.tok-typ { color: #a16207; }
+.tok-op  { color: #0e7490; }
+html[data-theme='dark'] .tok-key { color: #c792ea; }
+html[data-theme='dark'] .tok-str { color: #a5d6a7; }
+html[data-theme='dark'] .tok-num { color: #ffab70; }
+html[data-theme='dark'] .tok-fn  { color: #82aaff; }
+html[data-theme='dark'] .tok-typ { color: #ffcb6b; }
+html[data-theme='dark'] .tok-op  { color: #89ddff; }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme='light']) .tok-key { color: #c792ea; }
+  html:not([data-theme='light']) .tok-str { color: #a5d6a7; }
+  html:not([data-theme='light']) .tok-num { color: #ffab70; }
+  html:not([data-theme='light']) .tok-fn  { color: #82aaff; }
+  html:not([data-theme='light']) .tok-typ { color: #ffcb6b; }
+  html:not([data-theme='light']) .tok-op  { color: #89ddff; }
+}
+
+/* ─────────────────────────── 输入区 ─────────────────────────── */
+
+.composer-wrap {
+  flex: 0 0 auto;
+  /*
+   * 🔴 **必须 `margin-top: auto`**（真实缺陷，2026-12-11）。
+   *
+   * 症状：加载会话时**输入框跑到顶部**，紧贴顶栏。
+   *
+   * 根因：`<main>` 是纵向 flex，中间区（`.thread` / `.empty`）负责占满剩余空间。
+   * 但加载会话的那一瞬间两者**都可能是隐藏的** —— `renderMessages()` 在消息
+   * 为空时把 `.thread` 隐藏，而空状态又要等数据回来才决定显不显示。
+   * 于是 `<main>` 里只剩顶栏 + 输入区，输入框自然贴在顶栏下面。
+   *
+   * ⇒ 让输入区自己「向下顶」：不管中间有没有内容、是否隐藏，它都贴底。
+   * 这比在 JS 里补一个「加载中」占位更可靠 —— 后者只覆盖一条路径，
+   * 而任何导致中间区消失的分支（首屏、报错、快速切换）都会重现这个问题。
+   */
+  margin-top: auto;
+  padding: 0 20px max(12px, env(safe-area-inset-bottom));
+  background: var(--bg);
+}
+
+.composer {
+  max-width: var(--thread-max);
+  margin: 0 auto;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-lg);
+  background: var(--layer-2);
+  padding: 8px 8px 6px 12px;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.composer:focus-within { border-color: var(--border-l4); }
+
+#input {
+  width: 100%;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  padding: 5px 0;
+  /*
+   * ⚠️ `min-height` 而不是只靠行高：textarea 在 `rows=1` 时高度由
+   * `line-height` 决定，单行时只有 23px —— 配上 5px 上下内边距，
+   * 视觉上就是一条**很瘪的缝**（用户原话「移动端的输入框好瘪」）。
+   * 给一个最小高度，空输入时也有正常的点击区域。
+   */
+  min-height: 30px;
+  max-height: 38vh;
+  overflow-y: auto;
+  line-height: 1.6;
+  font-size: 14.5px;
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+.composer-left { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.composer-right { display: flex; align-items: center; gap: 6px; }
+
+/* 模型切换：**左下角**（用户要求），胶囊 + 状态点 */
+.model-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 44vw;
+  padding: 5px 9px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-pill);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.model-btn:hover { border-color: var(--border-l4); color: var(--text-primary); }
+.model-btn > span:not(.model-dot) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-code);
+  font-size: 11.5px;
+}
+.model-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: 0 0 auto;
+}
+
+.counter { font-size: 11px; color: var(--text-tertiary); }
+.counter.warn { color: var(--warn); }
+.counter.bad { color: var(--danger); }
+
+.tool-hint {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  font-family: var(--font-code);
+}
+
+.send, .stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+.send { background: var(--accent); color: var(--on-accent); }
+.send:hover:not(:disabled) { background: var(--accent-strong); }
+.send:disabled { background: var(--layer-3); color: var(--text-tertiary); cursor: not-allowed; }
+.stop { background: var(--danger); color: #fff; }
+
+.notice {
+  margin-bottom: 7px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  background: transparent;
+}
+.notice.err { border-color: var(--danger); color: var(--danger); }
+
+.disclaimer {
+  max-width: var(--thread-max);
+  margin: 6px auto 0;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+/* ─────────────────────────── 附件 ─────────────────────────── */
+
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.att-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 220px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-size: 11.5px;
+  min-width: 0;
+}
+.att-chip-thumb {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+  flex: 0 0 auto;
+  background: var(--layer-3);
+}
+.att-chip-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--layer-3);
+  color: var(--text-secondary);
+  flex: 0 0 auto;
+}
+.att-chip-body { min-width: 0; flex: 1; }
+.att-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.att-chip-size { font-size: 10.5px; color: var(--text-tertiary); }
+.att-chip-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--border-l2);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.att-chip-remove:hover { color: var(--danger); border-color: var(--danger); }
+
+/* 消息里的附件展示 */
+.msg-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.msg-attachment-img {
+  max-width: 240px;
+  max-height: 200px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-l1);
+  cursor: zoom-in;
+  object-fit: cover;
+}
+.msg-attachment-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-sm);
+  background: var(--layer-2);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  max-width: 100%;
+}
+.msg-attachment-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.image-viewer {
+  max-width: 92vw;
+  max-height: 92vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.image-viewer img {
+  max-width: 92vw;
+  max-height: 92vh;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+/* ─────────────────────────── 引导页 ─────────────────────────── */
+
+.gate {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 20px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.gate-card {
+  width: 100%;
+  max-width: 430px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-lg);
+  background: var(--layer-2);
+  padding: 24px;
+}
+.gate-card h2 { margin: 0 0 10px; font-size: 18px; font-weight: 600; }
+.gate-card > p { margin-bottom: 16px; }
+
+.field { display: block; margin-bottom: 12px; }
+.field > span { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px; }
+.field input, #rename-input, #model-search, #set-key {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  outline: none;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.field input:focus, #rename-input:focus, #model-search:focus { border-color: var(--accent); }
+
+.gate-actions { display: flex; gap: 8px; align-items: center; }
+.gate-error {
+  margin: 10px 0 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+.hint { font-size: 11.5px; color: var(--text-tertiary); margin: 12px 0 0; line-height: 1.6; }
+
+button, .ghost-btn {
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background var(--dur-fast) var(--ease);
+}
+button:hover:not(:disabled) { background: var(--accent-strong); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+
+.ghost-btn {
+  display: inline-block;
+  background: transparent;
+  color: var(--text-secondary);
+  border-color: var(--border-l2);
+  text-decoration: none;
+  text-align: center;
+}
+.ghost-btn:hover { background: var(--layer-3); color: var(--text-primary); border-color: var(--border-l4); }
+.ghost-btn.danger { color: var(--danger); border-color: var(--danger); }
+.ghost-btn.small { padding: 5px 10px; font-size: 12px; width: 100%; }
+
+/* ─────────────────────────── 弹窗 ─────────────────────────── */
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.4);
+}
+.modal-box {
+  width: 100%;
+  max-width: 540px;
+  max-height: min(80vh, 700px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-lg);
+  background: var(--layer-1);
+  overflow: hidden;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .18);
+}
+.modal-box.narrow { max-width: 400px; }
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-l1);
+}
+.modal-head h3 { margin: 0; font-size: 14.5px; font-weight: 600; }
+.modal-search { padding: 10px 14px 0; }
+.modal-body { padding: 10px 14px; overflow-y: auto; flex: 1; min-height: 0; }
+.modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-l1);
+}
+#model-foot { justify-content: space-between; font-size: 12px; color: var(--text-tertiary); align-items: center; }
+
+.model-group { margin-bottom: 10px; }
+.model-group-title {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  padding: 4px 2px;
+  font-weight: 600;
+}
+.model-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  border: 1px solid transparent;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease);
+}
+.model-item:hover { background: var(--layer-2); }
+.model-item.active { background: var(--layer-2); border-color: var(--accent); }
+.model-item-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-code);
+}
+.model-item-tag { font-size: 10.5px; color: var(--text-tertiary); flex: 0 0 auto; }
+
+.setting { margin-bottom: 18px; }
+.setting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+}
+.setting-head output { color: var(--text-tertiary); font-family: var(--font-code); font-size: 12px; }
+.setting input[type=range] { width: 100%; accent-color: var(--accent); }
+.key-row { display: flex; gap: 6px; }
+.key-row input { flex: 1; }
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 3px 0;
+}
+.switch-row input[type=checkbox] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.tool-list {
+  margin-top: 9px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.tool-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-l1);
+}
+.tool-row:last-child { border-bottom: 0; }
+.tool-row-name {
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  color: var(--accent-strong);
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.tool-row-desc { font-size: 11px; color: var(--text-tertiary); line-height: 1.5; }
+
+.empty-note { padding: 18px 4px; text-align: center; color: var(--text-tertiary); font-size: 12.5px; }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(20px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 80;
+  padding: 8px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--layer-3);
+  border: 1px solid var(--border-l2);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+  max-width: calc(100vw - 32px);
+}
+
+/* ─────────────────────────── 移动端 ─────────────────────────── */
+
+@media (max-width: 820px) {
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 40;
+    margin-left: 0 !important;
+    opacity: 1 !important;
+    transform: translateX(0);
+    transition: transform var(--dur) var(--ease);
+    width: 82vw;
+    max-width: 320px;
+    flex-basis: auto;
+    padding-top: env(safe-area-inset-top);
+    background: var(--layer-2);
+  }
+  .app.sb-hidden .sidebar {
+    transform: translateX(-100%);
+    pointer-events: none;
+  }
+  .app:not(.sb-hidden) .overlay:not([hidden]) { display: block; }
+  .icon-btn.only-mobile { display: inline-flex; }
+  /* 移动端顶栏那个用来收起侧栏的按钮隐藏（抽屉有自己的关闭方式） */
+  #toggle-sidebar { display: none; }
+
+  .thread-inner { padding: 16px 14px 4px; }
+  .msg.user .msg-body { max-width: 88%; }
+
+  /*
+   * 移动端输入区加高（用户反馈「好瘪」）。
+   *
+   * 三个原因叠加导致移动端特别瘪：
+   * 1. 桌面端的 composer 只有 8px 内边距，触屏上显得很窄；
+   * 2. 移动端浏览器地址栏收起后 `dvh` 变化，视觉上更挤；
+   * 3. iOS 上 `<16px` 的字号会触发「聚焦自动放大」，很多人为了躲它把字号调小，
+   *    结果更瘪。
+   *
+   * ⇒ 移动端统一：**字号 ≥16px**（同时避免 iOS 自动缩放）、
+   * 输入框最小高度 44px（可点区域下限）、内边距加大。
+   */
+  .composer {
+    padding: 10px 10px 8px 14px;
+    border-radius: var(--radius-lg);
+  }
+  #input {
+    /* ⚠️ 必须 ≥16px：小于它 iOS Safari 会在聚焦时自动放大整个页面 */
+    font-size: 16px;
+    min-height: 44px;
+    padding: 8px 0;
+  }
+  .composer-bar { margin-top: 4px; }
+  .send, .stop { width: 36px; height: 36px; }
+  .model-btn { padding: 7px 11px; font-size: 12.5px; }
+
+  .composer-wrap { padding: 0 12px max(10px, env(safe-area-inset-bottom)); }
+  .disclaimer { display: none; }
+  .modal-box { max-height: 86vh; }
+  .topbar { min-height: 46px; }
+}
+
+@media (max-width: 420px) {
+  #conv-title { font-size: 13px; }
+  .bubble h1 { font-size: 1.2em; }
+  .model-btn { max-width: 52vw; }
+}
