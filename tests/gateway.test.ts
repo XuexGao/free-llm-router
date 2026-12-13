@@ -44,6 +44,25 @@ function stripComments(code: string): string {
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 
+/** 从 `function NAME` 处截取**配平大括号**的函数体（不靠固定长度/首个 \n}\n）。 */
+function sliceFunction(source: string, marker: string): string {
+  const start = source.indexOf(marker)
+  if (start < 0) return ''
+  const open = source.indexOf('{', start)
+  if (open < 0) return ''
+  let depth = 0
+  for (let i = open; i < source.length; i += 1) {
+    const ch = source[i]
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return source.slice(start, i + 1)
+    }
+  }
+  return source.slice(start)
+}
+
+
 import {
   cleanupToolPairing,
   ensureStreamOptions,
@@ -2110,8 +2129,7 @@ test('🔴 失败请求必须记入用量的 failed，否则面板的失败 KPI 
   const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
   assert.ok(/function recordFailedRequest/.test(src), '应有失败用量记录助手')
 
-  const i = src.indexOf('function recordFailedRequest')
-  const body = src.slice(i, src.indexOf('\n}\n', i) + 2)
+  const body = sliceFunction(src, 'function recordFailedRequest')
   assert.ok(/ok: false/.test(body), '🔴 失败记录必须 ok:false（否则 failed 恒为 0）')
   assert.ok(/tried\.length === 0/.test(body),
     '⚠️ 「没有可用账号」不是失败请求，不能记（否则失败率虚高）')
@@ -2129,8 +2147,7 @@ test('🔴 失败请求要写入日志，修复「/admin/logs 恒为空」的死
   //
   // ⇒ 把失败请求接上，日志里能看到「哪个模型、哪个账号、为什么失败」。
   const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
-  const i = src.indexOf('function recordFailedRequest')
-  const body = src.slice(i, src.indexOf('\n}\n', i) + 2)
+  const body = sliceFunction(src, 'function recordFailedRequest')
   assert.ok(/appendLog\(/.test(body), '🔴 必须调用 appendLog（否则日志恒空）')
   assert.ok(/type: 'request_failed'/.test(body), '⚠️ 日志应带类型标记，便于面板分类展示')
 })
@@ -2165,7 +2182,7 @@ test('🔴 `/messages` 别名必须与 `/v1/messages` 同口径（认 x-api-key�
 
   const authIdx = src.indexOf('async function authorized')
   assert.ok(authIdx > 0)
-  const authBody = src.slice(authIdx, src.indexOf('\n}\n', authIdx) + 2)
+  const authBody = sliceFunction(src, 'async function authorized')
   assert.ok(/clientKeyOf\(request\)/.test(authBody),
     '🔴 authorized() 必须复用 clientKeyOf（认 x-api-key），否则 /messages 别名 401')
 

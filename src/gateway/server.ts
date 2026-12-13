@@ -1263,6 +1263,11 @@ async function handleProviderChat(input: {
     // ⚠️ 续期只试一次（见下方 401 分支的说明）。
     let refreshed = false
     /**
+     * 续期已经**成功返回**（拿到新凭据）—— 用于区分「续期失败」与
+     * 「续期成功但重放失败」（见 catch 分支的说明）。
+     */
+    let refreshedDuringRetry = false
+    /**
      * 续期失败的原因（若有）。
      *
      * ⚠️ 必须**回给用户**，不能只进日志 —— 否则用户看到的是上游那句
@@ -1289,6 +1294,7 @@ async function handleProviderChat(input: {
           refreshed = true
           const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
           await pool.putCredential(picked.uid, fresh, Date.now())
+          refreshedDuringRetry = true
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           const retry = await provider.chat(fresh, { model, body, signal: request.signal })
           if (retry.ok && retry.body !== null) {
@@ -1331,18 +1337,26 @@ async function handleProviderChat(input: {
           }
         } catch (refreshError) {
           /*
-           * 🔴 **续期失败原因必须留给用户看**（真实缺陷，2026-12-12）。
+           * 🔴 **区分「续期本身失败」与「续期成功但重放仍失败」**
+           * （真实缺陷，2026-12-13）。
            *
-           * 这个 catch 分支以前只 `console.error`，`refreshFailure` 仍然是空串，
-           * 于是最终返回给用户的是**原始 401**（`invalid access token`）——
-           * 而真实原因可能是「refresh_token 已失效，请重新登录」。
-           * 两者的处置完全不同：前者让人以为账号坏了，后者是明确的重登录指引。
+           * 这个 catch 同时接住两种异常：
+           * ① `provider.refresh()` 抛错 —— 真·续期失败；
+           * ② **续期成功后的重放**（上面那个 `provider.chat(fresh, …)`）抛错 ——
+           *    续期是好的，失败的是**新令牌也调不通**。
            *
-           * 下面的 `!upstream.ok` 分支早就把 `refreshFailure` 拼进文案了
-           *（见 1564 行），只有这条 catch 路径漏了 —— 又是「同一个 bug 只修一半」。
+           * 我上一版把两者都写成「自动续期也失败了」，于是出现自相矛盾的文案：
+           * `invalid access token（自动续期也失败了：…invalid access token）`
+           * —— 用户看到的括号里外是同一句话，完全误导。
+           *
+           * ⇒ 用 `refreshed` 区分：它已在 `refresh()` 之前置 true，
+           *   所以走到 catch 时若重放是问题，`refreshed` 恒为 true。
+           *   ⚠️ 但那样无法区分「refresh 抛错」与「重放抛错」，故再加一个标记。
            */
-          refreshFailure = refreshError instanceof Error ? refreshError.message : String(refreshError)
-          console.error(`[refresh] ${providerId} 续期失败：`, refreshFailure)
+          refreshFailure = refreshedDuringRetry
+            ? `续期成功但新令牌仍不可用：${refreshError instanceof Error ? refreshError.message : String(refreshError)}`
+            : (refreshError instanceof Error ? refreshError.message : String(refreshError))
+          console.error(`[refresh] ${providerId} 续期/重放失败：`, refreshFailure)
         }
       }
 
@@ -1425,6 +1439,7 @@ async function handleProviderChat(input: {
           refreshed = true
           const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
           await pool.putCredential(picked.uid, fresh, Date.now())
+            refreshedDuringRetry = true
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
           const retry = await provider.chat(fresh, { model, body, signal: request.signal })

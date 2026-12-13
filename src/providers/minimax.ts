@@ -108,25 +108,34 @@ const SITE_CN: MinimaxSite = {
 /**
  * 国际版站点。
  *
- * ## ⚠️ 两个 host **不同源**（实测 2026-11-21）
+ * ## 🔴 推理必须打 `agent.minimax.io`，**不是** `agent.minimaxi.com`
+ * （真实缺陷，2026-12-13）
  *
- * | 用途 | host | 实测 |
- * |---|---|---|
- * | 目录/推理/积分 | `agent.minimaxi.com` | `GET /mavis/api/v1/models?region=en` → **200** |
- * | OAuth 设备码 | `account.minimax.io` | `POST /oauth2/device/code` → **400**（缺字段，端点存在） |
+ * 用户反馈「国际版登录好了，但还是用不了」，实测 `http=401 invalid access token`。
  *
- * ⚠️ **`agent.minimax.io` 是错的**：它回 **307** 跳到
- * `agent.minimaxi.com` —— 而 `fetch` 默认跟随重定向，POST 推理请求经 307
- * 转发时**方法会变**（且跨域重定向会丢 `Authorization`），表现为
- * 「目录能读到、一发消息就 401」。故这里直接写**重定向终点**。
+ * 我原先的注释写「`agent.minimax.io` 会 307 跳到 `agent.minimaxi.com`，
+ * 故直接写重定向终点」—— 那个判断是**在缺 XFF 的情况下**观察到的，
+ * 结论是错的。参考项目 `minimax-product.ts` 用真实国际站账号逐端点实测：
  *
- * ⚠️ 反过来 `account.minimaxi.com/oauth2/device/code` 是 **404** ——
- * 两个 host 不可互换（与中国版同一条纪律）。
+ * ```
+ * 推理基址  agent.minimax.io/mavis/api/v1/llm/v1     ← 官方 PRESET_BASE_URLS['en-prod']
+ * 推理认证  Authorization: Bearer <access_token>
+ * 实测      推理 200 + 真实 SSE（Bearer 即可，与国内站一致）
+ * ```
+ *
+ * 而 `.io` 之所以「会 307」，是因为 Akamai 按**来源国别**分流（本服务从
+ * Cloudflare 出网，常被判为大陆来源）。带上非大陆的 `X-Forwarded-For`
+ * 后它**不重定向**、直接 200 —— 见 {@link inferHeaders}。
+ *
+ * ⇒ 两件事必须**同时**成立：host 用 `.io`、头带 XFF。
+ * 只改一个都会 401，且报错完全看不出真正原因（正是我踩的坑）。
+ *
+ * ⚠️ `account.minimaxi.com/oauth2/device/code` 是 **404** —— OAuth 域不可换。
  */
 const SITE_INTL: MinimaxSite = {
   id: 'minimaxintl',
   name: 'MiniMax Code（国际版）',
-  apiHost: 'https://agent.minimaxi.com',
+  apiHost: 'https://agent.minimax.io',
   accountHost: 'https://account.minimax.io',
   region: 'en',
   buildEnv: 'prod',
@@ -398,8 +407,19 @@ function stableKeyOf(secret: string): string {
  * ⚠️ MiniMax 的业务端点**只需 Bearer**（实测签到 / 积分 / 目录均如此），
  * 不需要 machine 头或签名（`src/minimax.ts:134-145`）。
  */
-function businessHeaders(accessToken: string): Record<string, string> {
-  return { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' }
+function businessHeaders(accessToken: string, site: MinimaxSite = SITE_CN): Record<string, string> {
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    Accept: 'application/json',
+    /*
+     * ⚠️ 国际站同样要 XFF（真实缺陷，2026-12-13）。
+     *
+     * Akamai 按来源国别分流：本服务从 Cloudflare 出网常被判为大陆来源，
+     * 于是 `agent.minimax.io` 返 307 → 跨 origin 丢 Authorization → 401。
+     * 推理、目录、余额、身份**四个端点全都受影响** —— 只在推理上加是不够的。
+     */
+    ...(site.id === SITE_INTL.id ? { 'X-Forwarded-For': MINIMAX_INTL_XFF } : {}),
+  }
 }
 
 /**
@@ -1037,11 +1057,23 @@ async function listModels(
 
   let remote: MinimaxModel[] = []
   try {
-    const res = await fetch(url.toString(), {
+    const headers = businessHeaders(token, site)
+    let res = await fetch(url.toString(), {
       method: 'GET',
-      headers: businessHeaders(token),
+      headers,
+      // ⚠️ 手动跟随 307：默认跟随会在跨 origin 时剥掉 Authorization
+      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location !== null && location !== '') {
+        res = await fetch(new URL(location, url.toString()).toString(), {
+          method: 'GET', headers, redirect: 'manual',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+        })
+      }
+    }
     if (!res.ok) {
       console.warn(`[minimax] 模型目录请求失败（http=${res.status}），已回退内嵌兜底表`)
     } else {
@@ -1495,12 +1527,37 @@ async function chat(
     })
   }
 
-  const res = await fetch(`${site.apiHost}${INFER_PATH}`, {
+  /*
+   * ⚠️ `redirect: 'manual'` + 手动跟随，而不是默认的自动跟随。
+   *
+   * 默认跟随会在**跨 origin** 时剥掉 `Authorization`（Fetch 规范的凭据规则），
+   * 于是第二跳变成无凭据请求 ⇒ 401，且报错完全看不出是「被重定向过」。
+   * 国际站因为地理分流偶尔仍会 307（即使带了 XFF），必须自己搬着凭据走。
+   *
+   * 只跟随**一层**：足够覆盖 307，且避免恶意重定向链。
+   */
+  const requestHeaders = inferHeaders(token, site)
+  let res = await fetch(`${site.apiHost}${INFER_PATH}`, {
     method: 'POST',
-    headers: inferHeaders(token, site),
+    headers: requestHeaders,
     body: JSON.stringify(payload),
+    redirect: 'manual',
     signal: request.signal,
   })
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get('location')
+    if (location !== null && location !== '') {
+      const target = new URL(location, site.apiHost).toString()
+      res = await fetch(target, {
+        method: 'POST',
+        // ⚠️ **把 Authorization 一起带过去**（这正是默认跟随会丢的东西）
+        headers: requestHeaders,
+        body: JSON.stringify(payload),
+        redirect: 'manual',
+        signal: request.signal,
+      })
+    }
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
@@ -1584,11 +1641,21 @@ async function lookupModel(
     const url = new URL(`${site.apiHost}${MODELS_PATH}`)
     url.searchParams.set('region', site.region)
     url.searchParams.set('buildEnv', site.buildEnv)
-    const res = await fetch(url.toString(), {
+    const headers = businessHeaders(token, site)
+    let res = await fetch(url.toString(), {
       method: 'GET',
-      headers: businessHeaders(token),
+      headers,
+      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location === null || location === '') return undefined
+      res = await fetch(new URL(location, url.toString()).toString(), {
+        method: 'GET', headers, redirect: 'manual',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+      })
+    }
     if (!res.ok) return undefined
     return parseRemoteModels(await res.json()).find((item) => item.id === model)
   } catch {
@@ -1642,19 +1709,34 @@ async function requestEnvelope(
   accessToken: string,
   init: { method: string; body?: string },
   signal: AbortSignal,
+  site: MinimaxSite = SITE_CN,
 ): Promise<EnvelopeResult> {
   let res: Response
   try {
+    const headers = businessHeaders(accessToken, site)
     res = await fetch(url, {
       method: init.method,
-      headers: businessHeaders(accessToken),
+      headers,
       ...(init.body === undefined ? {} : { body: init.body }),
+      // ⚠️ 手动跟随 307：默认跟随会在跨 origin 时剥掉 Authorization
+      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location !== null && location !== '') {
+        res = await fetch(new URL(location, url).toString(), {
+          method: init.method,
+          headers,
+          ...(init.body === undefined ? {} : { body: init.body }),
+          redirect: 'manual',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+        })
+      }
+    }
   } catch (error) {
     return { ok: false, code: -1, message: error instanceof Error ? error.message : String(error) }
   }
-
   const text = await res.text().catch(() => '')
   let parsed: unknown
   try {
@@ -1903,7 +1985,7 @@ async function balance(
   site: MinimaxSite = SITE_CN,
 ): Promise<ProviderBalance> {
   const token = accessTokenOf(credential)
-  const result = await requestEnvelope(`${site.apiHost}${CREDIT_DETAILS_PATH}`, token, { method: 'GET' }, signal)
+  const result = await requestEnvelope(`${site.apiHost}${CREDIT_DETAILS_PATH}`, token, { method: 'GET' }, signal, site)
   if (!result.ok || result.payload === undefined) {
     throw new ProviderError({
       provider: ID,
@@ -2000,7 +2082,7 @@ async function checkin(
   const timezoneId = timezoneOf(credential)
   const url = withTimezone(SIGNIN_CLAIM_PATH, timezoneId, site)
   // ⚠️ body 必须是 `{}`（实测客户端就是这么发的）。
-  const result = await requestEnvelope(url, token, { method: 'POST', body: '{}' }, signal)
+  const result = await requestEnvelope(url, token, { method: 'POST', body: '{}' }, signal, site)
 
   if (!result.ok || result.payload === undefined) {
     throw new ProviderError({
@@ -2190,19 +2272,30 @@ export async function fetchMinimaxIdentity(
   const site = minimaxSiteFor(providerId)
   const token = accessTokenOf(credential)
   try {
-    const res = await fetcher(`${site.apiHost}${USERINFO_PATH}${USERINFO_QUERY}`, {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+      // ⚠️ 国际站必须带 XFF（否则可能按国别 307 → 丢 Authorization → 401）
+      ...(site.id === SITE_INTL.id ? { 'X-Forwarded-For': MINIMAX_INTL_XFF } : {}),
+    }
+    let res = await fetcher(`${site.apiHost}${USERINFO_PATH}${USERINFO_QUERY}`, {
       method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`,
-        // ⚠️ 国际站必须带 XFF（否则 307 → 丢 Authorization → 401）
-        ...(site.id === SITE_INTL.id ? { 'X-Forwarded-For': MINIMAX_INTL_XFF } : {}),
-      },
-      // ⚠️ 不让 fetch 自己跟重定向：跨 origin 会剥掉 Authorization，
-      // 表现为「第二跳 401」。宁可拿 307 也不算成功。
+      headers,
+      // ⚠️ 手动跟随：默认跟随会在**跨 origin** 时剥掉 Authorization
       redirect: 'manual',
       signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location === null || location === '') return undefined
+      res = await fetcher(new URL(location, site.apiHost).toString(), {
+        method: 'GET',
+        // ⚠️ 搬着 Authorization 走（这正是默认跟随会丢的东西）
+        headers,
+        redirect: 'manual',
+        signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      })
+    }
     if (!res.ok) return undefined
     const payload = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined
     if (payload === undefined) return undefined
