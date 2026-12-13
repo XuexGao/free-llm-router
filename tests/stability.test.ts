@@ -425,3 +425,33 @@ test('⚠️ 停止生成必须能中断正在执行的工具', () => {
   assert.ok(/runToolRemotely\(api, call\.name, call\.arguments, runModel, controller\.signal\)/.test(app),
     '⚠️ 调用点必须把 controller.signal 传进工具')
 })
+test('🔴 流式渲染必须做帧合并（否则每个 delta 全量重建 = O(n²)）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  const block = sliceFunction(src, 'function paintStreaming')
+  assert.ok(block !== '', '必须能找到 paintStreaming')
+  /*
+   * 真实缺陷（2026-12-13，前端审计 P1）：每个 SSE delta 都
+   * `clear()` + `renderMarkdown(整段)`，总解析量 O(n²)，且每帧销毁选区、
+   * 重启光标动画、强制一次布局。
+   */
+  assert.ok(/requestAnimationFrame/.test(block), '🔴 必须用 rAF 合并帧')
+  assert.ok(/cancelAnimationFrame/.test(block), '🔴 收尾要取消排队的帧')
+  // 收尾必须同步画（否则最后一帧排在节点移除之后，文字永远不显示）
+  assert.ok(/if \(done === true\)[\s\S]{0,200}return/.test(block), '🔴 done 时必须走同步路径')
+  // 真正的绘制必须拆到独立函数里（合并逻辑不能自己 clear）
+  assert.ok(/function paintStreamingNow/.test(src), '绘制逻辑应拆成 paintStreamingNow')
+  const nowBlock = sliceFunction(src, 'function paintStreamingNow')
+  assert.ok(/clear\(target\.bubble\)/.test(nowBlock), '真正绘制才清空')
+})
+test('⚠️ 新建会话也必须记入「当前会话」（否则首条消息后刷新仍丢失）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  const block = sliceFunction(src, 'async function ensureConversation')
+  assert.ok(block !== '', '必须能找到 ensureConversation')
+  /*
+   * 生产实测发现的缺口：恢复逻辑只在点侧栏（openConversation）时写存储，
+   * 而「新建会话 → 发第一条消息」走 ensureConversation，从不经过前者
+   * ⇒ 刷新后掉回「新对话」，尽管会话与消息都已落库。
+   */
+  assert.ok(/rememberCurrentConversation\(conversation\.id\)/.test(block),
+    '⚠️ 新建会话后必须记录当前会话 id')
+})

@@ -821,8 +821,19 @@ async function ensureConversation() {
     toast(`创建会话失败：${errorText(res)}`)
     return ''
   }
+  /*
+   * ⚠️ **新建的会话也要记进「当前会话」**（真实缺陷，2026-12-13，生产实测）。
+   *
+   * 恢复逻辑只在 `openConversation`（点侧栏）里写存储。
+   * 而「新建会话 → 发第一条消息」走的是 `ensureConversation`，
+   * 页面上根本不会经过 `openConversation` ⇒ 刷新后掉回「新对话」，
+   * 明明会话已经建好、消息也已落库。
+   *
+   * ⇒ 这里也记一次。用户视角这才是「我最近在看的会话」。
+   */
   const conversation = res.body.conversation
   state.currentId = conversation.id
+  rememberCurrentConversation(conversation.id)
   state.conversations.unshift(conversation)
   $('rename-conv').hidden = false
   renderConversationList()
@@ -1528,13 +1539,57 @@ function paintMarkdown(bubble, text, done) {
 }
 
 /** 更新流式气泡的内容（增量）。 */
+/**
+ * 流式渲染（**帧合并**）。
+ *
+ * ## 🔴 为什么必须合并（真实缺陷，2026-12-13，前端审计 P1）
+ *
+ * 原实现在**每个 SSE delta** 上直接 `clear(bubble)` 再 `renderMarkdown(整段)`：
+ *
+ * - 第 k 帧要重新解析 k 个字符 ⇒ 一条回答的总解析量约 **O(n²)**；
+ * - 回答里若有代码块，`highlightCode` 每帧重跑一次词法切分（最贵的部分）；
+ * - `clear()` 删掉所有文本节点 ⇒ **流式途中无法选中正在输出的文字**（选区被销毁）；
+ * - 每帧新建 `.caret` ⇒ `animation: blink 1s` 每帧重启，光标闪烁错乱；
+ * - 每帧 `scrollToBottom` 先读 `scrollHeight` 再写 `scrollTop` ⇒ 每帧一次强制布局。
+ *
+ * ⇒ 改成「只登记最新文本，用 `requestAnimationFrame` 合并到一帧」：
+ * 一帧最多渲染一次，上述四个副作用同时消失。
+ *
+ * ⚠️ `done` 时必须**同步**渲染最后一帧 —— 否则它会排在
+ * `target.wrap.remove()` 之后执行，最后一段文字永远不显示。
+ */
 function paintStreaming(target, text, done) {
-  /*
-   * ⚠️ **保留工具卡片**：`clear(bubble)` 会把 `renderStreamingToolCards`
-   * 刚插进去的卡片一起清掉 —— 用户会看到工具调用闪一下就没了。
-   *
-   * ⇒ 先摘下卡片容器，清空后按原顺序放回最前面。
-   */
+  target.pendingText = text
+  target.pendingDone = done
+  if (done === true) {
+    // 收尾：取消排队中的帧，立刻画（不能让它排到节点移除之后）
+    if (target.rafId !== undefined) {
+      cancelAnimationFrame(target.rafId)
+      target.rafId = undefined
+    }
+    paintStreamingNow(target, text, true)
+    return
+  }
+  if (target.rafId !== undefined) return // 已有一帧在排队，它会取最新文本
+  target.rafId = requestAnimationFrame(() => {
+    target.rafId = undefined
+    const next = target.pendingText ?? ''
+    const finished = target.pendingDone === true
+    if (next === target.lastPainted && !finished) return
+    target.lastPainted = next
+    paintStreamingNow(target, next, finished)
+  })
+}
+
+/**
+ * 真正画一帧。
+ *
+ * ⚠️ **保留工具卡片**：`clear(bubble)` 会把 `renderStreamingToolCards`
+ * 刚插进去的卡片一起清掉 —— 用户会看到工具调用闪一下就没了。
+ *
+ * ⇒ 先摘下卡片容器，清空后按原顺序放回最前面。
+ */
+function paintStreamingNow(target, text, done) {
   const live = target.bubble.querySelector(':scope > .tool-cards-live')
   if (live !== null) live.remove()
 
