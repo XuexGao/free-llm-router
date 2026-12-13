@@ -969,7 +969,16 @@ test('🔴 loomy 发验证码不能二次读 request body（否则号码永远�
   // ⚠️ 只数**代码**里的调用（注释里会引用这个缺陷，要排除）
   const code = block.replace(/\/\*[\s\S]*?\*\//g, '').split('\n')
     .filter((l) => !l.trim().startsWith('//')).join('\n')
-  const reads = (code.match(/request\.json\(\)/g) ?? []).length
+  /*
+   * ⚠️ 「读一次」有两种合法形态：
+   * 1. 直接 `await request.json()`（历史写法）；
+   * 2. `readAdminBody<T>(request, env)`（2026-12-13 起统一走带体积上限的读取器）。
+   * 把两者**合计**计数，断言仍然是「恰好一次」—— 这才是这条测试要防的缺陷
+   *（读两次会抛 `body used already` 并被吞掉）。
+   */
+  const direct = (code.match(/request\.json\(\)/g) ?? []).length
+  const viaHelper = (code.match(/readAdminBody\s*</g) ?? []).length
+  const reads = direct + viaHelper
   assert.equal(reads, 1, `⚠️ login/start 只能读一次 request body（实际 ${reads} 次）—— 第二次会抛异常且被吞掉`)
   // loomy 分支必须用已解析的 body
   const li = code.indexOf("providerId === 'loomy'")

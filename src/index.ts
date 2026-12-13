@@ -21,7 +21,7 @@
 import { TaskRunnerDO, type RunContext, type TaskStep } from './taskrunner/TaskRunnerDO.js'
 import { AccountPoolDO } from './pool/AccountPoolDO.js'
 import { planByName } from './taskrunner/plans.js'
-import { resolveUpstream, type Env } from './env.js'
+import { resolveMaxRequestBytes, resolveUpstream, type Env } from './env.js'
 import { cliChatHeaders } from './upstream/headers.js'
 import { isValidUid, LOGIN_STATE_TTL_MS, pollLogin, startLogin } from './upstream/auth.js'
 
@@ -166,7 +166,7 @@ async function loadAggregateCatalogForModels(
   return buildVirtualModels(catalogs)
 }
 
-import { jsonError } from './gateway/http.js'
+import { jsonError, readJsonCapped } from './gateway/http.js'
 import { bindBuddy, WORKBUDDY_INTL } from './providers/buddy.js'
 import {
   DEFAULT_PROVIDER,
@@ -313,6 +313,29 @@ function resolveRealm(url: URL, fallback: 'cn' | 'global' = 'cn'): 'cn' | 'globa
   if (raw === 'cn' || raw === 'global') return raw
   console.warn(`[realm] 忽略非法 realm=${JSON.stringify(raw.slice(0, 40))}，回落 ${fallback}`)
   return fallback
+}
+
+/**
+ * 读管理面的 JSON 请求体，**带体积上限**。
+ *
+ * ## 为什么必须有（安全缺陷，2026-12-13，安全审计 P3）
+ *
+ * `/admin/*` 下二十余处都是裸 `await request.json()` —— 完全绕过
+ * `MAX_REQUEST_BYTES`。这些端点虽然已鉴权，但一个 100 MB 的 body
+ * 仍会吃满 Worker 的 128 MB 内存 / 打爆 CPU 预算（1101/1102），
+ * 而不是一个可读的 413。
+ *
+ * 语义与既有调用点一致：**解析失败回空对象**（大量端点依赖
+ * `.catch(() => ({}))` 的宽容行为）。但**超限不宽容** ——
+ * 那是必须让调用方知道的错误。
+ */
+async function readAdminBody<T>(
+  request: Request,
+  env: Env,
+): Promise<{ ok: true; body: T } | { ok: false; response: Response }> {
+  const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
+  if (!capped.ok) return { ok: false, response: capped.response }
+  return { ok: true, body: capped.value as T }
 }
 
 function json(value: unknown, status = 200): Response {
@@ -1749,7 +1772,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 登录：发起（返回授权 URL 给前端/用户） ──
   if (path === '/admin/login/start' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string; provider?: string }
+    const bodyResult = await readAdminBody<{ realm?: string; provider?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     // ⚠️ 按供应商选登录域：
     // - `buddy`（国内版）→ `copilot.tencent.com`
     // - `workbuddy`（国际版）→ `www.workbuddy.ai`
@@ -1851,9 +1876,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 与 `/admin/accounts/remove` 的区别：这个**可逆**，故**不需要 confirm**。
   // 用户点错了再点一次就好，加确认反而烦。
   if (path === '/admin/accounts/toggle' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       uid?: string; realm?: string; disabled?: boolean
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     if (typeof body.uid !== 'string' || body.uid === '') {
       return json({ error: { message: 'uid 必填' } }, 400)
     }
@@ -1868,7 +1895,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   }
 
   if (path === '/admin/accounts/remove' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { uid?: string; realm?: string; confirm?: boolean }
+    const bodyResult = await readAdminBody<{ uid?: string; realm?: string; confirm?: boolean }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     if (typeof body.uid !== 'string' || body.uid === '') {
       return json({ error: { message: 'uid 必填' } }, 400)
     }
@@ -1892,7 +1921,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // 其余家即便声明了 `login: true` 也无法从本服务发起 —— 见各 provider 的
   // `capabilities.loginBlockedReason`（这是刻意如实声明的，不是遗漏）。
   if (path === '/admin/providers/login/start' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       provider?: string; realm?: string; phone?: string
       /**
        * 登录方式（仅 loomy 用）：`'wechat'` 走微信扫码，缺省走短信。
@@ -1902,7 +1931,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
        * 一条「微信不可行」的错误判断）。
        */
       mode?: string
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const providerId = body.provider ?? ''
     // ⚠️ 会话分片必须与**账号将要落入的分片**一致，否则轮询时找不到会话
     //（轮询按 realm 逐个分片查，见 `/admin/providers/login/poll`）。
@@ -2507,9 +2538,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // poll 是**幂等只读**，而这个**会消费验证码**（提交即用掉）。
   // ⚠️ 更不能做成 GET：验证码会进 URL，落进日志与 Referer。
   if (path === '/admin/providers/login/loomy/sms' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       state?: string; phone?: string; code?: string; realm?: string
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const state = typeof body.state === 'string' ? body.state : ''
     const code = typeof body.code === 'string' ? body.code.trim() : ''
     if (state === '') return jsonError(400, 'state 必填（重新发起登录）', 'missing_state')
@@ -2575,9 +2608,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // 端点与语义都不同。混用会让「微信登录」变成「手机号登录」，
   // 用户拿到的账号与他扫的那个微信无关。
   if (path === '/admin/providers/login/loomy/bind' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       state?: string; action?: string; phone?: string; code?: string; realm?: string
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const state = typeof body.state === 'string' ? body.state : ''
     const action = body.action === 'check' ? 'check' : 'send'
     if (state === '') return jsonError(400, 'state 必填（重新发起登录）', 'missing_state')
@@ -2658,9 +2693,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   //   故「带 key 仍 200」才是真的可用。校验失败**不落盘** ——
   //   否则用户会看到「登录成功」然后在第一次调用时才发现 key 填错了。
   if (path === '/admin/providers/login/api-key' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       provider?: string; apiKey?: string; nickname?: string; realm?: string
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const providerId = typeof body.provider === 'string' ? body.provider : ''
     if (providerId !== 'opencode') {
       return jsonError(400, `供应商「${providerId}」不支持 API 密钥表单登录`, 'login_unsupported')
@@ -2739,7 +2776,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // `state` 绑定到**已存在**的登录会话，供应商只从会话载荷取、**绝不**从请求体取
   // —— 否则任何一次提交都能把凭据写进别家的流程里。
   if (path === '/admin/providers/login/submit-callback' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { state?: string; callbackUrl?: string }
+    const bodyResult = await readAdminBody<{ state?: string; callbackUrl?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const state = typeof body.state === 'string' ? body.state : ''
     const callbackUrl = typeof body.callbackUrl === 'string' ? body.callbackUrl.trim() : ''
     if (state === '') return json({ error: { message: 'state 必填（请从面板重新发起登录）' } }, 400)
@@ -3430,7 +3469,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // 只对**声明了 checkin: true** 的供应商执行 —— 其余家显式跳过并说明原因，
   // 不静默忽略（用户需要知道「为什么这家没签」）。
   if (path === '/admin/checkin/all' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string; provider?: string }
+    const bodyResult = await readAdminBody<{ realm?: string; provider?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const realm = body.realm ?? 'cn'
     const only = body.provider ?? ''
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
@@ -3513,7 +3554,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // 且**先查进度**，已达标就跳过、不重复消耗）。故只在**用户手动点按钮**时
   // 走这条路径 —— 挂 cron 的自动计划仍然不含它们（见 plans.ts 的注释）。
   if (path === '/admin/tasks/daily-all' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string }
+    const bodyResult = await readAdminBody<{ realm?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, Date.now())
@@ -3557,9 +3600,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // - 停用 = 用户手动选择，只能手动恢复。
   // 混用会导致「手动停用的模型自动复活」这类难查的行为。
   if (path === '/admin/providers/models/toggle' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       realm?: string; provider?: string; model?: string; enabled?: boolean
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const providerId = body.provider ?? ''
     const model = body.model ?? ''
     // ⚠️ 用「该供应商账号实际所在的分片」，否则国际版的开关会写错分片
@@ -3579,9 +3624,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 必须服务端批量，不能让前端循环调 N 次 toggle ——
   // 那会产生 N 次 DO 往返，且中途失败会留下「关了一半」的不一致状态。
   if (path === '/admin/providers/models/bulk' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       realm?: string; provider?: string; models?: unknown; enabled?: boolean
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const providerId = body.provider ?? ''
     if (providerId === '') return jsonError(400, 'provider 必填', 'invalid_request')
     // ⚠️ 同上：国际版在 global 分片
@@ -3600,7 +3647,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 必须有的运维入口：模型级退避 6h 起步，而有些失败其实是**我方**问题
   // （如模型名带前缀被上游判为「没有这个模型」），修好代码后不该再等 6 小时。
   if (path === '/admin/cooldowns/clear' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string; uid?: string; model?: string }
+    const bodyResult = await readAdminBody<{ realm?: string; uid?: string; model?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const cleared = await pool.clearModelCooldowns(realm, body.uid, body.model)
@@ -3639,7 +3688,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // · **排序只影响面板展示**，**不**改默认供应商
   //  （裸模型名仍回落到 `DEFAULT_PROVIDER` —— 悄悄改掉既有请求的路由不可接受）。
   if (path === '/admin/providers/settings' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { order?: unknown; disabled?: unknown }
+    const bodyResult = await readAdminBody<{ order?: unknown; disabled?: unknown }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const known = new Set(providerIds())
     const toIds = (v: unknown): string[] =>
       Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && known.has(x)) : []
@@ -3682,7 +3733,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   }
 
   if (path === '/admin/apikeys' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+    const bodyResult = await readAdminBody<Record<string, unknown>>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const name = typeof body.name === 'string' && body.name.trim() !== '' ? body.name.trim().slice(0, 60) : '未命名'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
     // ⚠️ 生成→哈希→存库；明文只在本次响应里返回。
@@ -3704,7 +3757,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   }
 
   if (path === '/admin/apikeys/update' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+    const bodyResult = await readAdminBody<Record<string, unknown>>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const id = typeof body.id === 'string' ? body.id : ''
     if (id === '') return jsonError(400, 'id 必填', 'invalid_request_error')
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
@@ -3721,7 +3776,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 重命名端点路径带 `reset` + POST：语义上「生成新的密钥材料」
   // 是**不可逆**的操作（旧 Key 立刻失效），不能是 GET。
   if (path === '/admin/apikeys/reset' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { id?: unknown }
+    const bodyResult = await readAdminBody<{ id?: unknown }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const id = typeof body.id === 'string' ? body.id : ''
     if (id === '') return jsonError(400, 'id 必填', 'invalid_request_error')
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
@@ -3739,7 +3796,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   }
 
   if (path === '/admin/apikeys/remove' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { id?: unknown }
+    const bodyResult = await readAdminBody<{ id?: unknown }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const id = typeof body.id === 'string' ? body.id : ''
     if (id === '') return jsonError(400, 'id 必填', 'invalid_request_error')
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
@@ -3751,7 +3810,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   }
 
   if (path === '/admin/apikeys/reset-usage' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { id?: unknown }
+    const bodyResult = await readAdminBody<{ id?: unknown }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const id = typeof body.id === 'string' ? body.id : ''
     if (id === '') return jsonError(400, 'id 必填', 'invalid_request_error')
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
@@ -3871,7 +3932,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ realm, ...summary })
   }
   if (path === '/admin/usage/clear' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string }
+    const bodyResult = await readAdminBody<{ realm?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     await pool.clearUsage()
@@ -3887,7 +3950,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ realm, logs })
   }
   if (path === '/admin/logs/clear' && request.method === 'POST') {
-    const body = await request.json().catch(() => ({})) as { realm?: string }
+    const bodyResult = await readAdminBody<{ realm?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     await pool.clearLogs()
@@ -3953,7 +4018,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 任务总览（扫描全部账号的待办，只读） ──
   if (path === '/admin/tasks/scan' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string }
+    const bodyResult = await readAdminBody<{ realm?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, Date.now())
@@ -4006,7 +4073,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ gate 是**保守的推测**（也可能是账号级问题被误判）。必须留人工纠正入口，
   // 否则用户只能干等 60 秒（或误以为服务坏了）。
   if (path === '/admin/waf/clear' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string }
+    const bodyResult = await readAdminBody<{ realm?: string }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     await pool.clearWafGate()
@@ -4015,12 +4084,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 账号导入（兼容 Go 的 auths/*.json 双形态） ──
   if (path === '/admin/import' && request.method === 'POST') {
-    let payload: unknown
-    try {
-      payload = await request.json()
-    } catch {
-      return json({ error: { message: '请求体必须是合法 JSON', type: 'invalid_json' } }, 400)
-    }
+    /*
+     * 🔴 **导入是最需要体积上限的端点**（安全缺陷，2026-12-13）。
+     *
+     * 它本来就设计成「一次导入多个账号的凭据 JSON」，请求体天然偏大；
+     * 而裸 `request.json()` 完全没有上限 ⇒ 一个超大 body 会先把整个
+     * 请求读进 128 MB 内存再解析，直接打爆 isolate（1101/1102），
+     * 而不是一个可读的 413。
+     *
+     * ⚠️ 与其它 admin 端点不同，这里**不能**把解析失败宽容成空对象 ——
+     *   导入空对象等于「什么都没导入」，必须让调用方知道。
+     */
+    const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
+    if (!capped.ok) return capped.response
+    const payload: unknown = capped.value
 
     // 允许显式声明供应商（`{"provider":"cline","accounts":[...]}`）；
     // 未声明时按特征自动识别（见 parseCredentialAnywhere 的顺序说明）。
@@ -4313,12 +4390,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 手动触发某账号的任务（调试/面板用） ──
   if (path === '/admin/tasks/run' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       uid?: string
       realm?: string
       plan?: 'daily' | 'growth'
       includeRealChat?: boolean
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     if (typeof body.uid !== 'string' || body.uid === '') {
       return json({ error: { message: 'uid 必填' } }, 400)
     }
@@ -4362,12 +4441,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 把任务步骤入队并唤起 alarm（**Worker 只转发，不执行**） ──
   if (path === '/admin/tasks/start' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    const bodyResult = await readAdminBody<{
       uid?: string
       realm?: string
       plan?: 'daily' | 'growth'
       includeRealChat?: boolean
-    }
+    }>(request, env)
+    if (!bodyResult.ok) return bodyResult.response
+    const body = bodyResult.body
     if (typeof body.uid !== 'string' || body.uid === '') {
       return json({ error: { message: 'uid 必填' } }, 400)
     }

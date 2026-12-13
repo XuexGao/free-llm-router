@@ -2167,8 +2167,23 @@ test('🔴 /v1/models 的每条条目都必须带 OpenAI 必填的 object / crea
   const src = srcNoComments(readFileSync('src/index.ts', 'utf8'))
   const i = src.indexOf('data.push({')
   assert.ok(i > 0, '应能定位到 models 的 push')
-  // 取这条 push 的整块（到下一个 `})` 收尾）
-  const block = src.slice(i, src.indexOf('})\n        }', i) + 2)
+  /*
+   * ⚠️ 用**括号配平**取这一条 push 的整块，不要用「找下一个固定缩进的 `})`」：
+   * 那个结束标记依赖恰好 8 个空格的缩进，一旦周边代码重排，
+   * `indexOf` 返回 -1 ⇒ `slice(i, 1)` 得到**空串** ⇒ 断言报「必须补 object」
+   * 这种**假失败**（本轮改 admin body 读取后就踩到了）。
+   */
+  const open = src.indexOf('{', i)
+  let depth = 0
+  let end = src.length
+  for (let k = open; k < src.length; k += 1) {
+    if (src[k] === '{') depth += 1
+    else if (src[k] === '}') {
+      depth -= 1
+      if (depth === 0) { end = k + 1; break }
+    }
+  }
+  const block = src.slice(i, end)
 
   assert.ok(/object: 'model'/.test(block), '⚠️ 必须补 object:"model"')
   assert.ok(/created: 0/.test(block), '⚠️ 必须补 created（与 gateway/models.ts 同口径，不编造时间）')
