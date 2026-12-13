@@ -455,3 +455,30 @@ test('⚠️ 新建会话也必须记入「当前会话」（否则首条消息�
   assert.ok(/rememberCurrentConversation\(conversation\.id\)/.test(block),
     '⚠️ 新建会话后必须记录当前会话 id')
 })
+test('⚠️ 附件必须有总量上限（否则必然 413）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  /*
+   * 真实缺陷（2026-12-13，前端审计 F3）：只校验单个文件 4 MiB 与个数 6，
+   * 6×4 MiB 图片 base64 后约 32 MiB，而网关上限 8 MiB ⇒ 必然失败。
+   * 用户是「点了发送等一会儿」才知道，而选附件时就该拒绝。
+   */
+  assert.ok(/MAX_ATTACHMENT_TOTAL_BYTES/.test(src), '🔴 必须有附件总量上限常量')
+  const block = sliceFunction(src, 'async function addAttachments')
+  assert.ok(/usedBytes \+ file\.size > MAX_ATTACHMENT_TOTAL_BYTES/.test(block),
+    '🔴 选附件时必须校验累计大小')
+  // 总量必须明显小于网关 8 MiB（base64 膨胀 4/3）
+  const m = /MAX_ATTACHMENT_TOTAL_BYTES = (\d+) \* 1024 \* 1024/.exec(src)
+  assert.ok(m !== null, '常量应写成 N * 1024 * 1024')
+  assert.ok(Number(m[1]) <= 6, `⚠️ 总量上限 ${m[1]} MiB 太大（base64 后会超网关 8 MiB）`)
+})
+
+test('⚠️ 页面卸载/切后台必须收尾（abort 上游 + 清定时器）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  /*
+   * 真实缺陷（2026-12-13，前端审计 P2）：没有任何 pagehide / visibilitychange，
+   * 生成中关标签页时 abort 不会触发，上游要等 Worker 侧超时才释放并发槽。
+   */
+  assert.ok(/addEventListener\('pagehide'/.test(src), '🔴 必须有 pagehide 钩子')
+  assert.ok(/addEventListener\('visibilitychange'/.test(src), '⚠️ 切后台也应停止生成')
+  assert.ok(/state\.abort\?\.abort\(\)/.test(src), '必须真的 abort')
+})

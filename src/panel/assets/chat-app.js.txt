@@ -1697,6 +1697,15 @@ async function loadTools() {
 
 /** 单文件上限（图片按 Base64 膨胀 4/3，故实际占用更大）。 */
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
+/**
+ * 附件**总量**上限。
+ *
+ * ⚠️ 必须明显小于网关的 `MAX_REQUEST_BYTES`（默认 8 MiB）：
+ * 图片会 base64（体积 ×4/3）再包进 JSON，且正文与历史也要占额度。
+ * 6 MiB 原始字节 ≈ 8 MiB base64 —— 正好卡在上限，留不出余量，
+ * 故取 5 MiB。
+ */
+const MAX_ATTACHMENT_TOTAL_BYTES = 5 * 1024 * 1024
 /** 单次最多附件数。 */
 const MAX_ATTACHMENTS = 6
 /** 文本附件最多读取的字符数（超出截断并说明）。 */
@@ -1758,7 +1767,25 @@ async function addAttachments(fileList) {
       toast(`最多 ${MAX_ATTACHMENTS} 个附件`)
       break
     }
-    const verdict = classifyAttachment(file)
+    /*
+   * 🔴 **附件总量也要有上限**（真实缺陷，2026-12-13，前端审计 F3）。
+   *
+   * 原来只校验**单个**文件（4 MiB）与**个数**（6 个）：
+   * 6 × 4 MiB 图片经 base64 后约 **32 MiB**，而网关的请求体上限是 8 MiB
+   *（`MAX_REQUEST_BYTES`）⇒ 这条消息**必然**被 413 拒绝。
+   *
+   * ⚠️ 用户是在「点了发送、等了一会儿」之后才知道失败 —— 而其实在
+   *   选附件的那一刻就可以告诉他。前端不该允许构造一个注定失败的请求。
+   */
+  const usedBytes = state.attachments.reduce((sum, a) => sum + (a.size ?? 0), 0)
+  if (usedBytes + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+    toast(
+      `附件总量不能超过 ${humanSize(MAX_ATTACHMENT_TOTAL_BYTES)}`
+        + `（已用 ${humanSize(usedBytes)}，这张 ${humanSize(file.size)}）`,
+    )
+    continue
+  }
+  const verdict = classifyAttachment(file)
     if (!verdict.ok) {
       toast(verdict.reason)
       continue
@@ -3074,6 +3101,30 @@ function init() {
   state.key = loadKey()
   updateComposerState()
   updateModelLabels()
+
+  /*
+   * 🔴 **页面卸载 / 切到后台时必须收尾**（真实缺陷，2026-12-13，前端审计 P2）。
+   *
+   * 原实现没有任何 `pagehide` / `visibilitychange` 钩子：
+   * - 生成中关标签页 ⇒ `state.abort` 不会被 abort，上游请求要等
+   *   Worker 侧超时才发现对端没了（白占一个并发槽）；
+   * - `toastTimer` / `searchTimer` 也不会被清。
+   *
+   * ⚠️ 用 `pagehide` 而不是 `beforeunload`：后者在移动端（尤其 iOS）
+   *   经常不触发，而且会阻止 bfcache。
+   */
+  window.addEventListener('pagehide', () => {
+    try { state.abort?.abort() } catch { /* ignore */ }
+    clearTimeout(toastTimer)
+    clearTimeout(searchTimer)
+  })
+  document.addEventListener('visibilitychange', () => {
+    // 切到后台超过一段时间等于「用户不看了」：主动停流，避免白耗配额。
+    // ⚠️ 只在**真的在生成**时动手，否则会把正常页面误停。
+    if (document.visibilityState === 'hidden' && state.streaming) {
+      try { state.abort?.abort() } catch { /* ignore */ }
+    }
+  })
 
   if (state.key === '') {
     showGate('')
