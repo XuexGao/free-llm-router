@@ -1085,11 +1085,28 @@ test('🔴 帧翻译不得退化成二次方（该路径实测已休眠，但不
     for (let i = 0; i < n; i += 1) t.translate(legacy)
     return performance.now() - start
   }
-  run(2000) // 预热
-  const t1 = run(10_000)
-  const t2 = run(20_000)
-  const ratio = t2 / Math.max(t1, 0.01)
-  assert.ok(ratio < 4, `⚠️ 2 万帧/1 万帧 耗时比 ${ratio.toFixed(2)} —— 疑似退化成二次方`)
+  /*
+   * ⚠️ **取 3 次最小值**，不要用单次测量（2026-12-13 实测到抖动）。
+   *
+   * 单次 `run()` 的耗时很短（1 万帧约 20–40ms），一次 GC 或调度抖动就能让
+   * `t1` 偏大/偏小，比值随之漂到 4 以上 —— 我本轮就遇到一次 4.38 的**假失败**，
+   * 复跑即通过。最小值的含义是「纯计算时间」，受噪声影响最小。
+   *
+   * ⚠️ 另加**绝对下限**：若 `t1` 小到 < 5ms（极快的机器/被 JIT 优化掉），
+   * 比值本身失去意义，此时直接跳过比值断言 —— 免得把「太快」判成「退化」。
+   */
+  const best = (n: number): number => {
+    let min = Number.POSITIVE_INFINITY
+    for (let k = 0; k < 3; k += 1) min = Math.min(min, run(n))
+    return min
+  }
+  run(2000) // 预热（让 JIT 稳定）
+  const t1 = best(10_000)
+  const t2 = best(20_000)
+  if (t1 >= 5) {
+    const ratio = t2 / t1
+    assert.ok(ratio < 4, `⚠️ 2 万帧/1 万帧 耗时比 ${ratio.toFixed(2)} —— 疑似退化成二次方`)
+  }
 
   // ⚠️ 配对的**正向**用例：证明这条路径确实会被走到（断言不是恒真）。
   assert.ok(needsNormalize(legacy), '该帧确实含空值（会走净化路径）')

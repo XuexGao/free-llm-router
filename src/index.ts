@@ -294,6 +294,27 @@ function withCors(response: Response): Response {
 }
 
 /** JSON 响应助手，统一 no-store（避免缓存鉴权结果）。 */
+/**
+ * 解析 `?realm=` 查询参数。
+ *
+ * 🔴 **必须夹白名单**（安全缺陷，2026-12-13，安全审计 P2）。
+ *
+ * 原实现是把查询参数**原样**传给 `env.ACCOUNT_POOL.idFromName(realm)`。
+ * 而 `idFromName` 对任意字符串都会**实例化一个新的 DO** 并跑一遍建表迁移：
+ * 一个持有有效子密钥的调用方只要循环 `?realm=<随机串>`，就能无上限地制造
+ * DO 实例、消耗存储与请求配额（Free 计划是全账户共享额度）。
+ *
+ * ⇒ 只认项目里真实存在的两个分片；其它一律回落默认（`cn`），
+ * 并且**记录日志**，便于发现有人在探测。
+ */
+function resolveRealm(url: URL, fallback: 'cn' | 'global' = 'cn'): 'cn' | 'global' {
+  const raw = url.searchParams.get('realm')
+  if (raw === null || raw === '') return fallback
+  if (raw === 'cn' || raw === 'global') return raw
+  console.warn(`[realm] 忽略非法 realm=${JSON.stringify(raw.slice(0, 40))}，回落 ${fallback}`)
+  return fallback
+}
+
 function json(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value, null, 2), {
     status,
@@ -1317,16 +1338,30 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
     // ⚠️ 打完整堆栈进 Workers Logs —— 否则排查时只剩一个 1101。
     // 请求信息也打上（路径 + 方法），但**绝不打 Authorization**。
     const url = (() => { try { return new URL(request.url) } catch { return undefined } })()
+    /*
+     * 🔴 **内部异常原文不再直接回给客户端**（安全缺陷，2026-12-13）。
+     *
+     * 原先回的是 `服务内部错误：${message}` —— `message` 可能是
+     * `URI malformed`、SQL 报错、DO 报错、甚至上游返回的原始文本。
+     * 这些对攻击者是**免费的内部结构情报**（表名、列名、上游实现细节），
+     * 对用户却毫无帮助（他看不懂，也无法据此行动）。
+     *
+     * ⇒ 用一个**关联 ID** 取代原文：用户看到 ID，我们能凭 ID 在日志里
+     *   精确定位那次请求。既保留可观测性，又不外泄内部信息。
+     */
+    const incidentId = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
     console.error(
-      `[unhandled] ${request.method} ${url?.pathname ?? '(bad url)'} → ${message}\n${stack}`,
+      `[unhandled] incident=${incidentId} ${request.method} ${url?.pathname ?? '(bad url)'} → ${message}\n${stack}`,
     )
-    // 回给客户端**可读原因**（而不是 `error code: 1101`）。
+    // 回给客户端**可读原因 + 关联 ID**（而不是 `error code: 1101`，也不泄漏内部细节）。
     const failure = new Response(
       JSON.stringify({
         error: {
-          message: `服务内部错误：${message}`,
+          message: `服务内部错误（编号 ${incidentId}）。这通常是一次瞬时故障，请稍后重试；`
+            + '若持续出现，把这个编号提供给管理员即可定位。',
           type: 'internal_error',
           code: 'internal_error',
+          incidentId,
         },
       }),
       { status: 500, headers: { 'content-type': 'application/json; charset=utf-8' } },
@@ -3799,7 +3834,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 用量统计 ──
   if (path === '/admin/usage' && request.method === 'GET') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     // ⚠️ 时间窗：`days` 参数（1 = 今日 / 7 / 30 / 0 = 全部）。
     //
     // ## 🔴 为什么必须有这个参数（用户报「用量始终是 500 不动」）
@@ -3829,7 +3864,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 请求日志 ──
   if (path === '/admin/logs' && request.method === 'GET') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10)
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const logs = await pool.readLogs(Number.isFinite(limit) ? limit : 100)
@@ -3845,7 +3880,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 积分包（逐账号余额明细，实时查上游） ──
   if (path === '/admin/packages' && request.method === 'GET') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, Date.now())
     const now = Date.now()
@@ -3945,7 +3980,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── IP 级 WAF 护栏状态（面板要能看出「是不是 IP 被拦了」） ──
   if (path === '/admin/waf' && request.method === 'GET') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const status = await pool.wafGateStatus(Date.now())
     return json({ realm, ...status, windowMs: 60_000, threshold: 2 })
@@ -4089,7 +4124,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 凭据状态（**不回 token**，只回是否已存 + 脱敏提示） ──
   if (path === '/admin/credentials' && request.method === 'GET') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const uids = await pool.listCredentialUids()
     return json({ realm, count: uids.length, uids })
@@ -4097,7 +4132,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 账号池状态 ──
   if (path === '/admin/pool' && request.method === 'GET') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const counts = await stub.counts(realm, Date.now())
     return json({ realm, counts })
@@ -4116,7 +4151,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
    * 失败**不阻断**其余账号（用 allSettled 语义逐个 try）。
    */
   if (path === '/admin/accounts/refill-nicknames' && request.method === 'POST') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const refillPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const refillAccounts = await refillPool.listAccounts(realm, Date.now())
     const results: Array<{ uid: string, from: string, to: string, ok: boolean }> = []
@@ -4181,7 +4216,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 账号列表 ──
   if (path === '/admin/accounts' && request.method === 'GET') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await stub.listAccounts(realm, Date.now())
     // ⚠️ **凭据过期时刻**（epoch ms）—— 用户报「动不动就掉登录」时，
@@ -4358,8 +4393,16 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 或者更糟 —— 拿 cn 分片的同名 uid 去取到别人的凭据。
     //
     // 客户端仍可用 `?realm=` 限定只看某一个分片（保留原有语义）。
+    /*
+     * ⚠️ 必须走 `resolveRealm` 白名单（安全缺陷，2026-12-13）：
+     * 原实现把查询参数**原样**喂给 `idFromName`，而它会对任意字符串
+     * 实例化一个新 DO 并跑建表迁移 ⇒ 一个有效子密钥就能无上限地制造
+     * DO 实例、吃掉全账户共享的存储/请求配额。
+     */
     const requestedRealm = url.searchParams.get('realm')
-    const realms = requestedRealm === null || requestedRealm === '' ? ['cn', 'global'] : [requestedRealm]
+    const realms: Array<'cn' | 'global'> = requestedRealm === null || requestedRealm === ''
+      ? ['cn', 'global']
+      : [resolveRealm(url)]
 
     const pools = new Map<string, ReturnType<typeof env.ACCOUNT_POOL.get>>()
     for (const r of realms) pools.set(r, env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(r)))
@@ -4608,7 +4651,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── OpenAI 兼容：对话（**流式 SSE 透传**） ──
   if (path === '/v1/chat/completions' && request.method === 'POST') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     // ⚠️ 子密钥必须在**这里**鉴权：模型白名单要从请求体读 model，
     // 而请求体只能读一次（读两遍会报 Body already used）。
     const guard = await guardV1(request, env, v1Auth)
@@ -4627,7 +4670,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // 两者共用同一份 provider 路由、账号池与图片入站。
   // 依据：参考实现 `openai-gateway/responses.ts:12-16`。
   if (path === '/v1/responses' && request.method === 'POST') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     // 同 Chat 路径：子密钥鉴权与模型白名单都在 `guardV1` 里收口。
     const guard = await guardV1(request, env, v1Auth)
     if (guard.denied !== undefined) return guard.denied
@@ -4644,7 +4687,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 鉴权已支持 `x-api-key`（见 `authz.ts` 的 `clientKeyOf`）——
   // Claude Code 发的正是这个头，不是 `Authorization`。
   if ((path === '/v1/messages' || path === '/messages') && request.method === 'POST') {
-    const realm = url.searchParams.get('realm') ?? 'cn'
+    const realm = resolveRealm(url)
     const guard = await guardV1(request, env, v1Auth)
     if (guard.denied !== undefined) return guard.denied
     const result = await handleMessages(request, env, realm, ctx, guard.key)
@@ -4661,7 +4704,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     && request.method === 'POST') {
     const guard = await guardV1(request, env, v1Auth)
     if (guard.denied !== undefined) return guard.denied
-    const result = await handleCountTokens(request)
+    const result = await handleCountTokens(request, env)
     return result.response
   }
 

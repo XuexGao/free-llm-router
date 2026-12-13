@@ -948,13 +948,15 @@ export async function handleMessages(
  *
  * ⚠️ Claude Code 主要用它做**提示**，不会因为数值不准而失败。
  */
-export async function handleCountTokens(request: Request): Promise<{ response: Response }> {
-  let body: unknown
-  try {
-    body = await request.json()
-  } catch {
-    return { response: anthropicErrorJson('请求体必须是合法 JSON') }
-  }
+export async function handleCountTokens(request: Request, env: Env): Promise<{ response: Response }> {
+  /*
+   * ⚠️ 同样必须有请求体上限（安全缺陷，2026-12-13）：
+   * 裸 `request.json()` 会绕过 `MAX_REQUEST_BYTES`，一个超大 body 就能
+   * 打爆内存 / CPU 预算，而不是回 413。与 `/v1/messages` 保持同口径。
+   */
+  const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
+  if (!capped.ok) return { response: capped.response }
+  const body: unknown = capped.value
   if (!isObject(body)) return { response: anthropicErrorJson('request body must be a JSON object') }
 
   // 把整个请求体序列化后按字符/字节混合估：这样 system / messages / tools

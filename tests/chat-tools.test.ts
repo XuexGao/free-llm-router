@@ -39,6 +39,55 @@ const OFFLINE = { model: 'test/model', allowNetwork: false }
 
 // ─────────────────────────── 工具表 ───────────────────────────
 
+/**
+ * 🔴 **SSRF：IPv6 语法写内网必须被挡**（安全缺陷，2026-12-13）。
+ *
+ * 原实现只认「尾部点分 IPv4」的正则，而 WHATWG `URL` 会把
+ * `http://[::ffff:169.254.169.254]/` 归一成 **`[::ffff:a9fe:a9fe]`**（点分转十六进制）
+ * ⇒ 正则不匹配 ⇒ **放行**。同一路径覆盖 IPv4-mapped / NAT64 / 6to4 ——
+ * 全是「用 IPv6 语法写内网 IPv4」的绕过形态。
+ *
+ * ⚠️ 必须**走 `isAllowedFetchUrl`（含 URL 归一化）**，不能只测 `isBlockedHost`
+ * 的字符串形态 —— 旧测试正是只测了点分字符串，因此漏掉了真实绕过路径。
+ */
+test('🔴 SSRF：IPv6 形态的内网地址必须全部拦下', () => {
+  const blocked = [
+    'http://[::ffff:169.254.169.254]/latest/meta-data/', // 云元数据（最危险）
+    'http://[::ffff:127.0.0.1]/',                        // 环回
+    'http://[::ffff:10.0.0.1]/',                         // 私有 10/8
+    'http://[::ffff:192.168.1.1]/',                      // 私有 192.168/16
+    'http://[64:ff9b::a9fe:a9fe]/',                      // NAT64 包装的 169.254.169.254
+    'http://[2002:a9fe:a9fe::]/',                        // 6to4 包装的 169.254.169.254
+    'http://[::1]/',                                     // IPv6 环回
+    'http://[::]/',                                      // 未指定
+    'http://[fd00::1]/',                                 // 唯一本地
+    'http://[fe80::1]/',                                 // 链路本地
+    'http://[ff02::1]/',                                 // 组播
+    'http://[2001:db8::1]/',                             // 文档保留
+  ]
+  for (const url of blocked) {
+    const verdict = isAllowedFetchUrl(url)
+    assert.equal(verdict.allowed, false, `必须拦下：${url}（${verdict.reason ?? '未给原因'}）`)
+  }
+})
+
+test('⚠️ SSRF：公网 IPv6 与普通域名不得被误伤', () => {
+  // 公网地址必须能过 —— 否则这个工具就没用了
+  for (const url of [
+    'http://[2606:4700:4700::1111]/',      // Cloudflare DNS（公网）
+    'https://example.com/',
+    'http://93.184.216.34/',
+  ]) {
+    const verdict = isAllowedFetchUrl(url)
+    assert.equal(verdict.allowed, true, `不应拦下：${url}（${verdict.reason ?? ''}）`)
+  }
+})
+
+test('⚠️ SSRF：非法 IPv6 字面量保守拒绝（宁挡勿放）', () => {
+  // 解析不了的形态一律拒绝：放过一个未知地址可能就等于放过内网
+  assert.equal(isBlockedHost('[zzzz::1]').blocked, true)
+  assert.equal(isBlockedHost('[::1::2]').blocked, true)
+})
 test('工具表非空且名字唯一', () => {
   const names = toolNames()
   assert.ok(names.length >= 6, `工具太少（${names.length}），至少要有时间/计算/统计/抓取/哈希/随机`)

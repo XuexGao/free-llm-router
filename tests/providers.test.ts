@@ -1015,7 +1015,13 @@ test('🔴 读上游响应失败必须翻成 502 upstream_error（不能穿透�
   // 真正的代码命中 grep，产生「顺序反了」这种**假失败**（我为此返工两次）。
   const block = stripComments(src.slice(i))
   // 读体必须有 catch
-  assert.ok(/catch \(error\) \{[\s\S]{0,600}读取上游响应/.test(block),
+  /*
+   * ⚠️ 窗口从 600 放宽到 2000：catch 与那句中文错误之间夹着
+   * 「客户端断开 / 上游超时」两段判别说明（2026-12-13 为记账口径加的）。
+   * 窗口过窄会变成「注释挤掉代码 ⇒ 假失败」，本项目已为此返工多次。
+   * 放宽是安全的：`block` 已经剥过注释，后续断言仍然只认真正的代码。
+   */
+  assert.ok(/catch \(error\) \{[\s\S]{0,2000}读取上游响应/.test(block),
     '⚠️ 读体必须有 catch 并翻译成可读错误')
   // ⚠️ 必须回 502 `upstream_error`，不是 500 `internal_error`
   assert.ok(/'upstream_error'/.test(block), '⚠️ 应回 upstream_error 类型')

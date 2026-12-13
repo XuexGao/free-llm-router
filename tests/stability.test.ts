@@ -1,0 +1,297 @@
+/**
+ * 第二轮稳定性修复的回归测试（2026-12-13）。
+ *
+ * ## 这些断言锁的是「静默失真」类缺陷
+ *
+ * 它们不会让页面报错，只会让数据悄悄变少或状态悄悄变错 ——
+ * 正是本项目 §7.2「失败必须显式」反复禁止的形态：
+ *
+ * 1. **客户端断开时把成功的生成记成 0 token** ⇒ 用量面板少计 + 子密钥配额失效；
+ * 2. **等上游响应头无超时** ⇒ 请求永久挂住，一行日志都没有；
+ * 3. **连点发送产生重复消息** ⇒ 用户看到两条一模一样的提问；
+ * 4. **工具载荷截断丢掉配对字段** ⇒ 下一轮回放被上游硬拒
+ *   （`tool call and result not match`）。
+ *
+ * ⚠️ 这些都是**源码级**断言（路径难以在单测里完整驱动：需要多账号池 +
+ *   SSE 中断 + 真实 fetch）。行为级断言在 `chat-store` / `chat-api` 里已有覆盖，
+ *   这里的目的是**防止修复被后续改动悄悄改回去**。
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+/** 剥掉注释（本项目注释里大量引用「错误写法原文」，不剥会命中注释产生假失败）。 */
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('//'))
+    .join('\n')
+}
+
+/**
+ * 从 `marker` 处截取到**函数体结束**（靠配平大括号，不靠固定长度）。
+ *
+ * ⚠️ 三个坑，全都实测踩过：
+ * 1. **不能用固定长度**（`i + 8000`）：注释一长就把真正的代码切掉 ⇒ 假失败；
+ * 2. **不能从签名里的第一个 `{` 开始配平**：返回类型注解
+ *    （`Promise<{ response: Response }>`）会在那里就归零，切出 99 字符碎片；
+ * 3. **不能从参数列表的 `)` 往后找 `{`**：参数默认值/类型注解里也可能有
+ *    配平的括号与花括号（`handleResponses` 的参数里带 JSDoc 与对象字面量），
+ *    同样会提前归零。
+ *
+ * ⇒ 正解：找 `marker` 之后**第一个「行首缩进为两个空格」的 `{`**——
+ * TypeScript 的函数体起始花括号总是这个形态（签名与参数在它之前）。
+ * 若找不到（单行签名），退化为第一个 `{`。
+ */
+function sliceFunction(source: string, marker: string): string {
+  const start = source.indexOf(marker)
+  if (start < 0) return ''
+  /*
+   * 找**函数体起始花括号**：签名形如
+   *   `... ) : Promise<{ response: Response }> {`
+   * 即「最后一个 `>` 或 `)` 之后、行尾的那个 `{`」。
+   *
+   * ⚠️ 不能从签名里的第一个 `{` 开始配平：返回类型注解
+   * `Promise<{ response: Response }>` 会在那里就归零（实测切出 99/210 字符碎片）。
+   * ⇒ 判据是 `{` 之后**紧跟换行**（函数体必然换行；类型注解里的 `{` 后面是空格）。
+   */
+  const searchFrom = start
+  let open = -1
+  for (let i = searchFrom; i < source.length; i += 1) {
+    if (source[i] !== '{') continue
+    const next = source[i + 1]
+    if (next === '\n' || next === '\r') { open = i; break }
+  }
+  if (open < 0) open = source.indexOf('{', start)
+  if (open < 0) return ''
+  let depth = 0
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1
+    else if (source[i] === '}') {
+      depth -= 1
+      if (depth === 0) return source.slice(start, i + 1)
+    }
+  }
+  return source.slice(start)
+}test('🔴 客户端断开时不得把已解析到的 usage 丢成 0', () => {
+  const src = stripComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  const i = src.indexOf('function streamResponse')
+  assert.ok(i > 0, '必须能找到 streamResponse')
+  // ⚠️ 到下一个**顶格**函数声明为止（本文件里它是 sync function）
+  const next = src.indexOf('\nfunction ', i + 10)
+  const nextAsync = src.indexOf('\nasync function ', i + 10)
+  const ends = [next, nextAsync].filter((x) => x > 0)
+  const block = src.slice(i, ends.length > 0 ? Math.min(...ends) : undefined)
+
+  // catch 分支里必须把 `usage` 传下去（而不是硬编码 undefined）
+  assert.ok(
+    /hooks\.onFinish\?\.\(usage\)/.test(block),
+    '🔴 catch 分支必须传 usage（否则成功的生成被记成 0 token ⇒ 子密钥配额失效）',
+  )
+  assert.ok(
+    !/hooks\.onFinish\?\.\(undefined\)/.test(block),
+    '🔴 不得在 catch 里硬编码 onFinish(undefined)',
+  )
+})
+
+test('🔴 上游等响应头必须有超时（否则请求永久挂住）', () => {
+  const src = stripComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  // 常量存在
+  assert.ok(/UPSTREAM_HEADER_TIMEOUT_MS\s*=\s*\d/.test(src), '必须有独立的「等响应头」超时常量')
+  // 组合函数存在且**同时**保留客户端信号
+  const helper = sliceFunction(src, 'function upstreamSignal')
+  assert.ok(helper !== '', '必须有 upstreamSignal 组合器')
+  assert.ok(/request\.signal/.test(helper), '必须保留客户端 signal（用户点停止要能立刻中断）')
+  assert.ok(/AbortSignal\.timeout/.test(helper), '必须叠加超时')
+  // 主路径与 provider 路径都用了它
+  const uses = (src.match(/upstreamSignal\(request\)/g) ?? []).length
+  assert.ok(uses >= 4, `主路径 + provider 路径（含续期重放）都应走组合信号，实际 ${uses} 处`)
+  // 不得再有「裸 request.signal」直接喂给上游 fetch（那是无超时的旧写法）
+  assert.ok(
+    !/provider\.chat\(credential, \{ model, body, signal: request\.signal \}\)/.test(src),
+    'provider.chat 不得再传裸 request.signal',
+  )
+})
+
+test('🔴 发送互斥必须在「新建会话」之前生效（否则连点会产生重复消息）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  const outer = sliceFunction(src, 'async function sendMessage(')
+  assert.ok(outer !== '', '必须能找到 sendMessage')
+
+  const sendingIdx = outer.indexOf('state.sending = true')
+  const innerIdx = outer.indexOf('sendMessageInner(')
+  assert.ok(sendingIdx > 0, '必须有 state.sending 互斥标志')
+  assert.ok(innerIdx > 0, '真正的发送逻辑应在 sendMessageInner 里')
+  assert.ok(
+    sendingIdx < innerIdx,
+    '🔴 互斥必须**先**置位，再进入会 await 的发送逻辑（否则连点窗口仍存在）',
+  )
+  // 必须有释放（否则一次异常会让输入框永久发不出消息）
+  assert.ok(/finally\s*\{[\s\S]{0,80}state\.sending = false/.test(outer), '必须在 finally 里释放')
+
+  // 状态里要有这个字段
+  assert.ok(/sending:\s*false/.test(src), 'state 必须声明 sending 字段')
+
+  // 真正的发送逻辑里必须仍有「在 await 之前拿输入」的顺序
+  const inner = sliceFunction(src, 'async function sendMessageInner')
+  assert.ok(inner !== '', '必须能找到 sendMessageInner')
+  const ensureIdx = inner.indexOf('ensureConversation')
+  assert.ok(ensureIdx > 0, 'sendMessageInner 应包含 ensureConversation')
+})
+
+test('🔴 工具载荷截断必须保住配对字段（否则下一轮被上游拒）', () => {
+  const src = stripComments(readFileSync('src/chat/ChatStoreDO.ts', 'utf8'))
+  const block = sliceFunction(src, 'function trimToolPayload')
+  assert.ok(block !== '', '必须能找到 trimToolPayload')
+  // 必须显式保留配对/识别字段
+  for (const key of ['id', 'tool_call_id', 'name', 'role']) {
+    assert.ok(
+      block.includes(`'${key}'`),
+      `🔴 截断后必须保留 \`${key}\`（tool_calls 与 tool_results 靠它配对）`,
+    )
+  }
+  // arguments 截断后仍必须是**字符串**（Schema 不变，不能变成对象）
+  assert.ok(/kept\.arguments = JSON\.stringify/.test(block),
+    '⚠️ arguments 截断后仍是字符串（形状不能变）')
+})
+test('🔴 移动端进入时必须收起侧栏（不能沿用桌面端的 open 偏好）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  /*
+   * 真实缺陷（2026-12-13，实测截图确认）：桌面端点过「展开」后存了 open，
+   * 换手机打开时侧栏**铺满 + 遮罩全亮**，正文完全看不见。
+   *
+   * ⇒ 移动端分支必须**无条件** closeSidebar，而不是 `偏好 !== 'open'`。
+   */
+  assert.ok(
+    !/isMobile\s*\?\s*sidebarPref\s*!==\s*'open'/.test(src),
+    '🔴 不得再用「读存储偏好」的方式决定移动端初始状态',
+  )
+  assert.ok(
+    /if \(isMobileLayout\(\)\)\s*\{\s*closeSidebar\(\)/.test(src),
+    '🔴 移动端必须无条件收起侧栏',
+  )
+})
+
+test('🔴 会话数据形状异常时必须给出可读错误并恢复标题', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  /*
+   * 真实缺陷（2026-12-13，预览时命中）：`convRes.body.conversation` 为
+   * undefined 时直接 `.title` 抛 TypeError ⇒ 标题**永久停在「加载中…」**，
+   * 改名按钮不出现、消息区空白，用户以为卡死。
+   *
+   * ⇒ 必须显式校验形状，并把标题恢复成可操作状态。
+   */
+  /*
+   * ⚠️ 必须按**函数体**取窗口，不能用 `indexOf("conversation.title || '新对话'")`
+   * —— 那个字符串在 `renderConversationList` 里也出现过（侧栏标题兜底），
+   * 全局首个命中是**另一个函数**，断言会在错误的窗口里查找（本轮实测踩到）。
+   */
+  const block = sliceFunction(src, 'async function openConversation')
+  assert.ok(block !== '', '必须能找到 openConversation')
+  const idx = block.indexOf("conversation.title || '新对话'")
+  assert.ok(idx > 0, '必须能在 openConversation 里找到标题赋值处')
+  const before = block.slice(Math.max(0, idx - 900), idx)
+  assert.ok(
+    /typeof conversation !== 'object'/.test(before),
+    '🔴 使用 conversation 之前必须校验它是对象',
+  )
+  assert.ok(
+    /会话数据格式异常/.test(before),
+    '⚠️ 形状异常要给可读提示（不能静默）',
+  )
+})
+
+test('⚠️ 移动端输入框必须 16px（避免 iOS 聚焦缩放）', () => {
+  const css = readFileSync('src/panel/assets/chat.css.txt', 'utf8')
+  // iOS 在 font-size < 16px 的输入框聚焦时会自动放大页面
+  const mobile = css.slice(css.indexOf('@media (max-width: 820px)'))
+  assert.ok(/font-size:\s*16px/.test(mobile), '⚠️ 移动端输入框字号必须是 16px')
+})
+test('🔴 模型白名单必须在「完整解析后」复检（peek 可被绕过）', () => {
+  const src = stripComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  const block = sliceFunction(src, 'export async function handleChatCompletions')
+  assert.ok(block !== '', '必须能找到 handleChatCompletions')
+  /*
+   * 真实缺陷（2026-12-13，安全审计 P1）：白名单只在 `guardV1` 的 peek 阶段校验，
+   * 而 peek 只读**前 64 KiB** 并用正则取**第一个** `model`：
+   * - 把 model 放到 64 KiB 之后 ⇒ peek 返回空串 ⇒ `model !== ''` 短路；
+   * - `{"model":"allowed",…,"model":"forbidden"}` ⇒ 正则取 allowed、
+   *   `JSON.parse` 取 forbidden（实际被路由）。
+   *
+   * ⇒ 唯一权威判据必须在**解析之后**。这条断言防止它被改回去。
+   */
+  assert.ok(
+    /subkey !== undefined/.test(block) && /modelAllowed\(parsedModel/.test(block),
+    '🔴 解析后的模型名必须再过一次 modelAllowed',
+  )
+  // 必须在解析之后（而不是只在 peek 阶段）
+  const parseIdx = block.indexOf('rawBodyRecord.model')
+  const checkIdx = block.indexOf('modelAllowed(parsedModel')
+  assert.ok(parseIdx > 0 && checkIdx > parseIdx, '复检必须在解析出真实模型之后')
+  // 拒绝必须是 403（不是静默放行，也不是 400）
+  assert.ok(/model_not_allowed/.test(block), '⚠️ 越界模型要给明确的 403 原因')
+})
+test('🔴 所有入口都必须有请求体上限（responses / count_tokens 曾是裸 request.json）', () => {
+  /*
+   * 真实缺陷（2026-12-13，安全审计 P2）：`/v1/responses` 与
+   * `/v1/messages/count_tokens` 手写 `await request.json()`，
+   * 绕过了 `readJsonCapped` ⇒ 一个 100 MB body 直接打爆内存/CPU
+   *（1101/1102），而不是可读的 413。
+   *
+   * ⚠️ 三入口（chat / messages / responses）必须同口径 ——
+   * 否则「哪个体积上限生效」取决于客户端选了哪条路径。
+   */
+  for (const [file, marker] of [
+    ['src/gateway/responses.ts', 'export async function handleResponses'],
+    ['src/gateway/messages.ts', 'export async function handleCountTokens'],
+  ] as const) {
+    const src = stripComments(readFileSync(file, 'utf8'))
+    const block = sliceFunction(src, marker)
+    assert.ok(block !== '', `必须能找到 ${marker}`)
+    assert.ok(/readJsonCapped/.test(block), `🔴 ${file} 必须走 readJsonCapped（否则无体积上限）`)
+    assert.ok(
+      !/await request\.json\(\)/.test(block),
+      `🔴 ${file} 不得再用裸 request.json()`,
+    )
+  }
+})
+
+test('🔴 realm 查询参数必须夹白名单（否则可无上限创建 DO）', () => {
+  const src = stripComments(readFileSync('src/index.ts', 'utf8'))
+  /*
+   * 真实缺陷（2026-12-13，安全审计 P2）：`?realm=<随机串>` 被原样传给
+   * `idFromName` ⇒ 每个新串都会实例化一个 DO 并跑建表迁移，
+   * 一个有效子密钥就能吃满全账户共享的 DO 配额。
+   */
+  assert.ok(/function resolveRealm\(/.test(src), '必须有 resolveRealm 白名单解析器')
+  assert.ok(
+    /raw === 'cn' \|\| raw === 'global'/.test(src),
+    '🔴 只允许 cn / global 两个真实分片',
+  )
+  // 不得再有「原样取 realm 直接当分片名」的写法
+  assert.ok(
+    !/env\.ACCOUNT_POOL\.idFromName\(requestedRealm\)/.test(src),
+    '🔴 不得把查询参数原样喂给 idFromName',
+  )
+})
+
+test('🔴 500 不得回内部异常原文（改为关联 ID）', () => {
+  /*
+   * 真实缺陷（2026-12-13，安全审计 P3）：原先回
+   * `服务内部错误：${message}` —— message 可能是 SQL 报错、DO 报错、
+   * 甚至上游原始文本，等于免费送内部结构情报给攻击者。
+   */
+  // ⚠️ 必须剥注释：说明里正引用那条旧写法作反面教材
+  const src = stripComments(readFileSync('src/index.ts', 'utf8'))
+  assert.ok(!/服务内部错误：\$\{message\}/.test(src), '🔴 不得把异常原文拼进响应')
+  assert.ok(/incidentId/.test(src), '必须用关联 ID 替换原文（保留可观测性）')
+})
+
+test('⚠️ 畸形百分号编码必须 404（不是 500）', () => {
+  const src = stripComments(readFileSync('src/chat/api.ts', 'utf8'))
+  // decodeURIComponent 抛 URIError ⇒ 应有 try/catch 并回 not_found
+  const guard = /try \{\s*id = decodeURIComponent[\s\S]{0,120}catch \{\s*return fail\(404/
+  assert.ok(guard.test(src), '🔴 会话 id 解码失败必须 404，而不是让 URIError 穿透成 500')
+})

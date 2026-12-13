@@ -370,7 +370,19 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
   // ── /chat/api/conversations/:id[/messages] ──
   const conversationMatch = /^conversations\/([^/]+)(\/messages)?$/.exec(rest)
   if (conversationMatch !== null) {
-    const id = decodeURIComponent(conversationMatch[1] ?? '')
+    /*
+     * ⚠️ decodeURIComponent 对畸形百分号编码会抛 URIError（真实缺陷，2026-12-13）。
+     *
+     * GET /chat/api/conversations/% 原本会穿过整个路由、落到 Worker 异常边界，
+     * 回一个 **500 + 内部错误原文** —— 而正确答案是 **404**（这个 id 不存在）。
+     * 500 既误导排查方向，又让未鉴权者能触发异常路径。
+     */
+    let id: string
+    try {
+      id = decodeURIComponent(conversationMatch[1] ?? '')
+    } catch {
+      return fail(404, '会话不存在', 'not_found')
+    }
     const isMessages = conversationMatch[2] !== undefined
 
     // ⚠️ **非法 id 直接 404，不产生任何 DO 访问**。
@@ -526,7 +538,13 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
   const truncateMatch = /^messages\/([^/]+)\/truncate$/.exec(rest)
   if (truncateMatch !== null) {
     if (method !== 'POST') return fail(405, `不支持的方法 ${method}`, 'method_not_allowed')
-    const messageId = decodeURIComponent(truncateMatch[1] ?? '')
+    // ⚠️ 同上：畸形编码 ⇒ 404，而不是 500
+    let messageId: string
+    try {
+      messageId = decodeURIComponent(truncateMatch[1] ?? '')
+    } catch {
+      return fail(404, '消息不存在', 'not_found')
+    }
     if (!isMessageId(messageId)) return fail(404, '消息不存在', 'not_found')
     const body = await readBody(request)
     if (!body.ok) return body.response

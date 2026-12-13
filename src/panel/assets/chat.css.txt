@@ -78,7 +78,14 @@
 
   /* ── 布局 ── */
   --sidebar-w: 260px;
-  --thread-max: 48rem;
+  /*
+   * 对话内容最大宽度。
+   *
+   * ⚠️ .thread-inner 与 .composer **共用**这一个值 —— 两者必须等宽，
+   * 否则输入框与正文的左右边界对不齐（第二轮重构时实测到过）。
+   * 48rem(768px) 在 1440 宽屏上正文只有 728px，偏窄；提到 50rem(800px)。
+   */
+  --thread-max: 50rem;
   --code-bg: #f6f8fa;
 }
 
@@ -159,7 +166,17 @@ a { color: var(--accent-strong); text-underline-offset: 2px; }
   flex: 0 0 var(--sidebar-w);
   display: flex;
   flex-direction: column;
-  background: var(--layer-2);
+  /*
+   * 🔴 **侧栏与主区同底色，只靠分隔线分层**（第二轮视觉重构，2026-12-13）。
+   *
+   * 原先 `--layer-2`（#f9fafb）铺满整个侧栏，主区是 #ffffff ——
+   * 两者在白底上只差 3 个色阶，形成的不是「层次」而是一条**硬边**：
+   * 截图里左灰右白，交界处像被切开。
+   *
+   * ChatGPT 的做法是整体同色系，用「极淡分隔 + 内容居中留白」表达层次。
+   * ⇒ 侧栏改用与页面同底色，分隔线保留（它本来就够淡）。
+   */
+  background: var(--bg);
   border-right: 1px solid var(--border-l1);
   min-height: 0;
   transition: margin-left var(--dur) var(--ease), opacity var(--dur) var(--ease);
@@ -392,21 +409,69 @@ a { color: var(--accent-strong); text-underline-offset: 2px; }
   padding: 24px;
   min-height: 0;
 }
-.empty-inner { text-align: center; max-width: 420px; }
+.empty-inner { text-align: center; max-width: 460px; }
 .empty-logo {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 56px;
-  height: 56px;
-  margin-bottom: 14px;
-  border-radius: var(--radius-lg);
-  background: var(--layer-2);
+  /*
+   * 第二轮：56 → 64px，并把底色提到 `--layer-3`。
+   * 实测原图标在白色页面上几乎看不见（#f9fafb + 10% 边框）。
+   */
+  width: 64px;
+  height: 64px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-xl);
+  background: var(--layer-3);
   color: var(--accent);
   border: 1px solid var(--border-l2);
 }
-.empty-inner h2 { margin: 0 0 6px; font-size: 19px; font-weight: 600; }
+.empty-inner h2 {
+  /* 第二轮：19 → 22px，与 ChatGPT 的空状态标题同量级 */
+  margin: 0 0 8px;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
 .muted { color: var(--text-secondary); margin: 0; font-size: 13.5px; }
+
+/*
+ * 示例问题（第二轮新增）。
+ *
+ * ChatGPT / assistant-ui 的空状态都有「点一下就能开始」的引导 ——
+ * 只有一句「随便问点什么」会让用户盯着空白发呆。
+ * ⚠️ 按钮必须有真实行为（填充输入框并聚焦），不能只是装饰。
+ */
+.empty-samples {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 22px;
+}
+.sample-chip {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 10px 14px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-md);
+  background: var(--layer-1);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+.sample-chip:hover {
+  background: var(--layer-3);
+  border-color: var(--border-l4);
+  color: var(--text-primary);
+}
+.sample-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 /* ─────────────────────────── 对话区 ─────────────────────────── */
 
@@ -420,16 +485,26 @@ a { color: var(--accent-strong); text-underline-offset: 2px; }
   scrollbar-color: var(--border-l3) transparent;
 }
 
-/* 窄栏是 DSH/LibreChat 观感的核心：48rem 居中 */
+/* 窄栏是 DSH/LibreChat 观感的核心：居中 + 呼吸感 */
 .thread-inner {
+  /*
+   * 第二轮：48rem → 50rem（800px）。实测 48rem 下正文只有 728px，
+   * 在 1440 宽的屏幕上两侧留白过多、阅读节奏偏碎。
+   * ⚠️ 上限仍受 `.composer` 的同一变量约束 —— 两者必须等宽，
+   * 否则输入框与正文左右边界对不齐（截图里能明显看出错开）。
+   */
   max-width: var(--thread-max);
   margin: 0 auto;
   padding: 24px 20px 8px;
   /*
    * ⚠️ 底部留白：最后一条消息若紧贴输入框，会被 composer 的边框「压住」
    * 视觉上像是被裁掉一截。留一口气比贴边好看。
+   *
+   * 第二轮：28px → 40px。输入区现在是独立浮层，正文滚到底时
+   * 最后一行仍需要能完整露出来（含消息操作按钮那一行）。
+   * ⚠️ 不能靠 JS 量高度动态算 —— 那会在字体加载/换主题时抖动。
    */
-  padding-bottom: 28px;
+  padding-bottom: 40px;
 }
 
 .thread-bottom { height: 8px; }
@@ -437,7 +512,13 @@ a { color: var(--accent-strong); text-underline-offset: 2px; }
 .msg {
   display: flex;
   flex-direction: column;
-  margin-bottom: 26px;
+  /*
+   * 第二轮：26px → 18px。
+   *
+   * 26px 在长回答里会让「段」之间出现断层 —— 用户读起来像是两轮对话。
+   * 18px 与 DSH / assistant-ui 的块间距同量级，同时仍明显大于段落内的 16px 行距。
+   */
+  margin-bottom: 18px;
 }
 .msg.user { align-items: flex-end; }
 
@@ -447,10 +528,19 @@ a { color: var(--accent-strong); text-underline-offset: 2px; }
 /* assistant 消息**没有容器**；只有用户消息有气泡 */
 .bubble { overflow-wrap: anywhere; }
 .msg.user .bubble {
-  background: var(--layer-2);
-  border: 1px solid var(--border-l1);
-  border-radius: var(--radius-md);
-  padding: 9px 13px;
+  /*
+   * 🔴 **气泡必须真的看得见**（第二轮视觉重构，2026-12-13）。
+   *
+   * 原先是 `--layer-2`(#f9fafb) + `border-l1`(4% 黑) —— 白底上差 3 个色阶，
+   * 实测截图里几乎与背景融为一体，用户消息「浮」在页面上没有边界。
+   *
+   * ⇒ 提到 `--layer-3`(#f5f6f7)、去掉边框（靠底色区分，不靠描边），
+   * 圆角 12 → 18px（ChatGPT 量级）。暗色模式自动跟随 Token。
+   */
+  background: var(--layer-3);
+  border: 0;
+  border-radius: 18px;
+  padding: 10px 15px;
   white-space: pre-wrap;
 }
 .msg.ai .bubble { padding: 0; }
@@ -463,13 +553,36 @@ a { color: var(--accent-strong); text-underline-offset: 2px; }
   margin-top: 7px;
   font-size: 11.5px;
   color: var(--text-tertiary);
+  /*
+   * ⚠️ 保留操作区高度：`msg-actions` 从 opacity 0 → 1 时不应改变行高，
+   * 否则鼠标划过消息会让下方内容**上下跳动**（第二轮实测到的布局抖动）。
+   */
+  min-height: 22px;
 }
 .msg.user .msg-meta { justify-content: flex-end; }
 
-.msg-actions { display: flex; gap: 1px; opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
+/*
+ * 消息操作：**常驻但极低对比**，hover/focus 时提亮。
+ *
+ * 🔴 第二轮改动（2026-12-13）：
+ *
+ * 原先是 `opacity: 0`，只在 `:hover` 时出现。实测问题：
+ * - 触屏设备靠 `@media (hover: none)` 兜底，但**混合设备**（笔记本触摸屏）
+ *   两者都匹配，行为不确定；
+ * - 用户不知道那里有按钮（「复制」是本产品最常用的操作之一）。
+ *
+ * ⇒ 常驻 `opacity: .55`（可发现但不抢视线），`:hover`/`:focus-within` 提到 1。
+ * 触屏下提到 .72 保证可点。
+ */
+.msg-actions {
+  display: flex;
+  gap: 1px;
+  opacity: 0.55;
+  transition: opacity var(--dur-fast) var(--ease);
+}
 .msg:hover .msg-actions,
 .msg-actions:focus-within { opacity: 1; }
-@media (hover: none) { .msg-actions { opacity: 1; } }
+@media (hover: none) { .msg-actions { opacity: 0.72; } }
 
 .act {
   display: inline-flex;
@@ -627,7 +740,26 @@ details[open] > summary::before { transform: rotate(90deg); }
 }
 @keyframes blink { 50% { opacity: 0; } }
 
-.typing { display: inline-flex; gap: 4px; align-items: center; height: 16px; }
+/*
+ * 打字指示（首个 token 到达前）。
+ *
+ * 🔴 第二轮修正（2026-12-13）：**必须与正文同一基线、同一缩进**。
+ *
+ * 原先 `.typing` 是 `height:16px` 的 flex 盒子，渲染在气泡里时
+ * 起点比正文第一个字**左移**、且高度只有 16px（正文行高 24px）。
+ * 于是「三个点 → 第一段文字」的切换会有一次可见的**位置跳动** ——
+ * 截图里能明显看到内容整体下移。
+ *
+ * ⇒ 用与正文一致的行高（1.6 × 14px ≈ 22.4px，这里给 24px），
+ * 并用 `vertical-align: text-bottom` 让点在文字基线上。
+ */
+.typing {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  height: 24px;
+  vertical-align: text-bottom;
+}
 .typing i {
   width: 5px;
   height: 5px;
@@ -769,9 +901,15 @@ details[open] > summary::before { transform: rotate(90deg); }
 .bubble li > p { margin: 0 0 .3em; }
 
 .bubble blockquote {
-  margin: 0 0 .75em;
-  padding: 2px 0 2px 12px;
-  border-left: 3px solid var(--border-l3);
+  /*
+   * 第二轮：从「只有一根竖线 + 灰字」改成**块状留白**。
+   * 实测原样式在长回答里几乎与正文同形，读者分不出那是引用。
+   */
+  margin: 0 0 .85em;
+  padding: 10px 14px;
+  border-left: 3px solid var(--border-l4);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--layer-2);
   color: var(--text-secondary);
 }
 
@@ -788,8 +926,23 @@ details[open] > summary::before { transform: rotate(90deg); }
 }
 
 .bubble pre {
+  /*
+   * 🔴 **代码块必须铺满正文宽度**（第二轮视觉重构，2026-12-13）。
+   *
+   * 实测缺陷：短代码块只有 348px 宽（内容决定宽度），而表格是 728px ——
+   * 同一篇回答里两种块宽度不一致，右边界参差不齐，非常像「没写完」。
+   *
+   * 根因是 `pre` 作为块级元素本应铺满，但 `.msg.ai .bubble` 是
+   * `display:flex; flex-direction:column` 且 `align-items` 默认 `stretch` 时
+   * 应该已经铺满……真正的原因是 `.bubble pre` 没有显式 `width`，
+   * 而父级 `.bubble` 在某些路径下是 `width:auto`（用户消息分支）。
+   * ⇒ 显式给 `width:100%`，并允许 flex 项收缩（`min-width:0`）。
+   */
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   margin: 0 0 .85em;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   overflow: hidden;
   border: 1px solid var(--border-l1);
   background: var(--code-bg);
@@ -799,11 +952,13 @@ details[open] > summary::before { transform: rotate(90deg); }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 5px 10px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--border-l1);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
   background: var(--layer-2);
+  /* 语言标签用等宽小字，与代码同一族，视觉上属于同一个块 */
+  font-family: var(--font-code);
 }
 .code-copy {
   border: 1px solid var(--border-l2);
@@ -811,7 +966,7 @@ details[open] > summary::before { transform: rotate(90deg); }
   background: var(--bg);
   color: var(--text-secondary);
   font-size: 11px;
-  padding: 2px 7px;
+  padding: 3px 8px;
   cursor: pointer;
   transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
@@ -819,20 +974,45 @@ details[open] > summary::before { transform: rotate(90deg); }
 
 .bubble pre > code {
   display: block;
-  padding: 11px 12px;
+  padding: 12px 14px;
   border: 0;
   background: transparent;
   font-size: 12.5px;
-  line-height: 1.6;
+  line-height: 1.65;
   overflow-x: auto;
   white-space: pre;
   border-radius: 0;
 }
 
-.table-wrap { overflow-x: auto; margin: 0 0 .85em; }
+.table-wrap {
+  /*
+   * 第二轮：表格容器化 —— 圆角 + 细边框 + 横向滚动。
+   * 原样式只有 `overflow-x:auto`，表格边框直接贴着正文边界，显得「生硬」。
+   */
+  overflow-x: auto;
+  margin: 0 0 .85em;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-md);
+  width: 100%;
+  box-sizing: border-box;
+}
 .bubble table { border-collapse: collapse; font-size: 13px; min-width: 100%; }
-.bubble th, .bubble td { border: 1px solid var(--border-l2); padding: 6px 10px; text-align: left; }
-.bubble th { background: var(--layer-2); font-weight: 600; }
+.bubble th, .bubble td {
+  /* ⚠️ 去掉外框（由 `.table-wrap` 承担），只留内部网格线 */
+  border: 0;
+  border-bottom: 1px solid var(--border-l1);
+  padding: 8px 12px;
+  text-align: left;
+}
+.bubble th {
+  background: var(--layer-2);
+  font-weight: 600;
+  border-bottom: 1px solid var(--border-l2);
+}
+/* 斑马纹：长表格逐行扫读时靠它保持对齐 */
+.bubble tbody tr:nth-child(even) { background: var(--layer-2); }
+/* 最后一行不画底线（避免与外框重叠成双线） */
+.bubble tbody tr:last-child td { border-bottom: 0; }
 
 /* 语法高亮 token */
 .tok-key { color: #9333ea; }
@@ -877,7 +1057,30 @@ html[data-theme='dark'] .tok-op  { color: #89ddff; }
    */
   margin-top: auto;
   padding: 0 20px max(12px, env(safe-area-inset-bottom));
-  background: var(--bg);
+  /*
+   * 🔴 **输入区要「浮」在正文之上**（第二轮视觉重构，2026-12-13）。
+   *
+   * 原先 `background: var(--bg)` 与正文同色 —— 截图里正文滚到输入框背后时，
+   * 看起来像被**截断**了（因为确实是被截断，只是没有任何视觉提示）。
+   *
+   * ChatGPT 的做法是给输入区一个独立层次：浅底 + 上边分隔 + 上方渐隐。
+   * ⇒ 底色改 `--layer-1`（比正文略亮/略暗一档，跟随主题），
+   * 加一条上边框，并用 `::before` 做一道渐隐，明确「这里开始是控件区」。
+   */
+  position: relative;
+  background: var(--layer-1);
+  border-top: 1px solid var(--border-l1);
+}
+/* 上方渐隐：让正文「淡出」到输入区，而不是被硬切 */
+.composer-wrap::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -20px;
+  height: 20px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--layer-1));
 }
 
 .composer {
@@ -972,12 +1175,48 @@ html[data-theme='dark'] .tok-op  { color: #89ddff; }
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
 .send { background: var(--accent); color: var(--on-accent); }
 .send:hover:not(:disabled) { background: var(--accent-strong); }
-.send:disabled { background: var(--layer-3); color: var(--text-tertiary); cursor: not-allowed; }
+/*
+ * 第二轮：disabled 不只换底色，还要**降低整体不透明度**。
+ *
+ * 原来只把背景换成 `--layer-3`，在浅色主题下与页面底几乎同色 ——
+ * 截图里看不出「这是按钮，只是现在点不了」，用户会以为它坏了。
+ */
+.send:disabled {
+  background: var(--layer-3);
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+  opacity: 0.6;
+}
 .stop { background: var(--danger); color: #fff; }
+.stop:hover { filter: brightness(1.08); }
+
+/*
+ * 统一 **focus-visible**（第二轮可访问性）。
+ *
+ * 此前只有 `.sample-chip` 有焦点环，其余交互元素（发送、停止、模型选择、
+ * 会话项、消息操作）在键盘 Tab 下**完全看不出焦点在哪**。
+ * ⚠️ 用 `:focus-visible` 而不是 `:focus` —— 鼠标点击不该出现焦点环
+ *（那会让界面在每次点击后闪一下）。
+ */
+.send:focus-visible,
+.stop:focus-visible,
+.icon-btn:focus-visible,
+.model-btn:focus-visible,
+.sb-item:focus-visible,
+.act:focus-visible,
+.code-copy:focus-visible,
+.sb-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* 按下时轻微内缩：给出物理反馈（不足以造成布局跳动） */
+.send:active:not(:disabled),
+.stop:active { transform: scale(0.94); }
 
 .notice {
   margin-bottom: 7px;

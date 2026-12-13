@@ -137,18 +137,125 @@ export function isBlockedHost(rawHost: string): { blocked: boolean; reason?: str
 
   // ── IPv6 字面量 ──
   if (host.includes(':')) {
-    // 环回与未指定
-    if (host === '::1' || host === '::') return { blocked: true, reason: '禁止访问 IPv6 环回/未指定地址' }
-    // IPv4 映射（`::ffff:127.0.0.1`）—— 提取尾部 IPv4 再判一次
-    const mapped = /(?:::ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(host)
-    if (mapped !== null) return isBlockedHost(mapped[1] ?? '')
-    // 唯一本地（fc00::/7）与链路本地（fe80::/10）
-    if (/^f[cd][0-9a-f]{2}:/i.test(host)) return { blocked: true, reason: '禁止访问 IPv6 唯一本地地址' }
-    if (/^fe[89ab][0-9a-f]:/i.test(host)) return { blocked: true, reason: '禁止访问 IPv6 链路本地地址' }
-    return { blocked: false }
+    return isBlockedIpv6(host)
   }
 
   // 其余是普通域名：放行（真正的私网域名在上面已被 `.internal` 拦掉）
+  return { blocked: false }
+}
+
+/**
+ * 把 IPv6 字面量解成 16 字节（不依赖系统解析器）。
+ *
+ * 支持：`::` 压缩、尾部点分 IPv4（`::ffff:127.0.0.1`）。
+ * @returns 16 字节；解析失败返回 `undefined`（调用方按「可疑」处理）
+ */
+function parseIpv6ToBytes(host: string): Uint8Array | undefined {
+  const text = host.replace(/^\[/, '').replace(/\]$/, '').replace(/%.*$/, '').toLowerCase()
+  if (text === '') return undefined
+
+  // 尾部点分 IPv4（`::ffff:1.2.3.4`）先换成两个 hex 组，统一按组处理
+  let normalized = text
+  const lastColon = normalized.lastIndexOf(':')
+  if (lastColon >= 0 && normalized.slice(lastColon + 1).includes('.')) {
+    const v4 = normalized.slice(lastColon + 1)
+    const parts = v4.split('.')
+    if (parts.length !== 4) return undefined
+    const nums = parts.map((p) => Number(p))
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return undefined
+    const [a = 0, b = 0, c = 0, d = 0] = nums
+    normalized = `${normalized.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
+  }
+
+  const halves = normalized.split('::')
+  if (halves.length > 2) return undefined
+  const head = halves[0] === undefined || halves[0] === '' ? [] : halves[0].split(':')
+  const tail = halves.length === 2 && halves[1] !== undefined && halves[1] !== '' ? halves[1].split(':') : []
+  const missing = 8 - head.length - tail.length
+  if (halves.length === 1 ? head.length !== 8 : missing < 0) return undefined
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...tail]
+
+  const bytes = new Uint8Array(16)
+  for (let i = 0; i < 8; i += 1) {
+    const value = Number.parseInt(groups[i] ?? '', 16)
+    if (!Number.isInteger(value) || value < 0 || value > 0xffff) return undefined
+    bytes[i * 2] = (value >> 8) & 0xff
+    bytes[i * 2 + 1] = value & 0xff
+  }
+  return bytes
+}
+
+/** 从 16 字节里取出「内嵌的 IPv4」（若有）并交给 IPv4 规则判一次。 */
+function embeddedIpv4(bytes: Uint8Array): string | undefined {
+  const b = (i: number): number => bytes[i] ?? 0
+  const asDotted = (offset: number): string => `${b(offset)}.${b(offset + 1)}.${b(offset + 2)}.${b(offset + 3)}`
+  const prefixIs = (prefix: readonly number[], offset = 0): boolean =>
+    prefix.every((value, index) => b(offset + index) === value)
+
+  // IPv4-mapped `::ffff:0:0/96`（**这是最常被用来绕过的形态**）
+  if (prefixIs([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff])) return asDotted(12)
+  // IPv4-compatible `::/96`（`::127.0.0.1`，已废弃但上游仍认）
+  if (prefixIs([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])) {
+    // 排除 `::` 与 `::1`（它们由环回规则处理）
+    if (!(prefixIs([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))) {
+      const tail = [b(12), b(13), b(14), b(15)]
+      if (tail.some((v) => v !== 0) && !(b(12) === 0 && b(13) === 0 && b(14) === 0 && b(15) === 1)) {
+        return asDotted(12)
+      }
+    }
+  }
+  // NAT64 `64:ff9b::/96`
+  if (prefixIs([0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0])) return asDotted(12)
+  // 6to4 `2002::/16` —— 内嵌 IPv4 在 bit 16..48
+  if (prefixIs([0x20, 0x02])) return asDotted(2)
+  return undefined
+}
+
+/**
+ * IPv6 地址判定。
+ *
+ * ## 🔴 为什么不能用字符串正则（真实缺陷，2026-12-13，安全审计 P1）
+ *
+ * 原实现只认「尾部点分 IPv4」：
+ * ```ts
+ * const mapped = /(?:::ffff:)?(\d{1,3}\.){3}\d{1,3}$/i.exec(host)
+ * ```
+ * 而 WHATWG `URL` 会把 `http://[::ffff:169.254.169.254]/` 归一成
+ * **`[::ffff:a9fe:a9fe]`**（点分变十六进制）⇒ 正则不匹配 ⇒ **放行**。
+ * 同一路径覆盖 `[::ffff:127.0.0.1]`、`[64:ff9b::a9fe:a9fe]`（NAT64）、
+ * `[2002:a9fe:a9fe::]`（6to4）—— 全是「用 IPv6 语法写内网 IPv4」。
+ *
+ * ⇒ 正确做法是**解成 128 位再判**，而不是匹配字符串。
+ */
+function isBlockedIpv6(host: string): { blocked: boolean; reason?: string } {
+  const bytes = parseIpv6ToBytes(host)
+  if (bytes === undefined) {
+    // 解析不了 ⇒ 保守拒绝（宁可挡住一个奇怪地址，也不要放过内网）
+    return { blocked: true, reason: `无法解析的 IPv6 地址：${host.slice(0, 60)}` }
+  }
+  const b = (i: number): number => bytes[i] ?? 0
+
+  // 未指定 `::`
+  if (bytes.every((v) => v === 0)) return { blocked: true, reason: '禁止访问 IPv6 未指定地址' }
+  // 环回 `::1`
+  if (bytes.slice(0, 15).every((v) => v === 0) && b(15) === 1) {
+    return { blocked: true, reason: '禁止访问 IPv6 环回地址' }
+  }
+  // 唯一本地 `fc00::/7`
+  if ((b(0) & 0xfe) === 0xfc) return { blocked: true, reason: '禁止访问 IPv6 唯一本地地址' }
+  // 链路本地 `fe80::/10`
+  if (b(0) === 0xfe && (b(1) & 0xc0) === 0x80) return { blocked: true, reason: '禁止访问 IPv6 链路本地地址' }
+  // 组播 `ff00::/8`
+  if (b(0) === 0xff) return { blocked: true, reason: '禁止访问 IPv6 组播地址' }
+  // 文档/保留 `2001:db8::/32`
+  if (b(0) === 0x20 && b(1) === 0x01 && b(2) === 0x0d && b(3) === 0xb8) {
+    return { blocked: true, reason: '禁止访问 IPv6 文档保留段' }
+  }
+
+  // 内嵌 IPv4（映射 / 兼容 / NAT64 / 6to4）：还原后走 IPv4 规则
+  const v4 = embeddedIpv4(bytes)
+  if (v4 !== undefined) return isBlockedHost(v4)
+
   return { blocked: false }
 }
 

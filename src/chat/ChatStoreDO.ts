@@ -118,7 +118,43 @@ function trimToolPayload(value: unknown): unknown[] {
   for (const item of value) {
     const text = JSON.stringify(item) ?? 'null'
     if (text.length > MAX_TOOL_PAYLOAD_CHARS) {
-      // 保留结构但截断最长的字段，并标注出来
+      /*
+       * 🔴 **截断必须保住「配对字段」**（真实缺陷，2026-12-13）。
+       *
+       * 原实现把整项替换成 `{truncated, note, preview}`，于是
+       * `id` / `name` / `role` / `tool_call_id` **全部丢失**。
+       *
+       * `buildContext` 回放历史时，`assistant.tool_calls` 里每个调用都要有
+       * 对应的 `role:"tool"` 结果（按 `tool_call_id` 配对），而上游对
+       * 「tool_calls 与 tool_results 对不上」是**硬拒绝**的
+       * （AGENTS.md 记过 `tool call and result not match` 那条真实报错）。
+       *
+       * ⇒ 被截断的那一项仍要携带配对字段与 `name`，只把**大字段**换成预览。
+       * 未知形状才退回旧行为（避免把非对象塞出奇怪结构）。
+       */
+      const record = item !== null && typeof item === 'object' && !Array.isArray(item)
+        ? item as Record<string, unknown>
+        : undefined
+      if (record !== undefined) {
+        const kept: Record<string, unknown> = {}
+        // ① 配对与识别所需的字段：**原样保留**
+        for (const key of ['id', 'tool_call_id', 'name', 'role', 'type', 'ok', 'status'] as const) {
+          if (record[key] !== undefined) kept[key] = record[key]
+        }
+        // ② 大字段换成预览（保持仍是字符串，Schema 不变）
+        const preview = text.slice(0, MAX_TOOL_PAYLOAD_CHARS)
+        if (typeof record.arguments === 'string') {
+          kept.arguments = JSON.stringify({ truncated: true, note: `参数过长已截断（原 ${text.length} 字符）`, preview })
+        } else if (record.content !== undefined) {
+          kept.content = `[工具结果过长已截断（原 ${text.length} 字符）] ${preview}`
+        } else {
+          kept.truncated = true
+          kept.note = `工具载荷过长已截断（原 ${text.length} 字符）`
+          kept.preview = preview
+        }
+        out.push(kept)
+        continue
+      }
       out.push({ truncated: true, note: `工具载荷过长已截断（原 ${text.length} 字符）`, preview: text.slice(0, MAX_TOOL_PAYLOAD_CHARS) })
       continue
     }

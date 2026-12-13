@@ -74,6 +74,14 @@ const state = {
   messages: [],
   /** @type {boolean} 是否正在生成 */
   streaming: false,
+  /**
+   * 「发送动作正在进行中」的互斥标志（与 `streaming` **生命周期不同**）。
+   *
+   * ⚠️ `streaming` = 正在接收回复，持续到整轮结束；
+   * `sending` = 这次「按下发送」还在跑（含 `ensureConversation` 的网络往返），
+   * 在首个响应到达前就该结束。用它挡住双击回车/连点造成的重复消息。
+   */
+  sending: false,
   /** @type {AbortController|undefined} */
   abort: undefined,
   /** @type {Array<{id:string,name:string,provider:string}>} 模型目录 */
@@ -623,6 +631,26 @@ $('model-btn').addEventListener('click', openModelModal)
 $('model-close').addEventListener('click', closeModelModal)
 $('model-search').addEventListener('input', (event) => renderModelList(event.target.value))
 
+/*
+ * 空状态里的示例问题：点一下**填入输入框并聚焦**，不直接发送。
+ *
+ * ⚠️ 为什么不直接发：用户点「解释 CAP 定理」时往往想先改两个字
+ * （比如换成自己的领域）。直接发送会让他们来不及调整，还消耗一次配额。
+ * ChatGPT 的引导也是「填入」而不是「即发」。
+ */
+for (const chip of document.querySelectorAll('.sample-chip')) {
+  chip.addEventListener('click', () => {
+    const text = chip.getAttribute('data-sample') ?? ''
+    const input = $('input')
+    input.value = text
+    // ⚠️ 必须派发 input 事件：发送按钮的启用状态与字数计数都挂在它上面
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.focus()
+    // 光标落到末尾，用户直接继续打字即可
+    input.setSelectionRange(input.value.length, input.value.length)
+  })
+}
+
 // ─────────────────────────── 会话列表 ───────────────────────────
 
 /**
@@ -785,7 +813,28 @@ async function openConversation(id) {
   if (!convRes.ok) { toast(`会话加载失败：${errorText(convRes)}`); return }
   if (!msgRes.ok) { toast(`消息加载失败：${errorText(msgRes)}`); return }
 
-  const conversation = convRes.body.conversation
+  /*
+   * 🔴 **响应形状不符时必须明确报错并恢复标题**（真实缺陷，2026-12-13）。
+   *
+   * 原实现直接 `const conversation = convRes.body.conversation` 然后
+   * `conversation.title` —— 若响应里没有 `conversation`（网关错误页被当成
+   * 200、中间层改写了响应、或未来协议变更），这里会抛
+   * `Cannot read properties of undefined`：
+   *
+   * - 标题**永久停在「加载中…」**（用户以为卡死）；
+   * - `rename-conv` 按钮不出现；
+   * - 消息区保持空 —— 但会话其实可能是好的。
+   *
+   * ⇒ 显式校验形状，给出可读错误，并把标题恢复成可操作的状态。
+   */
+  const conversation = convRes.body !== null && typeof convRes.body === 'object'
+    ? convRes.body.conversation
+    : undefined
+  if (conversation === null || typeof conversation !== 'object') {
+    toast('会话数据格式异常，请刷新后重试')
+    $('conv-title').textContent = '新对话'
+    return
+  }
   $('conv-title').textContent = conversation.title || '新对话'
   $('rename-conv').hidden = false
   state.model = conversation.model !== '' ? conversation.model : state.model
@@ -1063,6 +1112,76 @@ function renderMessages() {
  *
  * @param {Array<{id: string, name: string, arguments: string, content: string, ok: boolean}>} results
  */
+/**
+ * 把一个工具调用的参数压成**一句人类可读的短语**（放摘要行）。
+ *
+ * ## 与「原样打印参数」的区别（真实缺陷，第二轮重构）
+ *
+ * 原实现是 `code=def quick_sort(arr, low=0, high=None): ...` ——
+ * 直接把参数值整个拼上，再靠 CSS 截断。后果：
+ * - 截断点落在标识符中间，**读不出它在干什么**；
+ * - 长参数把「完成/失败」状态挤出视野；
+ * - 一行里混着标识符、引号、换行符（被压成空格），视觉噪声极大。
+ *
+ * ⇒ 按工具类型给**语义短语**：代码类只说行数与首行注释，文本类说长度，
+ * 其余取最关键的一两个参数。**只在拿不到更好信息时**才退回截断原文。
+ *
+ * ⚠️ 这里只影响展示，不影响发给模型的参数（那份是 `arguments` 原文）。
+ * @param {string} name 工具名
+ * @param {string} rawArguments 原始 JSON 字符串
+ * @returns {string} 摘要短语（可能为空串）
+ */
+function toolArgsBrief(name, rawArguments) {
+  let parsed
+  try {
+    parsed = JSON.parse(rawArguments)
+  } catch {
+    return ''
+  }
+  if (parsed === null || typeof parsed !== 'object') return ''
+
+  // 代码类：说「多少行」，并带首行注释（模型几乎总在第一行写用途）
+  if (typeof parsed.code === 'string') {
+    const lines = parsed.code.split('\n').length
+    const firstComment = parsed.code
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line.startsWith('#') || line.startsWith('//'))
+    if (firstComment !== undefined) {
+      const text = firstComment.replace(/^[#/]+\s*/, '')
+      return `${lines} 行 · ${truncate(text, 46)}`
+    }
+    return `${lines} 行代码`
+  }
+  // 文本类：说字数
+  if (typeof parsed.text === 'string') {
+    return `${parsed.text.length} 字`
+  }
+  // URL 类
+  if (typeof parsed.url === 'string') {
+    return truncate(parsed.url.replace(/^https?:\/\//, ''), 56)
+  }
+  // 数学表达式
+  if (typeof parsed.expression === 'string') {
+    return truncate(parsed.expression, 46)
+  }
+  // 其余：取第一个标量值（跳过对象/数组，它们打印出来就是噪声）
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value === 'string') return `${key}: ${truncate(value, 40)}`
+    if (typeof value === 'number' || typeof value === 'boolean') return `${key}: ${value}`
+  }
+  // 全是不适合展示的形状（数组/对象）⇒ 给键名列表，别贴 JSON
+  const keys = Object.keys(parsed)
+  return keys.length > 0 ? keys.slice(0, 3).join(', ') : ''
+}
+
+/** 按字符截断并加省略号（避免在代理对中间切断）。 */
+function truncate(text, max) {
+  const value = typeof text === 'string' ? text : String(text)
+  if (value.length <= max) return value
+  return `${value.slice(0, max - 1)}…`
+}
+
 function buildToolCards(results) {
   const wrap = el('div', 'tool-cards')
   for (const result of results) {
@@ -1092,17 +1211,22 @@ function buildToolCards(results) {
     summary.appendChild(icon)
     summary.appendChild(el('span', 'tool-name', result.name))
 
-    // 参数压成一行显示（详情里给完整 JSON）
-    let argsPreview = ''
-    try {
-      const parsed = JSON.parse(result.arguments)
-      argsPreview = Object.entries(parsed)
-        .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
-        .join(', ')
-    } catch {
-      argsPreview = result.arguments
-    }
-    if (argsPreview !== '') summary.appendChild(el('span', 'tool-args', argsPreview))
+    /*
+     * 摘要行**只放一句人类可读的概括**，不放原始参数。
+     *
+     * 🔴 真实缺陷（第二轮视觉重构，2026-12-13）：
+     *
+     * 原先这里是 `参数压成一行显示` —— `code=def quick_sort(arr, low=0, high=None): ...`
+     * 直接把**整段 Python 代码**塞进单行、靠 CSS 截断成省略号。
+     * 截图里那一行既读不懂（截在半个标识符上）、又占满宽度、
+     * 还把右侧的「完成/失败」状态挤出视野。
+     *
+     * ⇒ 摘要行改成「工具名 + 一个短语 + 状态」，原始参数进展开区
+     *   （那里本来就有一份完整的「调用参数」JSON）。
+     * 这与 assistant-ui 的工具调用折叠行一致：**行是索引，详情才是内容**。
+     */
+    const brief = toolArgsBrief(result.name, result.arguments)
+    if (brief !== '') summary.appendChild(el('span', 'tool-args', brief))
     summary.appendChild(el('span', 'tool-state', result.ok === false ? '失败' : '完成'))
     card.appendChild(summary)
 
@@ -1655,6 +1779,15 @@ function updateEmptyState() {
       : state.models.length === 0
         ? '还没有可用模型 —— 先去管理面板登录账号。'
         : '选一个模型，然后随便问点什么。'
+    /*
+     * 示例问题只在「真的能开始对话」时出现：
+     * - 没有模型时点它只会弹「请先选择模型」，那是**假的引导**；
+     * - 已有历史消息时不该出现（用户不是新手了）。
+     */
+    const samples = $('empty-samples')
+    if (samples !== null) {
+      samples.hidden = state.models.length === 0 || state.modelsFailed
+    }
   }
 }
 
@@ -1796,6 +1929,32 @@ async function sendMessage() {
   if (text.length > MAX_MESSAGE_CHARS) { toast('消息太长，请分段发送'); return }
   if (state.model === '') { toast('请先选择模型'); openModelModal(); return }
 
+  /*
+   * 🔴 **互斥必须在入口立刻生效**（真实缺陷，2026-12-13）。
+   *
+   * `state.streaming = true` 原本在 `streamAssistant()` 里才置位，而
+   * `await ensureConversation()`（一次网络往返，首条消息时还要**新建会话**）
+   * 在这之前。那个窗口里 `state.streaming` 仍是 false、输入框也还没清空
+   * ⇒ 双击 Enter / 连点发送会各自走完一遍：
+   *   - 产出**两条重复的用户消息**（各自 `newToken()`，幂等键不同 ⇒ 服务端也挡不住）；
+   *   - 首条消息时还会**建出两个会话**（两次 `POST /conversations`）。
+   *
+   * ⇒ 用一个独立的「发送中」标志在**第一行**加锁，`finally` 里释放。
+   * 不用 `state.streaming` 是因为它表达的是「正在接收回复」，
+   * 而这里要表达的是「这次发送动作还在进行中」——两者生命周期不同：
+   * 发送动作在收到首个响应前就结束了，而 streaming 要持续到整轮结束。
+   */
+  if (state.sending) return
+  state.sending = true
+  try {
+    await sendMessageInner(input, text, hasAttachments)
+  } finally {
+    state.sending = false
+  }
+}
+
+/** 真正的发送逻辑（由 `sendMessage` 持锁调用）。 */
+async function sendMessageInner(input, text, hasAttachments) {
   const conversationId = await ensureConversation()
   if (conversationId === '') return
 
@@ -2688,11 +2847,25 @@ function init() {
   state.params = loadParams()
 
   // 移动端默认收起侧边栏（首帧就要是收起的，否则会看到抽屉「滑进来」）
-  const isMobile = window.matchMedia('(max-width: 820px)').matches
-  let sidebarPref = ''
-  try { sidebarPref = localStorage.getItem(SIDEBAR_STORAGE) ?? '' } catch { /* ignore */ }
-  if (isMobile ? sidebarPref !== 'open' : sidebarPref === 'closed') closeSidebar()
-  else openSidebar()
+  /*
+   * 🔴 **移动端一律以「收起」开始，不读桌面端的偏好**（真实缺陷，2026-12-13）。
+   *
+   * 原逻辑是 `isMobile ? 偏好 !== 'open' : 偏好 === 'closed'`：
+   * 它仍然**尊重存储值**。于是「在桌面端点了展开 → 存储 open → 换手机打开」
+   * 时，手机一进页面就是**侧栏铺满 + 遮罩全亮**，正文完全看不见，
+   * 用户必须先找到一个关闭按钮才能用（实测截图确认）。
+   *
+   * ⇒ 移动端的抽屉是**临时态**：每次进入都收起，需要时再点开。
+   * 桌面端的「记住收起/展开」保持不变（那是有意义的工作区偏好）。
+   */
+  if (isMobileLayout()) {
+    closeSidebar()
+  } else {
+    let sidebarPref = ''
+    try { sidebarPref = localStorage.getItem(SIDEBAR_STORAGE) ?? '' } catch { /* ignore */ }
+    if (sidebarPref === 'closed') closeSidebar()
+    else openSidebar()
+  }
 
   state.key = loadKey()
   updateComposerState()

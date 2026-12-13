@@ -53,6 +53,8 @@ import {
   type ProviderCatalog,
 } from './aggregate.js'
 import { splitModelName, type ProviderCredential } from '../providers/types.js'
+// ⚠️ 模型白名单的**权威校验**在 handleChatCompletions 里（peek 只读前 64 KiB，可被绕过）。
+import { modelAllowed } from '../store/apikeys.js'
 import { settleUsage, type SubkeyContext } from './authz.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
@@ -79,6 +81,52 @@ import type { UsageRecord } from '../store/usage.js'
  * 「思考很久才出第一个字」的模型（推理型首字可达 60s+）。
  */
 export const STREAM_IDLE_TIMEOUT_MS = 120_000
+
+/**
+ * **等上游发回响应头**的超时。
+ *
+ * ## 🔴 为什么必须有（真实缺陷，2026-12-13，后端审计 P1）
+ *
+ * `STREAM_IDLE_TIMEOUT_MS` 只包住**读体**循环（`readWithIdleTimeout`），
+ * 而 `await fetch(...)` / `await provider.chat(...)` 这一行**完全没有上限**。
+ *
+ * 上游若「接受了 TCP/QUIC 连接但永不发响应头」（网关排队、节点半死、连接半开），
+ * 那个 await 就一直挂着：Workers 对 HTTP 请求**没有硬墙钟**
+ * （AGENTS.md §2.3 自己写了「客户端连着就行」），客户端那边也没有超时
+ * ⇒ 用户永久转圈，我们一行日志都没有，账号也不换、不冷却。
+ *
+ * ⚠️ 同一件事此前只做了一部分家：`qoder` / `gemini` / `codearts` / `minimax`
+ * 各自在 provider 内用了 `boundedSignal(request.signal, TIMEOUT)`，
+ * 而 buddy/workbuddy 主路径与其余家没有 —— 又是「同一个 bug 只修一半」。
+ * ⇒ 统一在网关这一层兜住，15 家同时受益。
+ *
+ * 取值 60s：比各家内部超时（15–30s）宽，不会抢先打断它们；
+ * 又远小于「用户能忍的转圈时间」。注意它只覆盖**到响应头为止**，
+ * 之后的「思考很久才出第一个字」（可达 60s+）由 `STREAM_IDLE_TIMEOUT_MS` 管。
+ */
+export const UPSTREAM_HEADER_TIMEOUT_MS = 60_000
+
+/**
+ * 给上游请求用的信号：**客户端断开** 或 **等响应头超时**，任一触发即中止。
+ *
+ * ⚠️ 与 `request.signal` 组合而不是替换：客户端主动停止必须能立刻中断上游
+ *（那是用户点「停止」后的唯一正确行为）。
+ */
+export function upstreamSignal(request: Request, ms: number = UPSTREAM_HEADER_TIMEOUT_MS): AbortSignal {
+  return AbortSignal.any([request.signal, AbortSignal.timeout(ms)])
+}
+
+/**
+ * 判断一个异常是否是「等响应头超时」。
+ *
+ * ⚠️ 必须与「客户端断开」区分开：前者该换号重试，后者不该记账、也不该换号
+ *（客户端都走了，再打下一个号纯属浪费）。
+ */
+export function isHeaderTimeout(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return error.name === 'TimeoutError'
+    || /timeout|timed out|超时/i.test(error.message)
+}
 
 /**
  * 读一次流，但**带空闲超时**。
@@ -543,6 +591,37 @@ export async function handleChatCompletions(
     }
   }
 
+  /*
+   * 🔴 **模型白名单必须在「完整解析之后」再校验一次**（安全缺陷，2026-12-13）。
+   *
+   * 上游鉴权层（`guardV1` / `authz.ts`）是用 `peekModel()` 取模型名的 ——
+   * 那个函数只读**前 64 KiB** 并做正则扫描。两条独立的绕过路径：
+   *
+   * 1. **截断**：把 `model` 放到 64 KiB 之后（前面塞长 `messages`），
+   *    peek 返回空串 ⇒ `model !== ''` 短路 ⇒ 白名单完全跳过；
+   * 2. **重复键**：`{"model":"allowed",…,"model":"forbidden"}` ——
+   *    正则 `exec` 取**第一个**（allowed），而 `JSON.parse` 取**最后一个**
+   *    （forbidden，实际被路由）。
+   *
+   * ⇒ 唯一权威判据是**这里**（真正要发出去的模型名）。peek 只保留
+   *   「提前拒绝」的优化价值，不再作为唯一防线。
+   *
+   * ⚠️ 主密钥（`subkey === undefined`）不受限；白名单为空表示「允许全部」。
+   */
+  const parsedModel = rawModelValue.trim()
+  if (subkey !== undefined) {
+    const allowed = subkey.record.limits.models
+    if (allowed.length > 0 && !modelAllowed(parsedModel, allowed)) {
+      return {
+        response: jsonError(
+          403,
+          `模型 ${parsedModel} 不在该密钥的允许列表内`,
+          'model_not_allowed',
+        ),
+      }
+    }
+  }
+
   // ## ⚠️ `messages` 与 `max_tokens` 同样要在本地校验（黑盒排查实测）
   //
   // 原实现把这两类客户端参数错**原样打上游**，于是：
@@ -801,10 +880,42 @@ export async function handleChatCompletions(
           variant: providerId === 'workbuddy' ? 'workbuddy' : 'buddy',
         }),
         body: prepared,
-        signal: request.signal,
+        // ⚠️ 等响应头也要有上限（见 UPSTREAM_HEADER_TIMEOUT_MS）：
+        // 只绑 request.signal 时，上游「接了连接却不回头」会让这个 await 永久挂着。
+        signal: upstreamSignal(request),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      /*
+       * ⚠️ 客户端主动断开 ≠ 上游失败：前者不该记账、也不该换号
+       * （客户端都走了，再打下一个号纯属浪费配额）。
+       */
+      if (request.signal.aborted) {
+        lastError = { status: 499, message: '请求已被客户端取消（连接已断开）', kind: 'network' }
+        continue
+      }
+      /*
+       * 等响应头超时 ⇒ **值得换号**：多半是这个账号背后的上游节点半死。
+       * 归成 `network` 的话 `rotate:false`，超时后不会换号 —— 那等于
+       * 「所有账号都超时」时整轮直接失败。这里显式给出可换号的语义。
+       */
+      if (isHeaderTimeout(error)) {
+        const t = pool
+          .applyFailure({
+            uid: candidate.uid,
+            kind: 'breaker',
+            now: Date.now(),
+            reason: `buddy: 上游 ${UPSTREAM_HEADER_TIMEOUT_MS}ms 内未返回响应头`.slice(0, 200),
+          })
+          .catch(() => {})
+        if (ctx !== undefined) ctx.waitUntil(t)
+        lastError = {
+          status: 504,
+          message: `上游 ${Math.round(UPSTREAM_HEADER_TIMEOUT_MS / 1000)} 秒内未返回响应（已换号重试）`,
+          kind: 'network',
+        }
+        continue
+      }
       const { punish } = mapErrorToPunishment('network')
       // 网络层：**不罚号**（抖动量不构成「这个号坏了」的证据）
       void punish
@@ -1131,9 +1242,32 @@ function streamResponse(
         if (!clientGone) {
           hooks.onError(msg)
         }
-        hooks.onFinish?.(undefined)
-        controller.enqueue(encoder.encode(errorFrame(msg)))
-        controller.enqueue(encoder.encode(doneFrame()))
+        /*
+         * 🔴 **已经产生的 usage 不能因为「客户端先断开」而丢**（真实缺陷，2026-12-13）。
+         *
+         * 这里原先无条件 `onFinish(undefined)`。但典型帧序是
+         * 「末帧带 usage → 本帧 enqueue → 下一帧 `[DONE]`」，
+         * 所以用户在**答案已经输出完之后**点「停止」或关标签页时：
+         * ① `usage` 已经解析到了（`usage = {...}`）；
+         * ② enqueue 该帧或 `doneFrame()` 抛（流已被 cancel）；
+         * ③ 落进这个 catch ⇒ `onFinish(undefined)` ⇒ **记成 0 token**。
+         *
+         * 后果是双重静默失真：
+         * - 面板用量/趋势柱少计（`ok:true, input:0, output:0`）；
+         * - `settleUsage` 在 input/output 为 0 时**直接 return**，
+         *   子密钥的真实 token 永远不补记 ⇒ **配额形同虚设**。
+         *
+         * ⇒ 有 usage 就带上。`onError` 那条已经正确区分了 `clientGone`，这条漏了。
+         */
+        hooks.onFinish?.(usage)
+        /*
+         * ⚠️ 客户端已经走了就别再 enqueue：流已被 cancel，
+         * 再写会抛第二次，并把原始错误掩盖成「Invalid state」。
+         */
+        if (!clientGone) {
+          controller.enqueue(encoder.encode(errorFrame(msg)))
+          controller.enqueue(encoder.encode(doneFrame()))
+        }
       } finally {
         try {
           reader.releaseLock()
@@ -1279,7 +1413,7 @@ async function handleProviderChat(input: {
     let refreshFailure = ''
     let upstream: Response
     try {
-      upstream = await provider.chat(credential, { model, body, signal: request.signal })
+      upstream = await provider.chat(credential, { model, body, signal: upstreamSignal(request) })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
 
@@ -1301,7 +1435,7 @@ async function handleProviderChat(input: {
           await pool.putCredential(picked.uid, fresh, Date.now())
           refreshedDuringRetry = true
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
-          const retry = await provider.chat(fresh, { model, body, signal: request.signal })
+          const retry = await provider.chat(fresh, { model, body, signal: upstreamSignal(request) })
           if (retry.ok && retry.body !== null) {
             const startedAt2 = Date.now()
             return {
@@ -1461,7 +1595,7 @@ async function handleProviderChat(input: {
             refreshedDuringRetry = true
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
-          const retry = await provider.chat(fresh, { model, body, signal: request.signal })
+          const retry = await provider.chat(fresh, { model, body, signal: upstreamSignal(request) })
           if (retry.ok && retry.body !== null) {
             const startedAt2 = Date.now()
             return {
@@ -1903,6 +2037,10 @@ async function nonStreamingResponse(
       // ⚠️ **不记失败、不惩罚账号**：这不是账号的问题。
       // 也不必回响应体（客户端已经走了），但返回一个明确的 499 语义响应，
       // 便于日志/中间层观察，且**不**触发 hooks.onError。
+      //
+      // ⚠️ 但**要记一笔用量失败**（不罚号）：否则这条路径在用量面板里
+      // 完全不可见（`failed` 恒 0），与流式路径的口径不一致。
+      hooks.onUnattributableFailure?.('client_closed_nonstream')
       return new Response(
         JSON.stringify({
           error: {
