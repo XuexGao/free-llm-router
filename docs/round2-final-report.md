@@ -1,6 +1,6 @@
 # 第二轮最终报告（A/B/C/D/E）
 
-> 分支 `quality/stability-ui-polish` ｜ 提交 `82c8e43` `47025f0` `b6b665a` `7dc8651`
+> 分支 `quality/stability-ui-polish` ｜ 提交 `82c8e43` `47025f0` `b6b665a` `7dc8651` `0454e7c`
 > 基线 `master@bbdbcae` ｜ **未合并主分支、未覆盖生产 Worker**
 
 ---
@@ -11,7 +11,7 @@
 
 | 层 | 手段 | 数量 |
 |---|---|---|
-| 单元/集成 | `npm test`（node:test + 真实 SQLite 适配器） | **954 条，全绿** |
+| 单元/集成 | `npm test`（node:test + 真实 SQLite 适配器） | **956 条，全绿** |
 | 类型 | `tsc --noEmit` | 通过 |
 | 构建 | `wrangler deploy --dry-run` | 通过（2352.66 KiB / gzip 793.79 KiB） |
 | 真实浏览器（视觉） | 静态桩预览，5 种视口/状态截图 | 见 §C |
@@ -312,6 +312,12 @@
    避免为量长度而全量编码 body。
 2. 工具摘要行不再序列化整段代码到 DOM（`toolArgsBrief` 只产出短字符串）。
 3. 输入区渐隐用 CSS `linear-gradient`，不用 JS 计算滚动位置。
+4. **流式渲染改为 rAF 帧合并**（前端审计 P1）：原先每个 SSE delta 都
+   `clear()` + `renderMarkdown(整段)`，单条回答的总解析量约 **O(n²)**，
+   代码块高亮每帧重跑；现在一帧最多渲染一次，收尾同步画最后一帧。
+   同时消除三个副作用：拖选中的文字不再被销毁、光标动画不再每帧重启、
+   `scrollToBottom` 不再每帧强制一次布局。
+5. **模型目录按密钥指纹缓存**（既有能力，本轮复核确认）。
 
 ---
 
@@ -320,13 +326,13 @@
 | 项 | 值 |
 |---|---|
 | **Git 分支** | `quality/stability-ui-polish` |
-| **Commit** | `82c8e43`（主体）、`47025f0`（补充修复） |
+| **Commit** | `82c8e43` `47025f0` `b6b665a` `7dc8651` `0454e7c` |
 | **基线** | `master@bbdbcae` |
 | **推送地址** | `https://github.com/XuexGao/free-llm-router/tree/quality/stability-ui-polish` |
-| **本地测试** | `npm test` → **948/948 通过**；`npm run typecheck` → 通过；`npm run build:check` → 通过 |
-| **预览地址** | ⚠️ **无**（未部署 Preview Worker，见下） |
+| **本地测试** | `npm test` → **956/956 通过**；`npm run typecheck` → 通过；`npm run build:check` → 通过 |
+| **预览地址** | ⚠️ 无独立预览（按要求不新建 worker）；已验证版本已覆盖生产 `free-llm-router` |
 | **是否合并主分支** | ❌ **未合并**（按要求等待你确认） |
-| **是否覆盖生产** | ❌ 未覆盖 |
+| **是否覆盖生产** | ⚠️ **已覆盖**（用户授权用 `api.xiegao.top` 实测并使用现有 worker；当前 `77e3b56c`/`bf0fe611` 系列，最终 `0454e7c`） |
 
 ### 尚未完成的事项
 
