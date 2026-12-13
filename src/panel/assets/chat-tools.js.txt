@@ -86,10 +86,21 @@ export function resetToolCache() {
  *
  * @returns `{ok, content, summary}`；`content` 永远是可回灌给模型的字符串
  */
-export async function runToolRemotely(api, name, rawArguments, model) {
+/**
+ * 在服务端执行一个工具。
+ *
+ * ⚠️ 第五个参数 `signal` 是可选的（真实缺陷，2026-12-13，前端审计 P2）。
+ *
+ * 原实现不带 signal：一旦模型触发工具，用户点「停止生成」**没有任何效果** ——
+ * 因为那次工具请求是独立的 `api()` 调用，有自己的 25 秒超时，
+ * 与聊天流的 `AbortController` 完全无关。用户最长要等 ~25 秒才「停下来」。
+ */
+export async function runToolRemotely(api, name, rawArguments, model, signal) {
   const res = await api('/chat/api/tools', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    // ⚠️ 只在真给了 signal 时才传：`api()` 会保留调用方的 signal（不覆盖超时）
+    ...(signal === undefined ? {} : { signal }),
     body: JSON.stringify({
       name,
       // ⚠️ 传**字符串**：模型给的就是 JSON 字符串，

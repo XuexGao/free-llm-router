@@ -37,6 +37,18 @@ const KEY_STORAGE = 'fr_chat_key'
 const THEME_STORAGE = 'wb_theme'
 const PARAMS_STORAGE = 'fr_chat_params'
 const MODEL_STORAGE = 'fr_chat_model'
+/**
+ * 当前会话 id。
+ *
+ * 🔴 **刷新后必须回到同一个会话**（真实缺陷，2026-12-13，生产实测）。
+ *
+ * 此前既不读 URL 也不读本地存储：用户每次刷新都掉回「新对话」，
+ * 得从侧栏再点一次。会话列表本身是对的（能列出来），但
+ * 「我正在看的那个」丢了 —— 这是打断工作流的那一类缺陷。
+ * 
+ * ⚠️ 存 id 不存内容：内容以服务端为准，本地只记「看的是哪一个」。
+ */
+const CURRENT_STORAGE = 'fr_chat_current'
 const SIDEBAR_STORAGE = 'fr_chat_sidebar'
 
 /** 消息字符上限（与服务端 `MAX_MESSAGE_CHARS` 保持一致）。 */
@@ -373,8 +385,41 @@ async function enterApp() {
   } else {
     updateModelLabels()
   }
+  /*
+   * 🔴 **刷新后回到上次打开的会话**（真实缺陷，2026-12-13，生产实测）。
+   *
+   * 会话列表能正确恢复（本地/服务端都在），但「我正在看哪一个」丢了 ——
+   * 用户每次刷新都掉回空状态，得从侧栏再点一次。
+   *
+   * ⚠️ 只在**不冲突**时恢复：URL 里显式带 `?c=<id>` 时以 URL 为准
+   *（便于分享/书签），否则用本地记录。
+   * ⚠️ 恢复失败（会话已被删）必须**静默降级**成新对话，并清掉记录 ——
+   *   否则每次刷新都会重试一个不存在的 id。
+   */
+  const fromUrl = new URLSearchParams(location.search).get('c')
+  const rememberedConv = fromUrl ?? (() => {
+    try { return localStorage.getItem(CURRENT_STORAGE) } catch { return null }
+  })()
+  if (rememberedConv !== null && rememberedConv !== '' && /^c[0-9a-f]{24}$/.test(rememberedConv)) {
+    const exists = state.conversations.some((x) => x.id === rememberedConv)
+    if (exists) await openConversation(rememberedConv)
+    else forgetCurrentConversation()
+  }
   updateEmptyState()
   $('input').focus()
+}
+
+/** 记下当前会话 id（刷新恢复用）。 */
+function rememberCurrentConversation(id) {
+  try {
+    if (id === '') localStorage.removeItem(CURRENT_STORAGE)
+    else localStorage.setItem(CURRENT_STORAGE, id)
+  } catch { /* 隐私模式下 localStorage 可能抛错，不影响聊天 */ }
+}
+
+/** 忘掉当前会话记录（会话被删 / 恢复失败时调用）。 */
+function forgetCurrentConversation() {
+  try { localStorage.removeItem(CURRENT_STORAGE) } catch { /* ignore */ }
 }
 
 // ─────────────────────────── 模型 ───────────────────────────
@@ -751,6 +796,8 @@ $('new-chat').addEventListener('click', () => { void startNewConversation() })
 async function startNewConversation() {
   if (state.streaming) stopStreaming()
   state.currentId = ''
+  // ⚠️ 清掉「上次看的是哪一个」，否则刷新会把人拉回旧会话（与用户意图相反）
+  rememberCurrentConversation('')
   state.messages = []
   state.hasMoreMessages = false
   $('conv-title').textContent = '新对话'
@@ -789,6 +836,23 @@ async function openConversation(id) {
     if (window.matchMedia('(max-width: 820px)').matches) closeSidebar()
     return
   }
+  /*
+   * 🔴 **每次打开会话递增一个令牌，回来后先核对**（真实缺陷，2026-12-13，前端审计 P1）。
+   *
+   * 原实现「先写 `state.currentId = id` → await → 无复核直接写
+   * `state.messages` / `state.model` / 标题」。
+   *
+   * 于是 A→B 快速连点时，若 **A 的响应比 B 慢**，A 落地时 `state.currentId`
+   * 已经是 B —— 但写进去的是 A 的消息、A 的模型、A 的标题 ⇒
+   * **标题、模型、消息三者来自三个不同会话**。
+   *
+   * ⚠️ 这一类的症状最难解释：「点开会话 B，看到的是 A 的内容，刷新又好了」
+   *（因为服务端数据一直是对的，错的只是这一帧的界面）。
+   *
+   * ⇒ 令牌方案：只有「最后一次点击」对应的响应才允许落地。
+   */
+  const loadToken = (state.loadToken ?? 0) + 1
+  state.loadToken = loadToken
   // ⚠️ 先切成空 + 显示加载态：否则用户点了没反应（等待期间界面完全静止）
   state.currentId = id
   state.messages = []
@@ -802,6 +866,12 @@ async function openConversation(id) {
     api(`/chat/api/conversations/${id}`),
     api(`/chat/api/conversations/${id}/messages?limit=${PAGE_LIMIT}`),
   ])
+
+  /*
+   * ⚠️ **响应回来第一件事是核对令牌**：期间用户可能已经点开了别的会话。
+   * 不核对就会把旧会话的数据写进新会话的界面（见上面那段说明）。
+   */
+  if (state.loadToken !== loadToken || state.currentId !== id) return
 
   if (convRes.status === 404) {
     toast('这个会话不存在（可能已被删除）')
@@ -845,6 +915,8 @@ async function openConversation(id) {
   updateModelLabels()
 
   state.messages = Array.isArray(msgRes.body.messages) ? msgRes.body.messages : []
+  // ⚠️ 记下「正在看哪一个」，刷新后才能回到这里（见 enterApp 的恢复逻辑）
+  rememberCurrentConversation(id)
   state.hasMoreMessages = msgRes.body.hasMore === true
   renderMessages()
   updateEmptyState()
@@ -1507,12 +1579,23 @@ async function loadOlderMessages(button) {
   if (state.currentId === '' || state.messages.length === 0) return
   button.disabled = true
   button.textContent = '加载中…'
+  /*
+   * ⚠️ **会话 id 必须在 await 之前钉住**（真实缺陷，2026-12-13，前端审计 P1）。
+   *
+   * 原实现直接拼 `state.currentId` 进 URL，并在 await 之后**无复核**地
+   * `incoming.concat(state.messages)`。于是：
+
+   * 加载历史期间切到另一个会话 ⇒ A 的历史被**拼到 B 的数组头部**，
+   * 还按 A 的高度差调了滚动位置 ⇒ 用户看到「B 里凭空多出几十条 A 的消息」，
+   * 刷新又消失（服务端没变）。这是最难解释的一类缺陷。
+   */
+  const convId = state.currentId
   const firstSeqMessage = state.messages[0]
   // ⚠️ 游标用 `seq`（服务端分配的稳定序号），**不用** `createdAt`：
   // 同一毫秒插入两条是常态（一次请求落 user + assistant），
   // 按时间分页会漏消息或重复。`seq` 由 `appendMessage` 单调分配，天然唯一。
   const before = typeof firstSeqMessage.seq === 'number' ? firstSeqMessage.seq : 0
-  const res = await api(`/chat/api/conversations/${state.currentId}/messages?limit=${PAGE_LIMIT}&before=${before}`)
+  const res = await api(`/chat/api/conversations/${convId}/messages?limit=${PAGE_LIMIT}&before=${before}`)
   button.disabled = false
   button.textContent = '加载更早的消息'
   if (!res.ok) { toast(`加载失败：${errorText(res)}`); return }
@@ -1520,6 +1603,15 @@ async function loadOlderMessages(button) {
   if (incoming.length === 0) {
     state.hasMoreMessages = false
     renderMessages()
+    return
+  }
+  /*
+   * ⚠️ 回来了先核对：**会话没变**、且**数组还是同一个**（用户可能已刷新/切换）。
+   * 两者任一不符就丢弃这批历史 —— 宁可少显示几条，也不能把别的会话拼进来。
+   */
+  if (state.currentId !== convId || state.messages[0] !== firstSeqMessage) {
+    button.disabled = false
+    button.textContent = '加载更早的消息'
     return
   }
   const thread = $('thread')
@@ -1989,6 +2081,8 @@ async function sendMessageInner(input, text, hasAttachments) {
     reasoning: '',
     status: 'done',
     model: state.model,
+    // 消息要记住自己属于哪个会话（retrySave 靠它，见该函数的说明）
+    conversationId,
     createdAt: Date.now(),
     clientToken: userToken,
   }
@@ -2046,6 +2140,16 @@ async function sendMessageInner(input, text, hasAttachments) {
  * ⇒ 用 `fetch` 读响应流，自己按 SSE 规则切帧。
  */
 async function streamAssistant(conversationId, userSavePromise) {
+  /*
+   * 🔴 **本轮用的模型必须在这里快照**（真实缺陷，2026-12-13，前端审计 P2）。
+   *
+   * `streamOnce` 在发请求时取 `state.model`（正确），但收尾构造
+   * `assistantMessage` 时**又读了一次** `state.model`。
+   * 于是「生成期间打开模型弹窗换一个」会让这条回答被记成**新模型** ——
+   * 而且因为聊天页「模型名与当前模型相同就不显示」，
+   * 这个错误永远不会显示出来，只能从落库/刷新后看到。
+   */
+  const runModel = state.model
   const assistantToken = newToken()
   const target = buildStreamingNode()
   const controller = new AbortController()
@@ -2281,7 +2385,8 @@ async function streamOnce(allowTools = true) {
        * 白名单、参数校验、SSRF 防护、体积上限全在服务端 ——
        * 前端**没有**任何可以绕过的实现。
        */
-      const outcome = await runToolRemotely(api, call.name, call.arguments, state.model)
+      // ⚠️ 传 controller.signal：否则工具执行期间点「停止」没有任何效果（最长等 25s）
+      const outcome = await runToolRemotely(api, call.name, call.arguments, runModel, controller.signal)
       roundMessage.toolResults.push({
         id: call.id,
         name: call.name,
@@ -2378,10 +2483,30 @@ async function streamOnce(allowTools = true) {
   state.abort = undefined
   updateComposerState()
 
-  // 收尾渲染
+  /*
+   * 🔴 **切走后不得再写本地界面**（真实缺陷，2026-12-13，前端审计 P1）。
+   *
+   * 落库用的是闭包里的 `conversationId`（服务端数据一直是对的），
+   * 但下面的 `state.messages.push()` + `renderMessages()` 用的是**全局当前会话**。
+   *
+   * 于是：用户在生成中点「新对话」或点开别的会话（两者都会把
+   * `state.messages` 置空）后，这一轮的回答收尾时被 push 进**新会话的数组**
+   * 并渲染出来 ⇒ 「我明明开了个新对话，上一条回答却出现在这里」。
+   *
+   * ⇒ 把「落库」与「渲染」拆开：**落库永远按 convId**，
+   *   **渲染必须先核对 `state.currentId === convId`**。
+   */
+  const stillHere = state.currentId === conversationId
+  if (stillHere) {
+    // 收尾渲染
+    const status = failed !== '' ? 'error' : stopped ? 'stopped' : 'done'
+    paintStreaming(target, content, true)
+    target.wrap.remove()
+  } else {
+    // 已经切走：把这条临时节点从**它原来所在的**气泡里清掉（不是当前界面）
+    try { target.wrap.remove() } catch { /* 已被移除 */ }
+  }
   const status = failed !== '' ? 'error' : stopped ? 'stopped' : 'done'
-  paintStreaming(target, content, true)
-  target.wrap.remove()
 
   const assistantMessage = {
     id: `local-${assistantToken}`,
@@ -2389,7 +2514,9 @@ async function streamOnce(allowTools = true) {
     content,
     reasoning,
     status,
-    model: state.model,
+    model: runModel,
+    // ⚠️ 同上：记住所属会话（切换后「重试保存」不会存错地方）
+    conversationId,
     createdAt: Date.now(),
     clientToken: assistantToken,
   }
@@ -2404,10 +2531,12 @@ async function streamOnce(allowTools = true) {
     assistantMessage.content = '（工具已执行，但模型没有给出文字回答。工具结果见上方。）'
   }
 
-  state.messages.push(assistantMessage)
-  renderMessages()
-  updateEmptyState()
-  scrollToBottom(false)
+  if (stillHere) {
+    state.messages.push(assistantMessage)
+    renderMessages()
+    updateEmptyState()
+    scrollToBottom(false)
+  }
 
   // 落库 assistant 消息
   await userSavePromise
@@ -2543,14 +2672,21 @@ async function regenerate(messageId) {
   }
   if (userIndex < 0) { toast('这条回答前面没有用户消息，无法重新生成'); return }
 
-  if (state.currentId !== '') {
+  /*
+   * ⚠️ 会话 id 必须在 await **之前**钉住（真实缺陷，2026-12-13，前端审计 P1）：
+   * 截断请求飞行期间用户可能已切走，回来后若继续用 `state.messages` /
+   * `state.currentId` 推导，截的与重放的就是**另一个会话**的内容。
+   */
+  const convId = state.currentId
+  if (convId !== '') {
     // 从**这一轮的第一条**截断，服务端才会把整轮（含工具轮次）一起删掉
     const firstId = state.messages[firstAssistantIndex].id
     const res = await api(`/chat/api/messages/${firstId}/truncate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ conversationId: state.currentId }),
+      body: JSON.stringify({ conversationId: convId }),
     })
+    if (state.currentId !== convId) return
     if (!res.ok && res.status !== 404) {
       toast(`服务端截断失败：${errorText(res)}`)
       return
@@ -2569,8 +2705,21 @@ async function regenerate(messageId) {
 
 /** 重试保存一条标记为「未保存」的消息。 */
 async function retrySave(message) {
-  if (state.currentId === '') { toast('会话已不存在，无法保存'); return }
-  const saved = await saveMessage(state.currentId, {
+  /*
+   * 🔴 **用消息自己的会话 id，不用「当前会话」**（真实缺陷，2026-12-13，前端审计 F1）。
+   *
+   * 场景：某条消息没保存成功 → 用户切到另一个会话 → 点那条旧消息的
+   * 「重试保存」。原实现用 `state.currentId` ⇒ 这条消息被**存进错误的会话**，
+   * 污染另一个会话的历史（后端按 conversationId 隔离，不会串给别人，
+   * 但会串到**自己的另一个会话**里）。
+   */
+  const targetConvId = message.conversationId ?? state.currentId
+  if (targetConvId === '') { toast('会话已不存在，无法保存'); return }
+  if (message.conversationId !== undefined && message.conversationId !== state.currentId) {
+    toast('这条消息属于另一个会话，请先切回那个会话再重试')
+    return
+  }
+  const saved = await saveMessage(targetConvId, {
     role: message.role,
     content: message.content,
     reasoning: message.reasoning ?? '',

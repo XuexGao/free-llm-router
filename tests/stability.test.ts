@@ -360,3 +360,68 @@ test('🔴 子密钥分区名必须过形状校验（防退化共用分区）', 
     '⚠️ 管理员固定名要单独放行（否则主密钥打开聊天空间会 503）',
   )
 })
+test('🔴 会话切换必须核对令牌（否则旧响应写进新会话）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  const block = sliceFunction(src, 'async function openConversation')
+  assert.ok(block !== '', '必须能找到 openConversation')
+  /*
+   * 真实缺陷（2026-12-13，前端审计 P1）：先写 `state.currentId = id`，
+   * await 后**无复核**直接写 messages/model/title。A→B 连点时若 A 慢返回，
+   * 标题、模型、消息会来自三个不同会话。刷新又好了 —— 最难解释的一类。
+   */
+  assert.ok(/loadToken/.test(block), '🔴 必须有切换令牌')
+  const awaitIdx = block.indexOf('await Promise.all')
+  const guardIdx = block.indexOf('state.loadToken !== loadToken')
+  assert.ok(awaitIdx > 0 && guardIdx > awaitIdx, '🔴 复核必须在 await 之后')
+})
+
+test('🔴 加载更早消息必须钉住会话 id（否则 A 的历史拼进 B）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  const block = sliceFunction(src, 'async function loadOlderMessages')
+  assert.ok(block !== '', '必须能找到 loadOlderMessages')
+  assert.ok(/const convId = state\.currentId/.test(block), '🔴 必须先把会话 id 存进局部变量')
+  assert.ok(/conversations\/\$\{convId\}/.test(block), '🔴 URL 必须用局部变量，不能用 state.currentId')
+  assert.ok(/state\.currentId !== convId/.test(block), '🔴 await 之后必须复核')
+})
+
+test('🔴 切走之后不得再往当前界面 push 回答', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  assert.ok(/const stillHere = state\.currentId === conversationId/.test(src),
+    '🔴 收尾必须判断「还在不在原会话」')
+  const pushIdx = src.indexOf('state.messages.push(assistantMessage)')
+  assert.ok(pushIdx > 0, '必须能找到 push')
+  const before = src.slice(Math.max(0, pushIdx - 400), pushIdx)
+  assert.ok(/if \(stillHere\)/.test(before), '🔴 push 必须被 stillHere 包住')
+})
+
+test('🔴 助手消息的模型必须用本轮快照（不能用 state.model）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  const block = sliceFunction(src, 'async function streamAssistant')
+  assert.ok(block !== '', '必须能找到 streamAssistant')
+  assert.ok(/const runModel = state\.model/.test(block), '🔴 必须在开头快照模型')
+  // 收尾构造 assistantMessage 时必须用 runModel
+  const aiIdx = block.indexOf('const assistantMessage = {')
+  const modelIdx = block.indexOf('model: runModel', aiIdx)
+  assert.ok(aiIdx > 0 && modelIdx > aiIdx, '🔴 回答的 model 必须是本轮快照值')
+})
+
+test('⚠️ 刷新后必须能恢复上次会话（有存储键 + 恢复调用）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  assert.ok(/CURRENT_STORAGE = 'fr_chat_current'/.test(src), '必须有「当前会话」存储键')
+  assert.ok(/function rememberCurrentConversation/.test(src), '必须有记录函数')
+  assert.ok(/function forgetCurrentConversation/.test(src), '必须有清除函数')
+  // enterApp 里必须真的尝试恢复
+  const block = sliceFunction(src, 'async function enterApp')
+  assert.ok(/CURRENT_STORAGE/.test(block) && /openConversation\(rememberedConv\)/.test(block),
+    '⚠️ enterApp 必须读存储并打开上次会话')
+})
+
+test('⚠️ 停止生成必须能中断正在执行的工具', () => {
+  const tools = stripComments(readFileSync('src/panel/assets/chat-tools.js.txt', 'utf8'))
+  assert.ok(/export async function runToolRemotely\(api, name, rawArguments, model, signal\)/.test(tools),
+    '⚠️ runToolRemotely 必须接受 signal')
+  assert.ok(/signal === undefined \? \{\} : \{ signal \}/.test(tools), '⚠️ 只在给了 signal 时才传')
+  const app = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  assert.ok(/runToolRemotely\(api, call\.name, call\.arguments, runModel, controller\.signal\)/.test(app),
+    '⚠️ 调用点必须把 controller.signal 传进工具')
+})
