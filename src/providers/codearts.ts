@@ -186,14 +186,26 @@ const CONTEXT_WINDOWS: ReadonlyMap<string, number> = new Map([
 ])
 
 /**
- * benefit（免费额度）模型兜底集合（`models.ts:52` 的 `CODEARTS_BENEFIT_FALLBACK`）。
+ * 运行期「补上 `maas_type: benefit` 后**真的成功过**」的模型集合。
  *
- * ⚠️ **判定不能靠「名字里带 flash」这类猜测**：`deepseek-v4-flash`（无后缀）
- * 与 `glm-5.3-flash` 名字形态相同，benefit 属性却相反 —— 前者带上
- * `maas_type` 会 `unsupported model`。唯一权威来源是 gateway/config 的模型
- * 清单 ∪ 本兜底表（`models.ts:351-365`）。
+ * ## 🔴 为什么原来的兜底表被删了（真实缺陷，2026-12-13）
+ *
+ * 原先这里有一张 `['glm-5.3-flash','deepseek-v4.1-flash']` 的猜测表。
+ * 真机实测（同账号、只换这一个头）证明它**猜错了第一个**：
+ *
+ * | 模型 | 不带该头 | 带该头 |
+ * |---|---|---|
+ * | `glm-5.3-flash` | **200 + 真实 SSE** | `InferHub.APIG.0101.404` |
+ *
+ * ⇒ 带头反而把它打坏了。
+ *
+ * 参考实现的原则是「只把**补头后真的成功了**的模型记入」（`llm-adapter.ts:361-363`），
+ * 绝不在失败时记 —— 否则会把「上游根本没有这个模型」学成 benefit，永久错判。
+ *
+ * ⚠️ 这是模块级 `Set`：Workers 跨 isolate 不共享，故每个 isolate 会重新学习一次。
+ * 代价是多一次请求，但不会错。
  */
-const BENEFIT_FALLBACK: readonly string[] = ['glm-5.3-flash', 'deepseek-v4.1-flash']
+const codeArtsBenefitLearned = new Set<string>()
 
 // ── 签名（华为 SDK-HMAC-SHA256） ──
 
@@ -381,16 +393,59 @@ let cachedModelsAt = 0
 const MODEL_CACHE_TTL_MS = 2 * 3_600_000
 
 /**
- * 判断某模型是否为 benefit（免费额度）模型 —— 决定 chat 请求是否必须带
- * `maas_type: benefit`（`models.ts:362-365`）。
+ * 判断某模型是否为 benefit（免费额度）模型 —— 决定 chat 请求是否带
+ * `maas_type: benefit`。
  *
- * ⚠️ 这是**必须**的：不带该头，benefit 模型一律
- * `InferHub.002002009.404 The model is not registered`
- * （`llm-adapter.ts:1139-1146`）。
+ * ## 🔴 默认**不带**（真实缺陷，2026-12-13 真机实测）
+ *
+ * 用户反馈「codearts 不可能是账号问题，我在参考项目上都能用」—— 他是对的。
+ *
+ * 我对上游逐项实测（同账号、只换这一个头）：
+ *
+ * | 模型 | **不带** `maas_type` | **带** `maas_type: benefit` |
+ * |---|---|---|
+ * | `glm-5.3-flash` | **HTTP 200 + 真实 SSE 流**（首帧就有 `reasoning_content`） | `InferHub.APIG.0101.404`（API 未发布） |
+ * | `deepseek-v4.1-flash` | `TM.000010051` 无权限 | `TM.000010051` 无权限 |
+ *
+ * ⇒ `glm-5.3-flash` **本人可用**，是我们**主动加头把它打坏**的。
+ *
+ * 更糟的是这个错误是 **HTTP 200 + 流内错误帧**，而我们的「去头重试」只处理
+ * 非 2xx ⇒ **永远不会触发**，用户只能看到那句误导性的「API 未发布」。
+ *
+ * ## 为什么删掉兜底表
+ *
+ * 原实现把 `['glm-5.3-flash','deepseek-v4.1-flash']` 当受益模型兜底 ——
+ * 那是对上游属性的**猜测**，而实测证明第一个猜错了。
+ *
+ * 参考实现的原则是「唯一权威来源是 gateway/config 的模型清单 ∪ 已学习集合」，
+ * 且**只把『补头后真的成功过』的模型记入学习集合**
+ *（`llm-adapter.ts:361-363`：不会把「上游根本不存在这个模型」记成 benefit）。
+ *
+ * ⇒ 现在的判据只有两个**正面证据**：
+ * 1. 远端目录明确标记（`remoteBenefitIds`）；
+ * 2. 运行期「补头后成功」学习到的（见 `markCodeArtsBenefitLearned`）。
+ *
+ * 没有证据就**不带头** —— 宁可少一个头，也不要打坏一个本来能用的模型。
  */
 export function isCodeArtsBenefitModel(model: string): boolean {
   if (remoteBenefitIds !== undefined && remoteBenefitIds.includes(model)) return true
-  return BENEFIT_FALLBACK.includes(model)
+  return codeArtsBenefitLearned.has(model)
+}
+
+/**
+ * 运行期学习：某模型**补上 benefit 头后成功过**。
+ *
+ * ⚠️ 只在收到成功响应后调用（见 `chat()`），绝不在失败时调用 ——
+ * 否则会把「上游根本没有这个模型」学成 benefit，造成永久性错判。
+ */
+export function markCodeArtsBenefitLearned(model: string): void {
+  if (codeArtsBenefitLearned.size >= 64) return
+  codeArtsBenefitLearned.add(model)
+}
+
+/** 本进程内已学到的受益模型（诊断用）。 */
+export function codeArtsBenefitLearnedModels(): string[] {
+  return [...codeArtsBenefitLearned]
 }
 
 /** 去掉模型 id 末尾的日期版本后缀（`models.ts:77-85` 的 `normalizeModelId`）。 */
@@ -1361,36 +1416,53 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   }
 
   /*
-   * ## benefit 专用的**一次性回退**（新增，2026-12-11）
+   * ## benefit 头的**双向**一次性纠正（2026-12-13 真机实测后重写）
    *
-   * 实测现象：`glm-5.3-flash`（benefit 模型）恒回
-   * `InferHub.APIG.0101.404 The API does not exist or has not been published
-   * in the environment`，而同一账号打 `deepseek-v4.1-flash` 回的是
-   * `TM.000010051 无权调用该模型` —— **两种错误、同一个账号**，
-   * 说明是一条通道没发布、另一条发布了但无权限。
+   * 实测（同账号、只换这一个头）：
    *
-   * 参考实现只处理了「HTTP 200 + 流内 `InferHub.4004.200 benefit not found`」
-   * 这一种形态（去掉头重试）。而 APIG 的 0101 是**非 2xx**，
-   * 原实现直接把它透传出去，于是用户看到「API 不存在」这种无从下手的报错。
+   * | 模型 | 不带 | 带 `maas_type: benefit` |
+   * |---|---|---|
+   * | `glm-5.3-flash` | **200 + 真实 SSE** | `InferHub.APIG.0101.404` |
    *
-   * ⇒ 这里补一条：**benefit 请求返回非 2xx 时，去掉头重试一次**。
+   * ⇒ 两个方向都会错，所以默认**不带**（见 `isCodeArtsBenefitModel`），
+   * 只在**有证据**时纠正：
+   *
+   * 1. **带头失败** ⇒ 去掉头重试一次（账号没有 benefit 包 / 该模型不在 benefit 通道）；
+   * 2. **不带头失败且报「模型未注册」** ⇒ 补上头重试一次，**成功才学习**
+   *   （`InferHub.002002009.404 The model is not registered` 是 benefit-only 的特征）。
    *
    * ⚠️ 三条约束，缺一条都会变糟：
-   * 1. **只重试一次**（无限重试会把上游打成风控目标）；
-   * 2. **只在发出了 benefit 头时才重试**（否则是无意义的重复请求）；
-   * 3. **重试前先把响应体读完并丢弃** —— 不读会在 Workers 上泄漏连接
-   *    （referenced: 本项目在别处记录的「未消费 body」问题）。
+   * 1. **每个方向只重试一次**（无限重试会把上游打成风控目标）；
+   * 2. **先读完并丢弃响应体**再重试 —— 不读会在 Workers 上泄漏连接；
+   * 3. **只有成功才写学习集合** —— 失败时记会把「上游根本没这个模型」学成
+   *    benefit，造成永久错判（参考实现 `llm-adapter.ts:361-363` 同一条纪律）。
    */
-  if (isBenefit && !response.ok) {
-    try { await response.arrayBuffer() } catch { /* 读不到也无所谓，本来就要丢弃 */ }
-    try {
-      const retry = await send(false)
-      if (retry.ok) return retry
-      // 重试也失败：把**重试的**响应返回（它的报错更可能是真实原因：
-      // 不走 benefit 通道时的鉴权/配额错误）
-      return retry
-    } catch {
-      // 重试网络失败：保留原始响应（至少它带着 4xx/5xx 的可读原因）
+  if (!response.ok) {
+    const failureText = await response.text().catch(() => '')
+    if (isBenefit) {
+      // ① 带了头却失败 ⇒ 大概率是这个账号没有 benefit 包
+      try {
+        const retry = await send(false)
+        if (retry.ok) return retry
+        try { await retry.arrayBuffer() } catch { /* 丢弃 */ }
+        return retry
+      } catch {
+        // 重试网络失败：保留原始响应（至少它带着可读原因）
+      }
+    } else if (failureText.includes('002002009') || failureText.includes('not registered')) {
+      // ② 没带头且报「模型未注册」⇒ 该模型可能只在 benefit 通道注册
+      try {
+        const retry = await send(true)
+        if (retry.ok) {
+          // ⚠️ 只有**成功**才学习
+          markCodeArtsBenefitLearned(request.model)
+          return retry
+        }
+        try { await retry.arrayBuffer() } catch { /* 丢弃 */ }
+        return retry
+      } catch {
+        // 同上
+      }
     }
   }
 
