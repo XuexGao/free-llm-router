@@ -8,7 +8,8 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 
-import { startMinimaxLogin, pollMinimaxLoginOnce } from '../src/providers/minimax.ts'
+import { startMinimaxLogin, pollMinimaxLoginOnce, minimaxSiteFor } from '../src/providers/minimax.ts'
+import { refreshMinimax } from '../src/providers/minimax.ts'
 
 /** 造一个可控的 fetch 桩。 */
 function stubFetch(handler: (url: string, init: RequestInit) => Response | Promise<Response>): typeof fetch {
@@ -168,4 +169,79 @@ test('⚠️ 本文件必须零 `node:` 网络导入（Workers 只认 Web 标准
   for (const spec of imports) {
     assert.ok(!spec.startsWith('node:'), `不得导入 ${spec}`)
   }
+})
+
+/**
+ * 🔴 **站点归属必须正确**（真实缺陷，2026-12-13）。
+ *
+ * 用户反馈：「MiniMax 国际版登录完之后账号直接跑 cn 里面去了」。
+ *
+ * 根因：`parseMinimaxTokenGrant` 产出的凭据里 `provider` 是常量 `ID`（`'minimax'`）、
+ * 且没有 `realm` ⇒ 无论登录哪个站点，都写成「中国版 + cn 分片」。
+ *
+ * ⇒ 断言必须覆盖**两个站点**，且**两个字段都查**（provider 与 extras.realm）——
+ * 只查一个会漏掉另一半。
+ */
+test('🔴 MiniMax 设备码登录：凭据的 provider / realm 随站点收口', async () => {
+  const auth = {
+    deviceCode: 'd', codeVerifier: 'v', userCode: 'u',
+    verificationUri: 'x', verificationUriComplete: 'x', expiresInSec: 300, intervalSec: 5,
+  }
+  const token = {
+    access_token: 'mmoat_token', token_type: 'bearer',
+    scope: 'agent.default', expires_in: 3600, refresh_token: 'mmort_token',
+  }
+
+  const cn = await pollMinimaxLoginOnce(auth, AbortSignal.timeout(5_000),
+    stubFetch(() => jsonResponse(token)))
+  assert.equal(cn.kind, 'success')
+  if (cn.kind !== 'success') return
+  assert.equal(cn.credential.provider, 'minimax', '中国版 provider')
+  assert.equal(cn.credential.extras['realm'], 'cn', '中国版必须落 cn 分片')
+
+  // ⚠️ `site` 是**第 4 个**参数（fetcher 第 3）：传错位置会静默回落到中国版
+  const intl = await pollMinimaxLoginOnce(auth, AbortSignal.timeout(5_000),
+    stubFetch(() => jsonResponse(token)), minimaxSiteFor('minimaxintl'))
+  assert.equal(intl.kind, 'success')
+  if (intl.kind !== 'success') return
+  assert.equal(intl.credential.provider, 'minimaxintl', '国际版 provider 不能写成 minimax')
+  assert.equal(intl.credential.extras['realm'], 'global', '国际版必须落 global 分片')
+})
+
+/**
+ * 🔴 **并发续期必须单飞**（真实缺陷，2026-12-13）。
+ *
+ * MiniMax 的 refresh_token 是**一次性轮换**的：并发 N 条各自续期 ⇒
+ * 第 1 条成功并作废旧 RT，第 2..N 条必然 `invalid_grant` ⇒ 账号被判「需重新登录」。
+ *
+ * 参考项目 `minimax-auth.ts` 记录了同样的实测（并发 5 次 ⇒ 5 份 grant）。
+ *
+ * ⇒ 断言：同一账号并发 3 次续期，上游**只应被请求 1 次**，且三次都成功。
+ */
+test('🔴 MiniMax 续期：同一账号并发只发一次上游请求', async () => {
+  let calls = 0
+  const fetcher = (async () => {
+    calls += 1
+    // 稍作延迟，确保三个调用真的重叠
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    return jsonResponse({
+      access_token: 'mmoat_new', refresh_token: 'mmort_new', expires_in: 3600,
+      token_type: 'bearer', scope: 'agent.default',
+    })
+  }) as unknown as typeof fetch
+
+  const credential = {
+    provider: 'minimax', uid: 'minimax:test', nickname: 't',
+    accessToken: 'mmoat_old', refreshToken: 'mmort_old', expiresAt: Date.now(),
+    extras: {},
+  }
+  const [a, b, c] = await Promise.all([
+    refreshMinimax(credential, AbortSignal.timeout(5_000), fetcher, 'minimax'),
+    refreshMinimax(credential, AbortSignal.timeout(5_000), fetcher, 'minimax'),
+    refreshMinimax(credential, AbortSignal.timeout(5_000), fetcher, 'minimax'),
+  ])
+  assert.equal(calls, 1, `并发续期只应打一次上游，实际 ${calls} 次`)
+  assert.equal(a.accessToken, 'mmoat_new')
+  assert.equal(b.accessToken, 'mmoat_new')
+  assert.equal(c.accessToken, 'mmoat_new')
 })

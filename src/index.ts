@@ -554,6 +554,21 @@ async function persistProviderCredential(
       if (enriched.nickname !== credential.nickname || enriched.uid !== credential.uid) {
         finalCredential = { ...credential, nickname: enriched.nickname }
       }
+    } else if (providerId === 'minimax' || providerId === 'minimaxintl') {
+      /*
+       * 🔴 MiniMax 的昵称要**另查端点**（真实缺陷，2026-12-13）。
+       *
+       * 登录响应只有 access_token / expires_in / refresh_token / scope / token_type，
+       * **不含身份**；而 access_token 又不是 JWT ⇒ 解不出 sub。
+       * 于是昵称一直停留在 `stableKeyOf(accessToken)`（`minimax-59f3…` 这种）。
+       *
+       * 端点与判据见 `fetchMinimaxIdentity` 的说明（参考项目真机实测）。
+       */
+      const { fetchMinimaxIdentity } = await import('./providers/minimax.js')
+      const name = await fetchMinimaxIdentity(providerId, credential, AbortSignal.timeout(10_000))
+      if (name !== undefined && name.trim() !== '') {
+        finalCredential = { ...credential, nickname: name.trim() }
+      }
     }
   } catch (error) {
     console.warn(
@@ -4107,7 +4122,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const results: Array<{ uid: string, from: string, to: string, ok: boolean }> = []
     for (const account of refillAccounts) {
       const pid = account.provider ?? ''
-      if (pid !== 'qoder' && pid !== 'qodercn' && pid !== 'raccoon') continue
+      if (pid !== 'qoder' && pid !== 'qodercn' && pid !== 'raccoon'
+        && pid !== 'minimax' && pid !== 'minimaxintl') continue
       try {
         const cred = (await (refillPool.getCredential(account.uid) as Promise<unknown>)) as
           | ProviderCredential
@@ -4117,10 +4133,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         if (pid === 'qoder' || pid === 'qodercn') {
           const { fetchQoderUserNickname } = await import('./providers/qoder.js')
           name = await fetchQoderUserNickname(pid, cred, AbortSignal.timeout(10_000))
-        } else {
+        } else if (pid === 'raccoon') {
           const { enrichRaccoonCredential } = await import('./providers/raccoon.js')
           const enriched = await enrichRaccoonCredential(cred, AbortSignal.timeout(10_000))
           if (enriched.nickname !== cred.nickname) name = enriched.nickname
+        } else {
+          const { fetchMinimaxIdentity } = await import('./providers/minimax.js')
+          name = await fetchMinimaxIdentity(pid, cred, AbortSignal.timeout(10_000))
         }
         const target = (name ?? '').trim()
         if (target === '' || target === account.nickname) {

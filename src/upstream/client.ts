@@ -209,6 +209,17 @@ export function classify(httpStatus: number, bodyText: string): { kind: ErrorKin
   if (httpStatus === 402) {
     return { kind: 'credit_exhausted', msg: 'upstream 402' }
   }
+  /*
+   * 🔴 Anthropic 风格的额度错误（真实缺陷，2026-12-13）。
+   *
+   * MiniMax / Anthropic 系的错误体是
+   * `{"type":"error","error":{"type":"insufficient_balance_error","message":"…"}}`，
+   * 既不是 `{code,msg}` 业务信封，状态码也可能是 400/403。
+   * 不在这里拦，它会落进 `unknown` ⇒ 不换号、不给「去充值」的指引。
+   */
+  if (isAnthropicStyleQuota(bodyText)) {
+    return { kind: 'credit_exhausted', msg: 'upstream quota exhausted (anthropic-style body)' }
+  }
   if (httpStatus >= 400) {
     return { kind: 'unknown', msg: `upstream ${httpStatus}` }
   }
@@ -240,6 +251,60 @@ export function shouldRotate(kind: ErrorKind): boolean {
     case 'unknown':
       return false
   }
+}
+
+/**
+ * Anthropic 风格错误体里的额度判据。
+ *
+ * ## 为什么必须有它（真实缺陷，2026-12-13）
+ *
+ * 用户反馈「中国的 MiniMax 模型一调用就限流，明明根本没用过」。
+ *
+ * 实测那次的真实报文是：
+ * ```
+ * http=402  insufficient_balance_error: insufficient balance (1008)
+ * ```
+ * 而 `classify` 只认两种信封形状（`{code,msg}` 业务信封、或纯 HTTP 状态码）。
+ * Anthropic Messages 形态的 `{"type":"error","error":{"type":"…","message":"…"}}`
+ * **两样都不匹配** ⇒ 落进 `unknown`。
+ *
+ * 于是 402 那条分支虽然把账号冷却了，但**分类是错的**：`unknown` 不换号、
+ * 也不给用户「去充值」的指引，最终表现为「一调用就说限流」。
+ *
+ * ## 判据（照参考项目 `minimax-adapter.ts` 的实测表）
+ *
+ * - `error.type` **包含** `insufficient_balance` / `insufficient_quota` /
+ *   `insufficient_credit` / `billing_error`；
+ * - 或正文含 `insufficient` 且**同时**出现钱相关词（point/credit/balance/quota）
+ *   —— 单看 `insufficient` 会误伤 `insufficient permissions`；
+ * - 或明确短语（`credit balance is too low` 等，它们不含 `insufficient`）。
+ */
+export function isAnthropicStyleQuota(bodyText: string): boolean {
+  const text = bodyText.toLowerCase()
+  if (text === '') return false
+  for (const marker of [
+    'insufficient_balance',
+    'insufficient_quota',
+    'insufficient_credit',
+    'insufficient_credits',
+    'billing_error',
+  ]) {
+    if (text.includes(marker)) return true
+  }
+  const moneyWords = ['point', 'credit', 'balance', 'quota']
+  if (text.includes('insufficient') && moneyWords.some((w) => text.includes(w))) return true
+  for (const phrase of [
+    'credit balance is too low',
+    'insufficient funds',
+    'exceeded your current quota',
+    'quota exceeded',
+    '余额不足',
+    '积分不足',
+    '额度不足',
+  ]) {
+    if (text.includes(phrase)) return true
+  }
+  return false
 }
 
 /** 该错误类别是否应当「罚账号」（改变持久化惩罚状态）。 */

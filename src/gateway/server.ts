@@ -1726,7 +1726,34 @@ export async function describeNoAccount(
     const waits = cooling.map((a) => Math.max(a.until, a.breakerUntil, a.degradeUntil) - now)
     const maxWait = Math.max(...waits)
     const mins = Math.max(1, Math.round(maxWait / 60_000))
-    return `供应商「${provider}」的 ${accounts.length} 个账号都在冷却中（因连续失败触发退避），约 ${mins} 分钟后自动恢复`
+    /*
+     * 🔴 **必须说清是哪种冷却**（真实缺陷，2026-12-13）。
+     *
+     * 用户反馈：「中国的 MiniMax 模型一调用就限流，明明根本没用过」。
+     *
+     * 实情是账号被上游 402（`insufficient_balance_error`）判了**硬冷却到次日 04:00**，
+     * 而原文案一律写「因连续失败触发退避」—— 用户看到的是「限流」，
+     * 自然觉得「我没用过怎么就限流了」。
+     *
+     * 两种冷却的处置完全不同：
+     * - 限流（`soft`/`model`）⇒ 等一会儿即可；
+     * - 余额不足（`hard`）⇒ **等也没用**，要去充值或换号。
+     *
+     * ⇒ 按 `coolKind` 如实说明，并把 `reason`（含上游原文）附上，
+     * 让用户一眼看出该做什么。
+     */
+    const kinds = new Set(cooling.map((a) => a.coolKind))
+    const hardOnly = kinds.size === 1 && kinds.has('hard')
+    const reason = cooling
+      .map((a) => (a.reason ?? '').trim())
+      .find((r) => r !== '') ?? ''
+    const hint = hardOnly
+      ? '上游判定「余额不足 / 额度耗尽」，冷却到次日 04:00，'
+        + '**等待不会恢复**，需要充值或换账号'
+      : '通常是上游限流或临时故障，等待即可恢复'
+    return `供应商「${provider}」的 ${accounts.length} 个账号都在冷却中：${hint}，`
+      + `最长约 ${mins} 分钟后自动恢复`
+      + (reason === '' ? '' : `（最近一次原因：${reason.slice(0, 120)}）`)
   }
   const disabled = accounts.filter((a) => a.disabled)
   if (disabled.length === accounts.length) {
