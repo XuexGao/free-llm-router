@@ -375,4 +375,24 @@ export function nicknameWorthUpdating(current: string, next: string, uid: string
      * ⚠️ 限定为**已知供应商名 + 十六进制**，避免误伤真人取名（如 `alice-2`）。
      */
     || /^(raccoon|qoder|qodercn|gemini|minimax)[-_][0-9a-f]{6,}$/i.test(trimmedCurrent)
+    /*
+     * 🔴 **占位名**（真实缺陷，2026-12-13）。
+     *
+     * 用户反馈「用户名不行」。实测线上 qoder 的两个账号昵称是 `空` 与 `g`：
+     * - `空` = 空值的 JSON 序列化残留（`{}`/null 被字符串化）
+     * - `g` = 单个字符，无信息量
+     *
+     * 两者都**不匹配上面任何一条**（既不是空串，也不是 uuid，也不是
+     * `供应商-hex`）⇒ 被判成「现名更有信息量」而**永远跳过回填**，
+     * 用户点多少次「回填」都不会变。
+     *
+     * 这正是 §9 记过的同型缺陷（`raccoon-47470655` 那次只修了那一种形状）。
+     *
+     * ⚠️ 判据刻意保守，只认**明确无信息量**的形态：
+     * - `空` / `null` / `undefined` / `nil` / `-`（占位符）
+     * - 长度 ≤ 2 的纯字母数字（`g`、`a`、`12`）—— 真人昵称几乎不会这么短
+     * ⚠️ **不**用「长度 ≤ 3」：三个字符的昵称（如 `abc`）可能是真的。
+     */
+    || /^(空|null|undefined|nil|none|n\/a|-|--)$/i.test(trimmedCurrent)
+    || /^[A-Za-z0-9]{1,2}$/.test(trimmedCurrent)
 }

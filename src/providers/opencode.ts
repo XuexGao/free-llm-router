@@ -96,7 +96,16 @@ import type {
  * ```
  */
 export const OPENCODE = {
-  baseUrl: 'https://opencode.ai/zen',
+  /*
+   * 🔴 **基址是 `/inference`，不是 `/zen`**（真实缺陷，2026-12-13）。
+   *
+   * 参考实现 `docs/agent-notes/providers-opencode.md:20-21` 的逐端点实测：
+   * | 端点 | 结果 |
+   * |---|---|
+   * | `/inference/v1` | **200** |
+   * | `/zen/v1`（旧） | **403** |
+   */
+  baseUrl: 'https://opencode.ai/inference',
   chatPath: '/v1/chat/completions',
   /**
    * ⚠️ **匿名凭据是字面量 `public`** —— 官方 CLI 在没有 key 时自己就用它
@@ -618,13 +627,24 @@ const BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
  * 语义一致（不破坏亲和，只是没有 prompt cache 复用）。
  */
 export function deriveSessionId(): string {
-  // 12 位 hex = 6 字节小端时间戳（与官方 `id/index.ts` 的 `timeBytes` 同构）。
-  let now = BigInt(Date.now())
-  let time = ''
-  for (let i = 0; i < 6; i += 1) {
-    time += (Number(now & 0xffn)).toString(16).padStart(2, '0')
-    now >>= 8n
-  }
+  /*
+   * 🔴 **session 时间段是 `~(ts*0x1000+1)` 的低 48 位**，不是小端裸时间戳
+   * （真实缺陷，2026-12-13）。
+   *
+   * 参考实现 `opencode.ts:71-74` 逐字：
+   * ```ts
+   * const value = ~(BigInt(timestamp) * 0x1000n + 1n) & 0xffffffffffffn
+   * return `ses_${value.toString(16).padStart(12, '0')}${randomBase62(…)}`
+   * ```
+   *
+   * 实测矩阵（`docs/agent-notes/providers-opencode.md:22-23`）：
+   * | session 算法 | 结果 |
+   * |---|---|
+   * | `~(ts*0x1000+1)` 低 48 位 | **200** |
+   * | 旧版小端裸时间戳（我们原先的写法） | **403** |
+   */
+  const value = ~(BigInt(Date.now()) * 0x1000n + 1n) & 0xffffffffffffn
+  const time = value.toString(16).padStart(12, '0')
   const bytes = crypto.getRandomValues(new Uint8Array(14))
   let tail = ''
   for (let i = 0; i < 14; i += 1) tail += BASE62[(bytes[i] ?? 0) % BASE62.length]
@@ -637,11 +657,30 @@ export function deriveRequestId(): string {
 }
 
 /** 构造发往 Zen 的完整指纹头集（与真实 CLI 逐项一致）。 */
-export function opencodeHeaders(projectId: string, sessionId: string, requestId: string): Record<string, string> {
+export function opencodeHeaders(
+  projectId: string,
+  sessionId: string,
+  _requestId?: string,
+): Record<string, string> {
+  /*
+   * 🔴 **绝不发 `x-opencode-request`**（真实缺陷，2026-12-13）。
+   *
+   * 参考实现 `opencode.ts:104-118` 的实测矩阵：
+   * | 头集 | 结果 |
+   * |---|---|
+   * | `{project, session, client}` + `x-opencode-request` | **403** |
+   * | 上三头 + `x-opencode-session-id` | **200** |
+   *
+   * 参考实现的注释原文：「带上 `x-opencode-request`…→ 403（旧客户端标记即毒药）」。
+   * 也就是说这个头**在场即失败** —— 它标记的是「旧版客户端」，上游直接拒。
+   *
+   * ⚠️ 而真正**必需**的是 `x-opencode-session-id`（注意与
+   * `x-opencode-session` 不是同一个名字），我们原先完全没有发它。
+   */
   return {
     'x-opencode-project': projectId,
     'x-opencode-session': sessionId,
-    'x-opencode-request': requestId,
+    'x-opencode-session-id': sessionId,
     'x-opencode-client': 'cli',
     'user-agent': OPENCODE.defaultUserAgent,
   }

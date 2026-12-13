@@ -84,11 +84,54 @@ export function detectErrorFrame(chunk: Record<string, unknown>): string | undef
     return msg
   }
 
-  // 形态 2：业务码非 0
+  /*
+   * 形态 2：业务码非 0。
+   *
+   * 🔴 **字符串型 `code` 也必须认**（真实缺陷，2026-12-13）。
+   *
+   * 实测（子代理黑盒复现 + 上游原文）：
+   *
+   * ```
+   * data: {"code":"112","message":"{\"pricingUrl\":\"https://qoder.com/pricing?client=qoder\"}",
+   *        "type":"model_error"}
+   * ```
+   *
+   * `code` 是**字符串** `"112"`，而这里原先只判 `typeof code === 'number'`
+   * ⇒ 不命中 ⇒ 该帧被当成「普通帧」跳过 ⇒ 最终落到 `nonStreamingResponse`
+   * 的通用兜底，用户看到的是
+   * **「上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）」**，
+   * 而真实原因是「Qoder 当日额度已用尽」。
+   *
+   * 更糟的是连带两件事一起失效（这两条都只在「识别到错误帧」后才发生）：
+   * - `hooks.onError` 不被调用 ⇒ **失败不记账**（`errTotal`/`lastErr` 永不更新）；
+   * - `shouldRotate` 不被咨询 ⇒ **换号永不生效**（一直卡在没额度的账号上）。
+   *
+   * ⚠️ 上游在不同端点下发数字与字符串两种编码，这不是「异常输入」而是**既有形态**。
+   */
   const code = chunk.code
-  if (typeof code === 'number' && code !== 0) {
-    const msg = typeof chunk.msg === 'string' ? chunk.msg : ''
-    return `上游业务错误 code=${code}${msg === '' ? '' : ` msg=${msg}`}`
+  const codeText = typeof code === 'number'
+    ? String(code)
+    : typeof code === 'string' ? code.trim() : ''
+  if (codeText !== '' && codeText !== '0') {
+    const msg = typeof chunk.msg === 'string'
+      ? chunk.msg
+      : typeof chunk.message === 'string' ? chunk.message : ''
+    return `上游业务错误 code=${codeText}${msg === '' ? '' : ` msg=${msg}`}`
+  }
+
+  /*
+   * 形态 2b：`type: 'model_error'`（Qoder 的业务错误帧）。
+   *
+   * ⚠️ 该 `type` 值在全仓库**原先零判据**（grep 无命中）—— 上游用它标记
+   * 「这一帧是业务错误，不是增量正文」，而我们把它当正文喂给了聚合器，
+   * 于是内容为空、又被判成「空响应」。
+   *
+   * ⚠️ 判据放在 `code` 之后：带 `code` 的帧已经有更具体的文案，
+   * 这里只兜住「有 type 但没有可用 code」的形态。
+   */
+  if (chunk.type === 'model_error') {
+    const msg = typeof chunk.message === 'string' ? chunk.message : JSON.stringify(chunk).slice(0, 200)
+    return `上游模型错误：${msg}`
   }
 
   // 形态 3：网关形态（statusCodeValue / stackTrace）—— 最容易被漏掉的一类

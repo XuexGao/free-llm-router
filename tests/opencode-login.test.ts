@@ -5,7 +5,7 @@
  *
  * 这条登录不是 OAuth/设备码，而是「自定义名称 + API 密钥」表单：
  * 1. 表单 → `POST /admin/providers/login/api-key`；
- * 2. 服务端**先校验 key**（只读 `GET /zen/v1/models`，401 = 无效）再落盘。
+ * 2. 服务端**先校验 key**（只读 `GET /inference/v1/models`，401 = 无效）再落盘。
  *
  * ⚠️ 本文件的所有上游请求都走 **mock fetch**，零真实请求。
  */
@@ -66,7 +66,7 @@ test('verifyApiKey：必须带 Bearer 打只读 models 端点，200 通过', asy
 
   await verifyApiKey('sk-abcdefghijklmnop', signal, fetcher)
   assert.equal(calls.length, 1)
-  assert.equal(calls[0]?.url, 'https://opencode.ai/zen/v1/models',
+  assert.equal(calls[0]?.url, 'https://opencode.ai/inference/v1/models',
     '必须打只读模型目录端点（不带 Authorization 也 200，带错 key 才 401）')
   assert.equal(calls[0]?.auth, 'Bearer sk-abcdefghijklmnop')
 })

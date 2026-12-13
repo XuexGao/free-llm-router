@@ -239,6 +239,26 @@ export async function deriveCheckinDeviceId15(userId: string): Promise<string> {
   return await seededDigits(15, userId, 'devid')
 }
 
+/** trae 的 `user_id` 形态判据（纯数字）。参考实现同名常量。 */
+const TRAE_NUMERIC_UID = /^\d{6,}$/
+
+/**
+ * 对话/目录请求该用的设备号。
+ *
+ * 参考实现 `trae.ts:260-265` 的同名函数，逐字对齐：
+ * uid 是纯数字 ⇒ 用**与签到同源**的 15 位派生值（salt `devid`）；
+ * 否则回退凭据里的 `device_id`（原行为，绝不派生空串）。
+ *
+ * ⚠️ 与签到**共用同一个派生**是刻意的：同一账号在两条链路上必须拿到
+ * 逐字相同的设备身份，否则服务端会把它看成两台设备。
+ */
+async function resolveSoloDeviceId(credential: ProviderCredential): Promise<string> {
+  const uid = typeof credential.uid === 'string' ? credential.uid : ''
+  return TRAE_NUMERIC_UID.test(uid)
+    ? await deriveCheckinDeviceId15(uid)
+    : (credential.extras.device_id ?? '')
+}
+
 /**
  * 确定性派生 Market User ID（UUID v4，`trae.ts:331-338`）。
  *
@@ -322,7 +342,15 @@ function uuidV4(): string {
  * `X-Device-Type` / `X-OS-Version` / `X-Device-Brand` 是客户端指纹的一部分，
  * 照抄 macos 形态（与本机实际系统无关）。
  */
-export function traeSOLOHeaders(credential: ProviderCredential, stream: boolean): Record<string, string> {
+/**
+ * ⚠️ 返回 Promise 而不是同步值：设备号要用 `crypto.subtle.digest` 派生
+ * （与签到链路**同源**，见 `resolveSoloDeviceId`），而 SubtleCrypto 是异步的。
+ * 两个调用点都在 async 函数里，成本为零。
+ */
+export async function traeSOLOHeaders(
+  credential: ProviderCredential,
+  stream: boolean,
+): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: stream ? 'text/event-stream' : 'application/json',
@@ -343,9 +371,38 @@ export function traeSOLOHeaders(credential: ProviderCredential, stream: boolean)
     'Request-Traffic-Type': 'prod',
   }
   const machineId = credential.extras.machine_id ?? ''
-  const deviceId = credential.extras.device_id ?? ''
+  /*
+   * 🔴 **对话也必须用「派生的纯数字设备号」**（真实缺陷，2026-12-13）。
+   *
+   * 原实现用凭据里的 `device_id`（`openssl rand -hex 16` 的产物，**32 位 hex**），
+   * 而签到链路用的是 15 位纯数字 —— 我们的注释还写着「后者用于对话」，
+   * **正好写反了**。
+   *
+   * 依据参考实现 `trae.ts:229-260` 的真机 ABAB 对照
+   *（同账号、同模型 `deepseek-v4.1-flash`、只换这一个头、同一分钟内交错）：
+   *
+   * | 形态 | 结果 |
+   * |---|---|
+   * | 32 hex（凭据原值，另测随机 32hex、16 hex） | **4011（16/16）** |
+   * | 15 位字母 | 4011（2/2） |
+   * | 20 / 17 位纯数字 | 4011（6/6） |
+   * | 12 / 14 / 15 位纯数字 | **通过（8/8、4/4、16/16）** |
+   * | 16 位纯数字 | 通过（3/4） |
+   *
+   * ⇒ 上游接受「**纯数字、长度 ≤ 16**」；32 hex **必然**被拒，报的是
+   * `code=4011 "your requests have exceeded the rate limit"` ——
+   * 文案说「限流」，真因是**设备号形态**。
+   *
+   * ⚠️ 这解释了线上「3 个 trae 账号余额充足却同时 4011」：
+   * 不是账号被限流，而是三个账号都发了 hex 形态的设备号。
+   * 也解释了为什么「等待限流窗口」永远等不到恢复。
+   *
+   * ⚠️ 回退语义与参考实现一致：uid 不是纯数字时仍用凭据原值，
+   * 绝不派生空串。
+   */
+  const soloDeviceId = await resolveSoloDeviceId(credential)
+  if (soloDeviceId.length > 0) headers['X-Device-Id'] = soloDeviceId
   if (machineId.length > 0) headers['X-Machine-Id'] = machineId
-  if (deviceId.length > 0) headers['X-Device-Id'] = deviceId
   return headers
 }
 
@@ -1044,7 +1101,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   try {
     upstream = await fetch(`${TRAE_AGENT_HOST}${TRAE_CHAT_PATH}`, {
       method: 'POST',
-      headers: traeSOLOHeaders(credential, true),
+      headers: await traeSOLOHeaders(credential, true),
       body: JSON.stringify(body),
       signal: request.signal,
     })
@@ -1111,7 +1168,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
   try {
     const res = await fetch(`${TRAE_AGENT_HOST}${TRAE_BATCH_MODELS_PATH}`, {
       method: 'POST',
-      headers: traeSOLOHeaders(credential, false),
+      headers: await traeSOLOHeaders(credential, false),
       body: JSON.stringify({
         functions: [...TRAE_BATCH_FUNCTIONS],
         agent_type: '',

@@ -595,6 +595,47 @@ test('⚠️ detectErrorFrame 必须认出华为云 `error_code`/`error_msg` 形
   assert.ok(msg?.includes('not registered'), '原始说明要带上')
 })
 
+/**
+ * 🔴 **字符串型 `code` 与 `type:'model_error'` 必须被识别为错误帧**
+ * （真实缺陷，2026-12-13，子代理黑盒复现 + 上游原文）。
+ *
+ * Qoder 的额度用尽帧长这样（**HTTP 200 + 流内帧**）：
+ * ```
+ * data: {"code":"112","message":"{\"pricingUrl\":\"https://qoder.com/pricing?client=qoder\"}",
+ *        "type":"model_error"}
+ * ```
+ *
+ * 原先 `detectErrorFrame` 只判 `typeof code === 'number'` ⇒ 字符串 `"112"`
+ * 不命中 ⇒ 该帧被当普通帧跳过 ⇒ 最终落到通用兜底，用户看到的是
+ * 「上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）」，
+ * 而真实原因是「当日额度已用尽」。
+ *
+ * 连带两个后果（都只在识别到错误帧后才发生）：
+ * - `hooks.onError` 不调用 ⇒ **失败不记账**（`errTotal`/`lastErr` 永不更新）；
+ * - `shouldRotate` 不被咨询 ⇒ **换号永不生效**。
+ */
+test('🔴 detectErrorFrame 必须认字符串型 code（Qoder 112 = 额度用尽）', () => {
+  const frame = {
+    code: '112',
+    message: '{"pricingUrl":"https://qoder.com/pricing?client=qoder"}',
+    type: 'model_error',
+  }
+  const msg = detectErrorFrame(frame)
+  assert.notEqual(msg, undefined, '字符串型 code 必须识别为错误帧')
+  assert.ok(msg?.includes('112'), `错误码要带上：${msg}`)
+})
+
+test('🔴 detectErrorFrame 必须认 type:model_error（无可用 code 时）', () => {
+  const msg = detectErrorFrame({ type: 'model_error', message: 'rate limited' })
+  assert.notEqual(msg, undefined, 'model_error 必须识别为错误帧')
+  assert.ok(msg?.includes('rate limited'), `要带上原文：${msg}`)
+})
+
+test('⚠️ 字符串 code 为 "0" / 空串时不得误判', () => {
+  assert.equal(detectErrorFrame({ code: '0' }), undefined)
+  assert.equal(detectErrorFrame({ code: '' }), undefined)
+  assert.equal(detectErrorFrame({ code: '  ' }), undefined)
+})
 test('detectErrorFrame：正常帧不能被误判成错误', () => {
   // 正常的增量帧
   assert.equal(detectErrorFrame({ choices: [{ index: 0, delta: { content: 'hi' } }] }), undefined)

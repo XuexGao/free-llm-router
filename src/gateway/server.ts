@@ -40,6 +40,8 @@ import {
 // ⚠️ 裸名别名（官方拼写 → 聚合规范名）—— 与 canonical-models 共用同一张表，
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
 import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
+// ⚠️ 续期单飞闸门（跨供应商）：同一账号并发续期会互相作废一次性 RT。
+import { withRefreshGate } from '../providers/refresh-gate.js'
 import { bindBuddy } from '../providers/buddy.js'
 import {
   AGGREGATE_AUTO,
@@ -1292,7 +1294,10 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(0, message) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await withRefreshGate(providerId, picked.uid, () =>
+            provider.refresh!(credential, AbortSignal.timeout(30_000)),
+          )
           await pool.putCredential(picked.uid, fresh, Date.now())
           refreshedDuringRetry = true
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
@@ -1390,12 +1395,23 @@ async function handleProviderChat(input: {
         : 0
       const { kind } = classify(status, message)
       const mapped = mapErrorToPunishment(kind)
+      /*
+       * ⚠️ provider 自己解析出的「多久之后再来」要传下去（真实缺陷，2026-12-13）。
+       *
+       * 有些家不给 `Retry-After` 头，把时长写在正文里（Cline：`Try again in 19h 39m`）。
+       * 不传的话冷却会退回首头或 1 小时快照 —— 而真实等待 19 小时，
+       * 于是每次重试都再罚一次，账号永远用不了。
+       */
+      const providerRetryAfterMs = error instanceof Error && 'retryAfterMs' in error
+        ? (error as { retryAfterMs?: number }).retryAfterMs
+        : undefined
       if (mapped.punish) {
         const t = pool
           .applyFailure({
             uid: picked.uid,
             kind: mapped.dimension,
             now: Date.now(),
+            ...(providerRetryAfterMs === undefined ? {} : { resetAt: Date.now() + providerRetryAfterMs }),
             reason: `${providerId}: ${message}`.slice(0, 200),
           })
           .catch(() => {})
@@ -1437,7 +1453,10 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(upstream.status, text) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await withRefreshGate(providerId, picked.uid, () =>
+            provider.refresh!(credential, AbortSignal.timeout(30_000)),
+          )
           await pool.putCredential(picked.uid, fresh, Date.now())
             refreshedDuringRetry = true
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，

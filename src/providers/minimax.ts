@@ -51,6 +51,8 @@
  */
 
 import { anthropicSseToOpenAiSse } from './anthropic.js'
+// ⚠️ 跨供应商共享的续期闸门（同一套纪律不该只对 minimax 生效）。
+import { withRefreshGate } from './refresh-gate.js'
 import {
   ProviderError,
   type ChatRequest,
@@ -1843,7 +1845,8 @@ async function requestEnvelope(
  * 但那时两边本来就各有各的凭据副本，且 `putCredential` 是最后写入者胜；
  * 真正要防的是同一 isolate 内的高频并发（同一批请求进来），这已覆盖。
  */
-const refreshInFlight = new Map<string, Promise<ProviderCredential>>()
+// ⚠️ 改用**跨供应商共享**的闸门（`refresh-gate.ts`）：同一套纪律不该只对
+// minimax 生效 —— raccoon / codearts / trae / gemini 的 RT 同样一次性轮换。
 
 async function refresh(
   credential: ProviderCredential,
@@ -1851,20 +1854,13 @@ async function refresh(
   site: MinimaxSite = SITE_CN,
   fetcher: typeof fetch = fetch,
 ): Promise<ProviderCredential> {
-  const key = `${site.id}\u0000${credential.uid}`
   /*
-   * ⚠️ 已经有在飞的续期 ⇒ **直接等它**，不要自己再发一次。
-   * 注意：不能因为「等待方有自己的 signal」就跳过复用 —— 那正是竞态的来源。
+   * ⚠️ 走**共享**闸门（`refresh-gate.ts`），而不是本文件私有的 Map ——
+   * 这样 minimax 与其它一次性轮换的家遵循同一条纪律，也便于统一测试。
    */
-  const existing = refreshInFlight.get(key)
-  if (existing !== undefined) return existing
-
-  const task = refreshOnce(credential, signal, site, fetcher).finally(() => {
-    // ⚠️ 只清自己那份：并发场景下 Map 里可能已被后来者替换
-    if (refreshInFlight.get(key) === task) refreshInFlight.delete(key)
-  })
-  refreshInFlight.set(key, task)
-  return task
+  return withRefreshGate(site.id, credential.uid, () =>
+    refreshOnce(credential, signal, site, fetcher),
+  )
 }
 
 /**

@@ -2265,6 +2265,81 @@ export async function exchangeCodeArtsAuthorizationCode(
 
 // ── 供应商实例 ──
 
+/**
+ * 从 `refresh_token`（华为 STS 下发的 JWT）里解出**真实 IAM 用户名**。
+ *
+ * ## 为什么需要它（真实缺陷，2026-12-13）
+ *
+ * 面板上两个 CodeArts 账号显示成 `hw096607406603087` / `hw030235993343877`
+ * —— 那是 IAM **主体 id**，多个账号排在一起分不清谁是谁。
+ *
+ * 依据参考项目 `codearts-identity.ts` 的实测（2026-11-12）：
+ *
+ * > 名字其实**一直在凭据里**：华为 STS 的 `refresh_token` 是 JWT，载荷带一个
+ * > **内嵌 base64 JSON** 字段 `user_profile`：
+ * > ```
+ * > { "exp": …, "type": "refreshToken",
+ * >   "user_profile": "<base64 JSON>", "client_id": "codearts-agent", … }
+ * > // 解出来的 user_profile
+ * > { "account_name": "alice", "principal_urn": "iam::…:user:alice", … }
+ * > ```
+ *
+ * 参考项目还**逐端点排除**了「调接口取名字」这条路（`/snap-manager/v1/statistics/plugin`
+ * 等都没有用户名字段）⇒ 走 JWT 是唯一可行且**零网络请求**的方式。
+ *
+ * ⚠️ 失败一律返回 `undefined`（名字只是展示信息，绝不能影响登录）。
+ */
+export function codeartsNameFromRefreshToken(refreshToken: string): string | undefined {
+  const parts = refreshToken.trim().split('.')
+  if (parts.length !== 3) return undefined
+  const payload = parts[1]
+  if (payload === undefined || payload.length === 0) return undefined
+  try {
+    // base64url → base64 → 二进制 → UTF-8
+    const b64 = payload.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+    const claims = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
+
+    // `user_profile` 是**内嵌的 base64 JSON**（不是对象）—— 参考项目明确标注。
+    const profileRaw = claims.user_profile
+    let profile: Record<string, unknown> | undefined
+    if (typeof profileRaw === 'string' && profileRaw !== '') {
+      const inner = profileRaw.replace(/-/g, '+').replace(/_/g, '/')
+      const innerPadded = inner + '='.repeat((4 - (inner.length % 4)) % 4)
+      const innerBinary = atob(innerPadded)
+      const innerBytes = new Uint8Array(innerBinary.length)
+      for (let i = 0; i < innerBinary.length; i += 1) innerBytes[i] = innerBinary.charCodeAt(i)
+      profile = JSON.parse(new TextDecoder().decode(innerBytes)) as Record<string, unknown>
+    } else if (profileRaw !== null && typeof profileRaw === 'object') {
+      // 兼容「已经是对象」的形态（上游将来可能改）
+      profile = profileRaw as Record<string, unknown>
+    }
+    if (profile === undefined) return undefined
+
+    for (const key of ['account_name', 'accountName', 'user_name', 'userName']) {
+      const value = profile[key]
+      if (typeof value === 'string' && value.trim() !== '') return value.trim()
+    }
+    // 兜底：从 principal_urn 末段取（`iam::…:user:alice` → `alice`）
+    const urn = profile.principal_urn
+    if (typeof urn === 'string') {
+      const tail = urn.slice(urn.lastIndexOf(':') + 1).trim()
+      if (tail !== '') return tail
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 读一次 CodeArts 账号展示名（纯本地解析，**不发网络请求**）。 */
+export function fetchCodeartsNickname(credential: ProviderCredential): string | undefined {
+  return codeartsNameFromRefreshToken(credential.refreshToken)
+}
+
 export const codeartsProvider: Provider = {
   /**
    * 对象判别式：CodeArts 用 **AK/SK 签名**，字段与其它家完全不重叠。

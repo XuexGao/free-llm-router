@@ -288,18 +288,33 @@ export class ProviderError extends Error {
   readonly httpStatus: number
   /** 是否值得换号重试。 */
   readonly retryable: boolean
+  /**
+   * 上游自述的「多久之后再来」（毫秒）。
+   *
+   * ## 为什么需要它（真实缺陷，2026-12-13）
+   *
+   * 有些家**不给 `Retry-After` 头**，而是把时长写在正文的人话里
+   * （Cline：`Try again in 19h 39m`）。网关原先只能退回首头或 1 小时快照兜底 ——
+   * 而真实等待是 19 小时，于是每失败一次就从头再计一小时，
+   * 「永远 60 分钟」可以无限循环，账号永远用不了。
+   *
+   * ⇒ 由 provider 解析后带到网关，冷却用它而不是猜。
+   */
+  readonly retryAfterMs?: number
 
   constructor(input: {
     provider: string
     message: string
     httpStatus?: number
     retryable?: boolean
+    retryAfterMs?: number
   }) {
     super(input.message)
     this.name = 'ProviderError'
     this.provider = input.provider
     this.httpStatus = input.httpStatus ?? 0
     this.retryable = input.retryable ?? false
+    this.retryAfterMs = input.retryAfterMs
   }
 }
 

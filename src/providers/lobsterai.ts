@@ -650,14 +650,56 @@ function fallbackModels(): ProviderModel[] {
  * ⚠️ **不发 `prompt_cache_key`**：那是腾讯后端的前缀缓存机制，LobsterAI 未
  * 实测支持（`lobsterai-adapter.ts:21` 的差异表）。若调用方带了它，这里删掉。
  */
+/**
+ * 额度不足关键词（中英双通道）。
+ *
+ * 依据参考实现 `lobsterai-errors.ts:54-71` 的实测表。中英双通道是必需的：
+ * 同一后端在不同场景下会返回中文或英文文案，只匹配一种会漏判。
+ *
+ * ⚠️ 参考实现的注释记录了一次真实缺陷：
+ * > 额度耗尽的**实际文案**是「免费额度已用完，请升级套餐」，而早期表里只有
+ * > 「额度用尽」「积分用完」——「已用完」与「用尽」字面不同，于是这个最主要的
+ * > 失败模式判成 `none`（不换号、不记徽章），用户看到「一个账号用完出错但没有切换」。
+ */
+const LOBSTERAI_HARD_CREDIT_MARKERS: readonly string[] = [
+  'insufficient credit', 'no credit', 'credit exhausted', 'out of credit',
+  'quota exceeded', 'quota exhaust', 'payment required', 'credit not enough',
+  'not enough credit', 'freecreditsused', 'free credits used',
+  'free quota', 'quota used up', 'upgrade your plan', 'upgrade to continue',
+  '积分不足', '额度不足', '余额不足', '积分用完', '额度用尽', '没有积分', '积分耗尽',
+  '额度已用完', '升级套餐',
+]
+
+/**
+ * 判定「余额不足」类失败。
+ *
+ * 🔴 **为什么必须看正文**（真实缺陷，2026-12-13）。
+ *
+ * 参考实现 `lobsterai-errors.ts:87-95` 的原文：
+ * > **为什么 body 关键词要排在状态码之前**（除 402）：实测上游用 400 + 中文
+ * > 「积分不足」表达余额耗尽，只按状态码会把这类错误误判成 `client`（可重试），
+ * > 于是反复重试一个永远不会成功的账号。
+ *
+ * 而本项目原先的 `chat()` **直接 return Response**、非 2xx 不抛错也不分类，
+ * 网关只能拿状态码猜 ⇒ `400 + 积分不足` 落进 `classify` 的 `unknown`
+ * ⇒ `punish:false, rotate:false` ⇒ **不换号、不冷却，请求直接失败**。
+ */
+function looksLikeCreditExhausted(status: number, bodyText: string): boolean {
+  // 402 最直接，无需看正文
+  if (status === 402) return true
+  const lower = bodyText.toLowerCase()
+  return LOBSTERAI_HARD_CREDIT_MARKERS.some((marker) => lower.includes(marker.toLowerCase()))
+}
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
   const clientVersion = await resolveClientVersion(request.signal)
   const body: Record<string, unknown> = { ...request.body, stream: true }
   // 腾讯侧的前缀缓存字段：此处无意义，删掉以免上游按未知字段处理。
   delete body.prompt_cache_key
 
+  let res: Response
   try {
-    return await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_CHAT_PATH}`, {
+    res = await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_CHAT_PATH}`, {
       method: 'POST',
       headers: lobsteraiChatHeaders(credential, clientVersion),
       body: JSON.stringify(body),
@@ -670,6 +712,38 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
       retryable: true,
     })
   }
+
+  /*
+   * ⚠️ 非 2xx 要**在这里按正文分类**，不能原样返回 Response。
+   *
+   * 原样返回时网关只会拿状态码猜，而 `400 + 积分不足` 猜不出来（见上面的说明）。
+   * 抛 `ProviderError` 才能让网关拿到「额度耗尽」的语义 ⇒ 换号 + 长冷却。
+   *
+   * ⚠️ 401/403 是**终态**（凭据失效，换号无意义）—— 与「额度不足」不同，
+   * 前者要重新登录，后者换号即可。
+   */
+  if (!res.ok) {
+    const text = await res.text().catch(() => '')
+    const terminal = res.status === 401 || res.status === 403
+    if (terminal) {
+      throw new ProviderError({
+        provider: 'lobsterai',
+        httpStatus: res.status,
+        retryable: false,
+        message: `LobsterAI 登录态已失效（HTTP ${res.status}），请重新登录`,
+      })
+    }
+    const credit = looksLikeCreditExhausted(res.status, text)
+    throw new ProviderError({
+      provider: 'lobsterai',
+      httpStatus: res.status,
+      retryable: true,
+      message: credit
+        ? `LobsterAI 额度不足（HTTP ${res.status}）：${text.slice(0, 160)}`
+        : `LobsterAI 对话失败（HTTP ${res.status}）：${text.slice(0, 160)}`,
+    })
+  }
+  return res
 }
 
 // ── 积分：余额与签到 ──
@@ -1164,7 +1238,13 @@ export const lobsteraiProvider: Provider = {
    * 账号可能仍有效（源实现同样在 401/403 时先尝试续期，见
    * `lobsterai-adapter.ts:1035-1043`）。
    */
-  shouldRotate(status: number): boolean {
+  shouldRotate(status: number, bodyText?: string): boolean {
+    /*
+     * ⚠️ 必须看正文：上游用 `400 + 中文「积分不足」` 表达额度耗尽，
+     * 只按状态码会把它当成「客户端参数错」而**不换号**（见
+     * `looksLikeCreditExhausted` 的说明）。
+     */
+    if (typeof bodyText === 'string' && looksLikeCreditExhausted(status, bodyText)) return true
     return status === 429 || status === 402 || status === 401 || status === 403
   },
 }

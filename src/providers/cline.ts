@@ -949,11 +949,18 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
+    /*
+     * ⚠️ 429 时把**正文里的等待时长**一并带上（Cline 不给 `Retry-After` 头）。
+     * 不带的话网关会退回 1 小时快照，而真实可能是 19 小时 —— 见
+     * `parseClineWaitMs` 的说明。
+     */
+    const retryAfterMs = clineRetryAfterMs(res.status, text)
     throw new ProviderError({
       provider: ID,
       httpStatus: res.status,
       message: `Cline 对话失败（http=${res.status}）：${detailOf(text)}`,
       retryable: shouldRotate(res.status, text),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
     })
   }
   return res
@@ -988,6 +995,74 @@ function detailOf(text: string): string {
  * - 5xx 是所有账号共用的服务端问题，换号无用；
  * - 400 是请求本身的问题。
  */
+/**
+ * 「还要等多久」的句式：`Try again in 19h 39m`。
+ *
+ * ## 🔴 为什么必须有它（真实缺陷，2026-12-13）
+ *
+ * Cline 的 429 **不给 `retry-after` 头**，也不给绝对时刻 —— 它把等待时长写在
+ * **人类可读的英文句子**里。参考实现 `cline-rate-limit.ts:14-27` 的实测报文：
+ *
+ * ```
+ * → HTTP 429
+ *   no-retry: true                     ← 没有任何 retry-after 头
+ *   {"error":{"code":"INFERENCE_CAP_ERROR","message":"Error 429: Daily free limit
+ *     reached … Try again in 19h 39m"}}
+ * ```
+ *
+ * 参考实现的结论原文：
+ * > ⇒ **Cline 不给 `retry-after` 头**…退回 1 小时的快照兜底 —— 而真实等待是
+ * > **19 小时 39 分**…而且每失败一次就**从当下**重新计一小时，
+ * > 于是「永远 60 分钟」可以无限循环。
+ *
+ * ⇒ 只认响应头会把一个该等 19 小时的账号当成「1 小时后可重试」，
+ * 每次重试都再罚一次，账号永远用不了。
+ */
+const CLINE_WAIT_PATTERN = /try again in\s+([^.;\n]*)/i
+
+/**
+ * 时长 token：`19h` / `39m` / `45s` / `1 hour` / `5 minutes`。
+ *
+ * ⚠️ 尾部 `(?![a-z])` 不可去掉：没有它，`2 minutes` 里的 `m` 也会命中
+ * （`minutes?` 与 `m` 两个分支都能匹配），同一段被算两次 → 时长翻倍。
+ */
+const CLINE_DURATION_TOKEN = /(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi
+
+/**
+ * 从报文里解析「还要等多久」（毫秒）。解析不出返回 `undefined`。
+ *
+ * 各 token **累加**（`1h 30m` = 90 分钟）。⚠️ 不设上限：服务端说的就是它自己的
+ * 结算窗口，替它裁剪只会再造一个「以为等到了、其实没好」的倒计时。
+ */
+export function parseClineWaitMs(bodyText: string): number | undefined {
+  const sentence = CLINE_WAIT_PATTERN.exec(bodyText)
+  if (sentence === null) return undefined
+  const durationText = sentence[1] ?? ''
+  let totalMs = 0
+  let matched = false
+  // `lastIndex` 是 RegExp 上的可变状态：共享常量必须每次重置。
+  CLINE_DURATION_TOKEN.lastIndex = 0
+  for (const match of durationText.matchAll(CLINE_DURATION_TOKEN)) {
+    const value = Number(match[1])
+    if (!Number.isFinite(value)) continue
+    const unit = (match[2] ?? '').toLowerCase()
+    const scale = unit.startsWith('h') ? 3_600_000 : unit.startsWith('m') ? 60_000 : 1_000
+    totalMs += value * scale
+    matched = true
+  }
+  return matched ? totalMs : undefined
+}
+
+/**
+ * 供网关取用的等待时长（由 `chat()` 在 429 时挂到 `ProviderError` 上）。
+ *
+ * ⚠️ 只解析，不消费 —— 调用方决定怎么用。
+ */
+export function clineRetryAfterMs(status: number, bodyText: string): number | undefined {
+  if (status !== 429) return undefined
+  return parseClineWaitMs(bodyText)
+}
+
 function shouldRotate(status: number, bodyText: string): boolean {
   if (status === 401) return true // 凭据问题：换号可能有效（本层不做续期）
   if (status === 403) return !isRegionForbidden(bodyText)

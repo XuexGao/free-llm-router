@@ -119,6 +119,66 @@ export const zcodeOauthCliPollUrl = (flowId: string): string =>
 /** 客户端版本兜底值（`src/zcode.ts:446`）。 */
 export const ZCODE_APP_VERSION_FALLBACK = '3.14.3'
 
+/**
+ * 营销投放 / 领取的**版本下限**。
+ *
+ * ## 🔴 为什么必须有它（真实缺陷，2026-12-13）
+ *
+ * 参考实现 `zcode-upstream.ts:147-153` 的真机矩阵：
+ *
+ * | `app_version` | `plans` |
+ * |---|---|
+ * | `3.14.3` / `3.15.0` / `3.16.0` / `3.16.3` / `3.17.0` | **`[]`（空）** |
+ * | **`4.0.0`** 及以上 | ★ 有投放项 |
+ *
+ * ⇒ 门槛是主版本 `>= 4`；低于它时上游**不投放**，而我们拿到空列表后
+ * 报了「没有可领取的每日积分（可能今天已领取）」—— 那是**假结论**，
+ * 比报错更糟：用户以为今天领过了，实际是我们查错了版本。
+ *
+ * 参考实现的警告原文：
+ * > 用户报障「zcode 的周末 5 亿又领不了」的根因就是这里还停在 `3.17.1`
+ * > ⇒ 投放读到空数组（**与「今天没活动」同形，零报错**）。
+ *
+ * ⚠️ 本项目**已经修过一次同类问题**（字段名猜错那次），但版本门控这一层
+ * 一直没补，所以空列表仍恒空。
+ */
+export const ZCODE_VERSION_GATED_MIN_APP_VERSION = '4.0.0'
+
+/** 干净的 semver 判据（参考实现同名常量）。 */
+const ZCODE_APP_VERSION_PATTERN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/
+
+/** 比较两个 semver（返回负/0/正）。 */
+export function compareZcodeAppVersion(a: string, b: string): number {
+  const segments = (value: string): number[] =>
+    value.split('.').map((part) => {
+      const match = /^\s*(\d+)/.exec(part)
+      return match === null ? 0 : Number(match[1])
+    })
+  const left = segments(a)
+  const right = segments(b)
+  const count = Math.max(left.length, right.length)
+  for (let index = 0; index < count; index += 1) {
+    const l = left[index] ?? 0
+    const r = right[index] ?? 0
+    if (l !== r) return l < r ? -1 : 1
+  }
+  return 0
+}
+
+/**
+ * 营销/领取该用的版本号：**凭据版本与下限取较大者**。
+ *
+ * ⚠️ 只在营销/领取路径用，**不改凭据本身** —— 推理路径的版本另有门控
+ * （与身份块同代），两者不能混用。
+ */
+export function zcodeVersionGatedAppVersion(stored: string | undefined): string {
+  const value = typeof stored === 'string' ? stored.trim() : ''
+  if (!ZCODE_APP_VERSION_PATTERN.test(value)) return ZCODE_VERSION_GATED_MIN_APP_VERSION
+  return compareZcodeAppVersion(value, ZCODE_VERSION_GATED_MIN_APP_VERSION) < 0
+    ? ZCODE_VERSION_GATED_MIN_APP_VERSION
+    : value
+}
+
 /** 学习自上游的错误码。 */
 export const ZCODE_CONCURRENCY_CODE = '3009'
 export const ZCODE_QUOTA_CODE = '1005'
@@ -347,12 +407,65 @@ export function buildZcodeSystemBlocks(
     { type: 'text', text: stable },
     { type: 'text', text: environment },
   ]
-  if (typeof callerSystem === 'string' && callerSystem.trim().length > 0) {
-    blocks.push({ type: 'text', text: callerSystem })
-  }
+  /*
+   * 🔴 **调用方的 system 绝不能追加成第 4 块**（真实缺陷，2026-12-13）。
+   *
+   * 原实现把 `callerSystem` push 成 `block[3]`，注释理由写着
+   * 「调用方内容必须追加在最后 —— 官方身份块必须处在开头位置」。
+   *
+   * 参考实现 `zcode-identity.ts:169-180` 明确点名这条理由是**错的**：
+   *
+   * > 本函数**此前**会把 `callerSystem` 追加成 `block[3]`，注释里写的理由是
+   * > 「官方身份块必须处在开头位置」。**那个理由是错的**。
+   *
+   * 它的真机矩阵（`:156-168`）：
+   *
+   * | system 块数 | 结果 |
+   * |---|---|
+   * | 3 块 | **HTTP 200** |
+   * | 4 块（第 4 块 = caller system） | **HTTP 405 + 3012** |
+   *
+   * 而且「追加的第 4 块**与它的长度无关**：2 062 字符照样 405，
+   * 25 428 字符也 405 —— 只要它在，就 405」。
+   *
+   * ⇒ 现行不变量是「**system 恒为官方的 3 类**」，调用方内容走 messages
+   *（见 `withCallerSystem` 的用法）。
+   *
+   * ⚠️ 这一条同时解释了本项目长期记着的「身份块达标仍 3012，目前没有已知解释」
+   * —— 原因就是这一块。
+   */
+  void callerSystem
   const last = blocks[blocks.length - 1]
   if (last !== undefined) last.cache_control = { type: 'ephemeral' }
   return blocks
+}
+
+/**
+ * 把调用方的 system 注入**首轮 user 消息**。
+ *
+ * ⚠️ 这是 `system` 恒为 3 块的配套改动：既然不能追加进 system，
+ * 调用方的指令就必须另找位置 —— 官方客户端也这么做
+ *（参考实现 `zcode-identity.ts:167-168` 的 `withCallerSystem`）。
+ */
+export function withCallerSystem(
+  messages: Array<Record<string, unknown>>,
+  callerSystem: string | undefined,
+): Array<Record<string, unknown>> {
+  if (typeof callerSystem !== 'string' || callerSystem.trim() === '') return messages
+  const first = messages[0]
+  if (first === undefined) return messages
+  const content = first.content
+  const prefix = callerSystem.trim()
+  if (typeof content === 'string') {
+    return [{ ...first, content: `${prefix}\n\n${content}` }, ...messages.slice(1)]
+  }
+  if (Array.isArray(content)) {
+    return [
+      { ...first, content: [{ type: 'text', text: prefix }, ...content] },
+      ...messages.slice(1),
+    ]
+  }
+  return messages
 }
 
 // ─────────────────────────── 凭据 ───────────────────────────
@@ -538,9 +651,22 @@ const EXTRA_APP_VERSION = 'appVersion'
  */
 export function buildZcodeHeaders(
   credential: ProviderCredential,
-  options: { authorization?: string; json?: boolean } = {},
+  options: {
+    authorization?: string
+    json?: boolean
+    /**
+     * 覆盖版本号。
+     *
+     * ⚠️ **营销/领取路径必须传门控版本**（`zcodeVersionGatedAppVersion`），
+     * 否则低版本会让上游不投放（见该函数的说明）。
+     * 推理路径**不要**传 —— 它要与身份块同代，另有门控。
+     */
+    appVersion?: string
+  } = {},
 ): Record<string, string> {
-  const appVersion = credential.extras[EXTRA_APP_VERSION] ?? ZCODE_APP_VERSION_FALLBACK
+  const appVersion = options.appVersion
+    ?? credential.extras[EXTRA_APP_VERSION]
+    ?? ZCODE_APP_VERSION_FALLBACK
   const headers: Record<string, string> = {
     'User-Agent': `ZCode/${appVersion}`,
     'HTTP-Referer': ZCODE_ORIGIN,
@@ -587,7 +713,11 @@ export function buildZcodeInferPayload(
     : []
   // ⚠️ Anthropic 用**顶层 `system` 字段**，不是 `messages[0].role='system'`。
   const { system: callerSystem, rest } = splitSystemMessages(wire)
-  const messages = withContextPrefix(toAnthropicMessages(rest))
+  /*
+   * ⚠️ 调用方的 system **注入首轮 user 消息**，不再追加进 `system` 数组
+   * （见 `buildZcodeSystemBlocks` 的说明：第 4 块恒 405 + 3012）。
+   */
+  const messages = withCallerSystem(withContextPrefix(toAnthropicMessages(rest)), callerSystem)
 
   const entry = ZCODE_FALLBACK_MODELS.find((m) => m.id === model)
   const body: Record<string, unknown> = {
@@ -1014,7 +1144,18 @@ async function checkin(
     //（`zcode-upstream.ts:426`）逐字是：
     // `?app_version=<v>&platform=win32`
     // 不带它们上游可能按「非官方客户端」处理而返回空列表。
-    const appVersion = credential.extras[EXTRA_APP_VERSION] ?? ZCODE_APP_VERSION_FALLBACK
+    /*
+     * 🔴 **营销/领取必须用「版本门控后的版本号」**（真实缺陷，2026-12-13）。
+     *
+     * 凭据里的版本（兜底 `3.14.3`）**低于上游的投放门槛**（主版本 `>= 4`），
+     * 于是 `preview` 恒返回空 `plans: []`，而我们把空列表报成
+     * 「没有可领取的每日积分（可能今天已领取）」—— **假结论**。
+     *
+     * ⇒ 走 `zcodeVersionGatedAppVersion`（与下限取较大者）。
+     * ⚠️ 只改**请求里的**版本，不改凭据本身：推理路径的版本另有门控
+     *（要与身份块同代），混用会恒 405 + 3012。
+     */
+    const appVersion = zcodeVersionGatedAppVersion(credential.extras[EXTRA_APP_VERSION])
     const previewUrl =
       `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`
     // ⚠️ **不带 `Authorization`** —— 参考实现的端点表明确写着
@@ -1062,7 +1203,11 @@ async function checkin(
   //    这里就自然开始工作，无需再改代码。
   const res = await fetch(ZCODE_BILLING_CLAIM_URL, {
     method: 'POST',
-    headers: buildZcodeHeaders(credential, { authorization: `Bearer ${credential.accessToken}` }),
+    // ⚠️ 领取同样要用门控版本（低版本领取回 `1004 no permission`）
+    headers: buildZcodeHeaders(credential, {
+      authorization: `Bearer ${credential.accessToken}`,
+      appVersion: zcodeVersionGatedAppVersion(credential.extras[EXTRA_APP_VERSION]),
+    }),
     body: JSON.stringify({ plan_id: claimable[0] }),
     signal,
   })
