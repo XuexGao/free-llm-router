@@ -11,7 +11,7 @@
 
 | 层 | 手段 | 数量 |
 |---|---|---|
-| 单元/集成 | `npm test`（node:test + 真实 SQLite 适配器） | **956 条，全绿** |
+| 单元/集成 | `npm test`（node:test + 真实 SQLite 适配器） | **958 条，全绿** |
 | 类型 | `tsc --noEmit` | 通过 |
 | 构建 | `wrangler deploy --dry-run` | 通过（2352.66 KiB / gzip 793.79 KiB） |
 | 真实浏览器（视觉） | 静态桩预览，**5 视口自动测量** + 前后对比截图 | 见 §C / §D |
@@ -50,7 +50,7 @@
 7. **每个 SSE delta 全量重渲染**——每帧 `clear()` + `renderMarkdown(整段)`，
    单条回答的总解析量约 O(n²)，代码块高亮每帧重跑。已改为 rAF 合并（一帧最多渲染一次）。
 
-**P2（12）**
+**P2**
 
 5. 连点发送产生重复消息（首条消息还会建两个会话）——入口加 `state.sending` 互斥。
 6. 工具载荷截断丢掉 `id`/`tool_call_id`/`name`，下一轮回放被上游硬拒——保留配对字段。
@@ -61,6 +61,10 @@
 
 **P3（3）**：`/messages` 别名鉴权口径不一致（子密钥恒 401）、
 `isChatPartitionName` 死代码未接线、`decodeURIComponent` 未捕获。
+
+**P2（补充，前端审计）**：附件无**总量**上限（6×4 MiB 图片 base64 后约 32 MiB，必然 413，
+现改为选中时即拒绝，总量 5 MiB）；没有任何 pagehide/isibilitychange 钩子
+（生成中关标签页时上游要等超时才释放并发槽，定时器也不清理，现已补齐）。
 
 ### 未修复（如实列出）
 
@@ -359,10 +363,10 @@ fontSize=14.5 / 无溢出` —— 不是布局缺陷。
 | 项 | 值 |
 |---|---|
 | **Git 分支** | `quality/stability-ui-polish` |
-| **Commit** | `82c8e43` `47025f0` `b6b665a` `7dc8651` `0454e7c` |
+| **Commit** | `82c8e43` `47025f0` `b6b665a` `7dc8651` `0454e7c` `62d3add` `a8eb876` `a45d35c` |
 | **基线** | `master@bbdbcae` |
 | **推送地址** | `https://github.com/XuexGao/free-llm-router/tree/quality/stability-ui-polish` |
-| **本地测试** | `npm test` → **956/956 通过**；`npm run typecheck` → 通过；`npm run build:check` → 通过 |
+| **本地测试** | `npm test` → **958/958 通过**；`npm run typecheck` → 通过；`npm run build:check` → 通过 |
 | **预览地址** | ⚠️ 无独立预览（按要求不新建 worker）；已验证版本已覆盖生产 `free-llm-router` |
 | **是否合并主分支** | ❌ **未合并**（按要求等待你确认） |
 | **是否覆盖生产** | ⚠️ **已覆盖**（用户授权用 `api.xiegao.top` 实测并使用现有 worker；当前 `77e3b56c`/`bf0fe611` 系列，最终 `0454e7c`） |
