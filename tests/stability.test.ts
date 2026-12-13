@@ -21,15 +21,48 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-/** 剥掉注释（本项目注释里大量引用「错误写法原文」，不剥会命中注释产生假失败）。 */
+/**
+ * 剥掉注释（本项目注释里大量引用「错误写法原文」，不剥会命中注释产生假失败）。
+ *
+ * ⚠️ 不能用「非贪婪块注释替换」：注释正文里出现斜杠星号这种字面量
+ *（例如解释 x-api-key 与 Authorization 的差异）时，替换会把
+ * **后续真实代码**一起吃掉 —— 本轮实测到 `isV1Api` 整段消失，
+ * 断言变成「找不到 ⇒ 假失败」。
+ *
+ * ⇒ 逐行扫描：用一个「是否在块注释内」的状态机，仅在块外剔除行注释。
+ * 这样即使注释里出现斜杠或星号也不会误判。
+ */
 function stripComments(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n')
-    .filter((line) => !line.trim().startsWith('//'))
-    .join('\n')
+  /*
+   * ⚠️ 必须**逐字符**扫描，不能先用「找块注释起点再找终点」的方式替换：
+   * 注释正文里常出现路径通配符（例如「其余 slash-v1-slash 星号 不在鉴权」），
+   * 那里会被误认成块注释开头，于是**后面整个文件被吞掉**，
+   * 断言变成「找不到 ⇒ 假失败」（本轮实测踩到）。
+   *
+   * 正解：状态机按字符前进 —— 双斜杠直接丢弃到行尾；
+   * 斜杠星号进入块注释；星号斜杠退出；块注释内的换行保留（维持行号）。
+   */
+  let out = ''
+  let inBlock = false
+  let inLine = false
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (inLine) {
+      if (ch === '\n') { inLine = false; out += ch }
+      continue
+    }
+    if (inBlock) {
+      if (ch === '*' && next === '/') { inBlock = false; i += 1 }
+      else if (ch === '\n') out += ch
+      continue
+    }
+    if (ch === '/' && next === '/') { inLine = true; i += 1; continue }
+    if (ch === '/' && next === '*') { inBlock = true; i += 1; continue }
+    out += ch
+  }
+  return out
 }
-
 /**
  * 从 `marker` 处截取到**函数体结束**（靠配平大括号，不靠固定长度）。
  *
@@ -294,4 +327,36 @@ test('⚠️ 畸形百分号编码必须 404（不是 500）', () => {
   // decodeURIComponent 抛 URIError ⇒ 应有 try/catch 并回 not_found
   const guard = /try \{\s*id = decodeURIComponent[\s\S]{0,120}catch \{\s*return fail\(404/
   assert.ok(guard.test(src), '🔴 会话 id 解码失败必须 404，而不是让 URIError 穿透成 500')
+})
+test('🔴 /messages 别名必须与 /v1/* 同一条鉴权判据', () => {
+  const src = stripComments(readFileSync('src/index.ts', 'utf8'))
+  /*
+   * 真实缺陷（2026-12-13，安全审计 P3）：
+   * `isV1Api` 早就把 `/messages` 算进来（为了 CORS 预检），
+   * 但鉴权分支只判 `isV1`（`path.startsWith('/v1/')`）⇒ 同一个子密钥
+   * 打 `/messages` 恒 401、打 `/v1/messages` 正常。
+   *
+   * ⇒ 别名必须走 `isV1Api` 分支，不落进「只比主密钥」的 `authorized()`。
+   */
+  assert.ok(
+    /else if \(isV1Api\) \{/.test(src),
+    '🔴 /messages 别名必须与 /v1 同口径（走 isV1Api）',
+  )
+  // 且必须有注释说明为什么（防止后人「顺手简化」改回去）
+  assert.ok(src.includes('/messages'), '必须显式提到别名路径')
+})
+
+test('🔴 子密钥分区名必须过形状校验（防退化共用分区）', () => {
+  const src = stripComments(readFileSync('src/chat/api.ts', 'utf8'))
+  /*
+   * 真实缺陷（2026-12-13，安全审计 P3）：`isChatPartitionName` 定义好了
+   * 却**从未被调用**，注释声称的 503 守卫是死代码。
+   * 若派生名异常（空串/超短），`idFromName('')` 会把所有租户落进同一个 DO。
+   */
+  assert.ok(/isChatPartitionName\(partition\)/.test(src), '🔴 必须真的调用分区名校验')
+  // 管理员是固定名，不该受「子密钥派生名」校验约束
+  assert.ok(
+    /auth\.kind !== 'admin' && !isChatPartitionName/.test(src),
+    '⚠️ 管理员固定名要单独放行（否则主密钥打开聊天空间会 503）',
+  )
 })

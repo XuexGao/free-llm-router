@@ -1727,6 +1727,22 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       if (auth.kind === 'subkey') void countUse(env, auth.record, request, '')
     }
     // 其余 `/v1/*` 不在鉴权（`v1Auth` 仍是 `undefined`）——见各分支。
+  } else if (isV1Api) {
+    /*
+     * 🔴 **`/messages*` 别名必须走与 `/v1/*` 相同的鉴权口径**（真实缺陷，2026-12-13）。
+     *
+     * `isV1Api` 早就把 `/messages` 与 `/messages/count_tokens` 算进来了
+     *（为了 CORS 预检），但**鉴权分支只判 `isV1`**（`path.startsWith('/v1/')`）。
+     * 于是同一个子密钥：
+     * - `POST /v1/messages` ⇒ 走 `guardV1` ⇒ **200**
+     * - `POST /messages`     ⇒ 走下面的 `authorized()`（只比主密钥）⇒ **401**
+     *
+     * 症状是「Anthropic 官方客户端（它直接打 `/messages`）用子密钥一直 401，
+     * 而同一个 Key 打 `/v1/messages` 正常」—— 用户完全看不出是路径差异。
+     *
+     * ⇒ 别名路径在这里**不拦**（交给下面各自的 `guardV1`），
+     * 与 `/v1/*` 保持同一条判据。CORS 预检也已经在上面按 `isV1Api` 处理过。
+     */
   } else if (!(await authorized(request, env))) {
     return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
   }

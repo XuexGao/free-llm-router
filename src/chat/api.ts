@@ -26,7 +26,7 @@ import { authenticate, clientIpOf } from '../gateway/authz.js'
 import { jsonError } from '../gateway/http.js'
 import { hashApiKey } from '../store/apikeys.js'
 import type { ChatStoreDO } from './ChatStoreDO.js'
-import { chatPartitionName } from './tenant.js'
+import { chatPartitionName, isChatPartitionName } from './tenant.js'
 import { runTool, toolCatalog, toolDefinitions } from './tools.js'
 import {
   MAX_CHAT_BODY_BYTES,
@@ -221,6 +221,34 @@ async function resolveStore(
     partition = await chatPartitionName(secret, await hashApiKey(subkeyPlaintext(request)))
   }
 
+  /*
+   * 🔴 **分区名必须过形状校验**（真实缺陷，2026-12-13，安全审计 P3）。
+   *
+   * `isChatPartitionName` 早就写好、注释也写着「拿不到就 503」，
+   * 但**全仓库没有任何调用点** —— 它是一条死代码，守卫从未生效。
+   *
+   * 若 `chatPartitionName` 因任何原因返回空串/异常形状，
+   * `idFromName('')` 会把**所有租户**落进同一个默认 DO 而没有任何断言拦截，
+   * 那是「隔离静默失效」的最坏形态。
+   *
+   * ⇒ 在这里接上：形状不符一律 503（与 `CREDENTIAL_KEY` 缺失同一条纪律：
+   *   宁可拒绝服务，也不允许退化共用分区）。
+   */
+  /*
+   * ⚠️ 管理员走的是**固定名 `k1-admin`**（不是 HMAC 派生），
+   * 而 `isChatPartitionName` 的语义是「校验**子密钥**派生名」——
+   * 故这里只对子密钥校验，管理员单独放行。
+   * 把 `k1-admin` 塞进那个函数会让它失去意义（任何固定串都能伪装成派生名）。
+   */
+  if (auth.kind !== 'admin' && !isChatPartitionName(partition)) {
+    return {
+      response: fail(
+        503,
+        '聊天分区名派生异常，已拒绝服务（这不会损坏已有数据，请稍后重试或联系管理员）',
+        'chat_not_configured',
+      ),
+    }
+  }
   return { stub: env.CHAT_STORE.get(env.CHAT_STORE.idFromName(partition)) }
 }
 
