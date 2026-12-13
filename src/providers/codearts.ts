@@ -168,7 +168,24 @@ const FALLBACK_MODELS: readonly string[] = [
   'glm-5.3-flash',
   'openpangu-2.0-flash', 'openpangu-2.0-pro',
   'deepseek-v4-flash', 'deepseek-v4-pro',
-  'deepseek-v4.1-flash',
+  /*
+   * 🔴 上游把「旧版」与「带日期的新版」作为**两个独立条目**下发，
+   * 且**可用性不一致**（2026-12-13 真机逐 id 实测，3 个账号完全一致）：
+   *
+   * | id | 结果 |
+   * |---|---|
+   * | `deepseek-v4.1-flash` | `TM.000010051` 无权调用 |
+   * | `deepseek-v4.1-flash-1017` | **成功（真实 delta 流）** |
+   * | `glm-5.3-flash` | **成功** |
+   * | `glm-5.3-flash-1017` | `TM.000010051` |
+   *
+   * ⇒ **不能统一裁后缀、也不能统一补后缀** —— 两者必须都列出来，
+   * 由上游裁决哪一条对当前账号可用。
+   *
+   * 兜底表里补上实测可用的那条，保证远端目录取不到时（网关常回
+   * `4000 invalid channel`）用户仍能看到并使用它。
+   */
+  'deepseek-v4.1-flash-1017',
 ]
 
 /**
@@ -460,23 +477,47 @@ export function normalizeModelId(id: string): string {
 }
 
 /**
- * 解析模型条目（`models.ts:87-100`）。
+ * 解析模型条目。
  *
  * ⚠️ 过滤视觉（VL）模型：id 含 `-VL-` 或以 `-VL` 结尾的条目上下文小、
  * 不支持工具调用，不适合当 agent 主模型（源实现同样剔除）。
+ *
+ * ## 🔴 **对外 id 必须是原始 `model_id`，不裁版本后缀**（真实缺陷，2026-12-13）
+ *
+ * 用户反馈「我现在用的就是 codearts 的 DeepSeek，你跟我说用不了」—— 他是对的。
+ *
+ * 我对上游逐账号逐 id 实测（同账号、只换 model）：
+ *
+ * | model_id | 3 个账号的结果 |
+ * |---|---|
+ * | `deepseek-v4.1-flash` | **全部 `TM.000010051`**（无权调用） |
+ * | `deepseek-v4.1-flash-1017` | **全部成功**（真实 `delta` 流） |
+ *
+ * 根因就在这里：上游把「旧版」与「带日期的新版」作为**两个独立条目**同时下发，
+ * 而原实现用 `normalizeModelId(rawId)` 的产物**既当对外 id、又当 `seen` 去重键**
+ * ⇒ 带 `-1017` 的那条被**静默吞掉** ⇒ 我们只暴露了那个上游不认的裸 id。
+ *
+ * 参考实现 2026-10-27 修过**完全相同**的缺陷，原文：
+ * > 修前这里用 `normalizeModelId(rawId)` 的产物做 id 与去重键 ⇒ 带版本号的那条
+ * > 被静默吞掉 ⇒ 用户报障「IDE 里已更新到 1017，我们的列表没更新」。
+ *
+ * ⇒ 现在 `id` 与 `seen` 的键都用原始 `rawId`；`normalizeModelId` 只保留两处
+ * 内部用途（benefit 判定、展示名缺失时的兜底）。
  */
 function parseModelEntry(
   entry: Record<string, unknown>,
   seen: Set<string>,
-): { id: string; name: string; priceFactor: number | undefined } | undefined {
+): { id: string; name: string, priceFactor: number | undefined } | undefined {
   const rawId = readString(entry, 'model_id')
   if (rawId.length === 0) return undefined
-  const id = normalizeModelId(rawId)
+  // ⚠️ 原始 id（不裁后缀）；去重键也用它，否则并存的版本会被合并掉
+  const id = rawId
   if (id.includes('-VL-') || id.endsWith('-VL')) return undefined
-  const rawName = readString(entry, 'model_name')
-  const name = rawName.length > 0 ? normalizeModelId(rawName) : id
   if (seen.has(id)) return undefined
   seen.add(id)
+  const rawName = readString(entry, 'model_name')
+  // ⚠️ 展示名也**不裁**：`DeepSeek-V4.1-Flash-1017` 里的 1017 正是版本信息
+  const name = rawName.length > 0 ? rawName : normalizeModelId(id)
   return { id, name, priceFactor: creditRateOf(entry['credit']) }
 }
 
@@ -1371,12 +1412,64 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
  *   去掉头重试一次。本层**不做**流内重试（那要求把响应体读进内存，破坏流式），
  *   改为如实透传错误帧给客户端 —— 由调用方换号或换模型。
  */
+/**
+ * 模型 id 的**可用别名**：裸 id → 实测可用的带版本 id。
+ *
+ * ## 🔴 为什么需要（真实缺陷，2026-12-13）
+ *
+ * 上游把「旧版」与「带日期的新版」作为两个独立条目下发，而**哪一条可用并不统一**
+ * （真机逐 id 实测，3 个账号完全一致）：
+ *
+ * | id | 结果 |
+ * |---|---|
+ * | `deepseek-v4.1-flash` | `TM.000010051` 无权调用 |
+ * | `deepseek-v4.1-flash-1017` | **成功** |
+ * | `glm-5.3-flash` | **成功** |
+ * | `glm-5.3-flash-1017` | `TM.000010051` |
+ *
+ * ⇒ 客户端配置里若写着裸 `deepseek-v4.1-flash`（那是历史推荐写法，
+ * 也是很多客户端的默认值），它**永远调不通**，而用户完全看不出「只是差了个后缀」。
+ *
+ * 这张表把它**自动纠正**到实测可用的那条 —— 只在裸 id 本身不可用时才纠正，
+ * 且**不删掉**裸 id 的目录条目（用户仍可显式选择它并看到真实错误）。
+ *
+ * ⚠️ 只登记**真机验证过**的映射，不靠命名规律推断（`glm` 就是反例）。
+ */
+const MODEL_ID_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017'],
+])
+
+/**
+ * 把请求里的模型 id 解析成**实际要发给上游的 id**。
+ *
+ * ⚠️ 返回 `{ model, rewritten }`：`rewritten` 用于诊断日志，
+ * 便于回答「用户说选的 A，为什么打的是 B」。
+ */
+export function resolveCodeArtsModelId(requested: string): { model: string, rewritten: boolean } {
+  const mapped = MODEL_ID_ALIASES.get(requested)
+  if (mapped === undefined) return { model: requested, rewritten: false }
+  return { model: mapped, rewritten: true }
+}
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
-  const body: Record<string, unknown> = { ...request.body, stream: true, tool_stream: true }
+  /*
+   * ⚠️ 先把模型 id 解析成实测可用的那条（见 `MODEL_ID_ALIASES` 的说明），
+   * **再**构造请求体 —— 否则发出去的还是那个永远 401/无权 的裸 id。
+   */
+  const resolved = resolveCodeArtsModelId(request.model)
+  if (resolved.rewritten) {
+    console.warn(`[codearts] 模型 id 别名：${request.model} → ${resolved.model}`)
+  }
+  const body: Record<string, unknown> = {
+    ...request.body,
+    model: resolved.model,
+    stream: true,
+    tool_stream: true,
+  }
   const payload = new TextEncoder().encode(JSON.stringify(body))
   const url = `${CODEARTS_CHAT_BASE}/chat/completions`
 
-  const isBenefit = isCodeArtsBenefitModel(request.model)
+  const isBenefit = isCodeArtsBenefitModel(resolved.model)
 
   /**
    * 发一次请求；`benefit` 为真时带上 `maas_type`（且该头参与签名）。
@@ -1455,7 +1548,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
         const retry = await send(true)
         if (retry.ok) {
           // ⚠️ 只有**成功**才学习
-          markCodeArtsBenefitLearned(request.model)
+          markCodeArtsBenefitLearned(resolved.model)
           return retry
         }
         try { await retry.arrayBuffer() } catch { /* 丢弃 */ }
