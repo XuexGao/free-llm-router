@@ -3176,11 +3176,34 @@ function init() {
     clearTimeout(toastTimer)
     clearTimeout(searchTimer)
   })
+  /*
+   * 🔴 **切到后台不能立即停流**（真实缺陷，2026-12-14，生产实测）。
+   *
+   * 上一版是「只要 `hidden` 且正在生成就 abort」。那太激进：
+   * 用户**切一下标签页看一眼别的东西**是极常见的动作，回来发现
+   * 回答被截断成「（已停止生成，没有收到任何内容）」—— 白白浪费一次生成。
+   * 我在线上复现到了这个症状。
+   *
+   * ⇒ 改成**宽限期**：进入后台后等 60 秒仍在后台才停。
+   *   - 短暂切走（回来看）⇒ 流继续，什么都不丢；
+   *   - 真的离开（开会去了）⇒ 60 秒后停，省下配额与并发槽。
+   *
+   * ⚠️ 回到前台必须取消这个计时器，否则「切走 50 秒又回来」仍会在第 60 秒被停。
+   * ⚠️ 仍然只在**真的在生成**时动手。
+   */
+  let hiddenStopTimer
   document.addEventListener('visibilitychange', () => {
-    // 切到后台超过一段时间等于「用户不看了」：主动停流，避免白耗配额。
-    // ⚠️ 只在**真的在生成**时动手，否则会把正常页面误停。
-    if (document.visibilityState === 'hidden' && state.streaming) {
-      try { state.abort?.abort() } catch { /* ignore */ }
+    clearTimeout(hiddenStopTimer)
+    hiddenStopTimer = undefined
+    if (document.visibilityState === 'hidden') {
+      if (!state.streaming) return
+      hiddenStopTimer = setTimeout(() => {
+        hiddenStopTimer = undefined
+        // 二次确认：这 60 秒里用户可能已经回来了
+        if (document.visibilityState === 'hidden' && state.streaming) {
+          try { state.abort?.abort() } catch { /* ignore */ }
+        }
+      }, 60_000)
     }
   })
 

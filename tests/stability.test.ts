@@ -497,3 +497,27 @@ test('⚠️ 页面卸载/切后台必须收尾（abort 上游 + 清定时器）
   assert.ok(/addEventListener\('visibilitychange'/.test(src), '⚠️ 切后台也应停止生成')
   assert.ok(/state\.abort\?\.abort\(\)/.test(src), '必须真的 abort')
 })
+test('🔴 切到后台不得**立即**停流（60 秒宽限期）', () => {
+  const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
+  const block = sliceFunction(src, "addEventListener('visibilitychange'")
+  /*
+   * 真实缺陷（2026-12-14，生产实测）：上一版只要 `hidden` 且正在生成就 abort。
+   * 用户切一下标签页回来看，回答已被截断成「（已停止生成，没有收到任何内容）」。
+   */
+  assert.ok(block !== '', '必须有 visibilitychange 钩子')
+  assert.ok(/setTimeout\(/.test(block), '🔴 必须延时而不是立即 abort')
+  assert.ok(/60_000|60000/.test(block), '宽限期应为 60 秒')
+  assert.ok(/clearTimeout\(hiddenStopTimer\)/.test(block), '回到前台必须取消计时器')
+  /*
+   * ⚠️ 196 行那条「不得 hidden 立即 abort」不能写成「不出现 abort」——
+   * 宽限期内部的二次确认**本来就会** abort（但它在 `setTimeout` 里）。
+   * ⇒ 判据是**位置**：`state.abort?.abort()` 必须出现在
+   *   `setTimeout(` 之后（而不是 `if (visibilityState === 'hidden')` 紧跟其后）。
+   */
+  const setIdx = block.indexOf('setTimeout(')
+  const abortIdx = block.indexOf('state.abort?.abort()')
+  assert.ok(setIdx > 0 && abortIdx > setIdx, '🔴 abort 必须在 setTimeout 之内，不能同步触发')
+  // 同步部分只能登记计时器
+  const beforeTimer = block.slice(0, setIdx)
+  assert.ok(!/state\.abort\?\.abort\(\)/.test(beforeTimer), '🔴 同步分支不得 abort')
+})
