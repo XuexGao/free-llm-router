@@ -148,8 +148,9 @@
 | 项 | 值 |
 |---|---|
 | PR | [#11](https://github.com/XuexGao/free-llm-router/pull/11)（OPEN） |
-| 本轮新增提交 | `5d92a78`（后端四项修复）、`bda7027a`（前端宽限期） |
-| 最新 PR HEAD | `bda7027a` |
+| 本轮新增提交 | `5d92a7842d1ceff1432418ee58ef9883df107c5f`（后端修复）、`a5706b0d39fde5bb3e7f1e26637362454f049c6f`（前端宽限期） |
+| 报告对应 PR HEAD | `a5706b0d39fde5bb3e7f1e26637362454f049c6f` |
+| Cloudflare Worker Version ID | `bda7027a-4ad5-4d6e-b61c-b4fe2789050f`（独立版本标识，不能据此推断 Git SHA） |
 | 修改文件 | `src/chat/{append,views}.ts`（新增）、`src/chat/{ChatStoreDO,api,sql,types}.ts`、`src/gateway/{messages,server,http}.ts`、`src/chat/tools.ts`、`src/index.ts`、`src/panel/assets/chat-app.js.txt`、6 个测试文件 |
 | CI 状态 | ⚠️ 仓库未配置 GitHub Actions（`wrangler.jsonc` 与仓库根无 workflow），**没有 CI 结果可报** |
 
