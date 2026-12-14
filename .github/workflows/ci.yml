@@ -21,9 +21,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.18.0
+          node-version: 22.19.0
           cache: npm
       - run: npm ci
+      - name: Block high and critical dependency advisories
+        run: npm audit --audit-level=high
       - run: npm test
       - run: npm run typecheck
       - name: Wrangler package dry run (does not deploy)
