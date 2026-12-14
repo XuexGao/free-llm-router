@@ -36,7 +36,7 @@ jobs:
             if (u.protocol !== "https:" || !u.hostname.endsWith(".workers.dev") || u.hostname === "api.xiegao.top") {
               throw new Error("Only HTTPS workers.dev Preview URLs are allowed");
             }
-            require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "preview_url=" + u.origin + "\\n");
+            require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "preview_url=" + u.origin + "\n");
           '
 
   browser-test:
