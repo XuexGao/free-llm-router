@@ -189,8 +189,9 @@ test('🔴 发送互斥必须在「新建会话」之前生效（否则连点会
 })
 
 test('🔴 工具载荷截断必须保住配对字段（否则下一轮被上游拒）', () => {
-  const src = stripComments(readFileSync('src/chat/ChatStoreDO.ts', 'utf8'))
-  const block = sliceFunction(src, 'function trimToolPayload')
+  // ⚠️ 2026-12-14：	rimToolPayload 已随写入逻辑搬到 chat/append.ts`n  //（为了让测试能调用同一份生产代码）
+  const src = stripComments(readFileSync('src/chat/append.ts', 'utf8'))
+  const block = sliceFunction(src, 'export function trimToolPayload')
   assert.ok(block !== '', '必须能找到 trimToolPayload')
   // 必须显式保留配对/识别字段
   for (const key of ['id', 'tool_call_id', 'name', 'role']) {

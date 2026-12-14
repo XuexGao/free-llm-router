@@ -586,14 +586,34 @@ export function evictOldest(sql: SqlLike, limit: number): string[] {
  * ⚠️ 统计的是**全部**行，不是「存活会话」——因为存储占用与可见性无关：
  * 被软删除的会话仍然占着字节（见 {@link purgeSoftDeleted}）。
  */
+/**
+ * 本分区消息数据的**真实 UTF-8 字节数**。
+ *
+ * ## 🔴 必须 `CAST(... AS BLOB)`（真实缺陷，2026-12-14 审查 P2）
+ *
+ * SQLite 的 `length(TEXT)` 返回**字符数**，不是字节数。
+ * 中文一个字 3 字节、Emoji 4 字节，所以 `length(content)` 会把用量
+ * **低估 3–4 倍** —— 一个「看起来 200 MB」的分区实际可能已经 600 MB+。
+ *
+ * ⇒ 用 `length(CAST(x AS BLOB))` 取真实字节数（SQLite 的 blob length 是字节）。
+ */
 export function totalMessageBytes(sql: SqlLike): number {
   const row = sql.exec<{ n: number }>(
     `SELECT COALESCE(SUM(
-       length(content) + length(reasoning) + length(tool_calls) + length(tool_results) + length(title)
+       length(CAST(messages.content AS BLOB))
+       + length(CAST(messages.reasoning AS BLOB))
+       + length(CAST(messages.tool_calls AS BLOB))
+       + length(CAST(messages.tool_results AS BLOB))
+       + length(CAST(conversations.title AS BLOB))
      ), 0) AS n
      FROM messages JOIN conversations ON conversations.id = messages.conversation_id`,
   )[0]
   return row?.n ?? 0
+}
+
+/** 单条内容的真实 UTF-8 字节数（用于「写入前预判」）。 */
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length
 }
 
 /**

@@ -25,6 +25,8 @@
 import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
 import { type MessageRow, migrateChat, type SqlLike } from './sql.js'
+import type { ConversationView, MessageView } from './views.js'
+import { type AppendOutcome, appendMessageWithQuota, readMessageByToken, trimToolPayload } from './append.js'
 import { doSqlAdapter } from './sql-adapter.js'
 // ⚠️ 用 `sql` 前缀别名导入：本类有同名的**方法**（`appendMessage` / `listMessages` …）。
 // 虽在方法体里裸名解析到的是 import（类方法必须经 `this.` 访问），
@@ -32,10 +34,9 @@ import { doSqlAdapter } from './sql-adapter.js'
 import {
   appendMessage as sqlAppendMessage,
   countLiveConversations,
-  evictByBytes,
-  evictOldest,
   purgeSoftDeleted,
   takeToolQuotaRow,
+  totalMessageBytes,
   insertConversation,
   listConversations as sqlListConversations,
   listMessages as sqlListMessages,
@@ -63,41 +64,8 @@ export interface CreateConversationInput {
 }
 
 /** 会话视图（返回给前端的形状，**字段名是 camelCase**）。 */
-export interface ConversationView {
-  id: string
-  title: string
-  model: string
-  params: Record<string, number>
-  createdAt: number
-  updatedAt: number
-  messageCount: number
-  /** 最后一条消息的前 200 字（列表预览）。 */
-  snippet?: string
-}
 
 /** 消息视图。 */
-export interface MessageView {
-  id: string
-  /** 会话内的稳定序号（分页游标；同一毫秒插入也不会撞）。 */
-  seq: number
-  role: string
-  content: string
-  reasoning: string
-  status: string
-  model: string
-  createdAt: number
-  /**
-   * 工具调用（已解析成数组，`[]` = 无）。
-   *
-   * ⚠️ 这里**解析成数组**而不是把 JSON 字符串透给前端：
-   * 前端要拿它重放上下文（`role: assistant` + `tool_calls`）与画卡片，
-   * 两处都得 parse —— 让每个调用方各写一遍是重复且容易漏。
-   * 解析失败回落 `[]`（脏数据不该让整个会话打不开）。
-   */
-  toolCalls: unknown[]
-  /** 工具执行结果（已解析成数组）。 */
-  toolResults: unknown[]
-}
 
 /** 把数据库里的 JSON 文本安全解析成数组。 */
 function parseJsonArray(raw: string): unknown[] {
@@ -120,56 +88,6 @@ const MAX_TOOL_PAYLOAD_CHARS = 20_000
  * DO 的单行有 2 MB 上限，撞上会**写入失败**（而不是截断）——
  * 那会让整条消息存不进去，用户看到「未保存」却不知道为什么。
  */
-function trimToolPayload(value: unknown): unknown[] {
-  if (!Array.isArray(value)) return []
-  const out: unknown[] = []
-  for (const item of value) {
-    const text = JSON.stringify(item) ?? 'null'
-    if (text.length > MAX_TOOL_PAYLOAD_CHARS) {
-      /*
-       * 🔴 **截断必须保住「配对字段」**（真实缺陷，2026-12-13）。
-       *
-       * 原实现把整项替换成 `{truncated, note, preview}`，于是
-       * `id` / `name` / `role` / `tool_call_id` **全部丢失**。
-       *
-       * `buildContext` 回放历史时，`assistant.tool_calls` 里每个调用都要有
-       * 对应的 `role:"tool"` 结果（按 `tool_call_id` 配对），而上游对
-       * 「tool_calls 与 tool_results 对不上」是**硬拒绝**的
-       * （AGENTS.md 记过 `tool call and result not match` 那条真实报错）。
-       *
-       * ⇒ 被截断的那一项仍要携带配对字段与 `name`，只把**大字段**换成预览。
-       * 未知形状才退回旧行为（避免把非对象塞出奇怪结构）。
-       */
-      const record = item !== null && typeof item === 'object' && !Array.isArray(item)
-        ? item as Record<string, unknown>
-        : undefined
-      if (record !== undefined) {
-        const kept: Record<string, unknown> = {}
-        // ① 配对与识别所需的字段：**原样保留**
-        for (const key of ['id', 'tool_call_id', 'name', 'role', 'type', 'ok', 'status'] as const) {
-          if (record[key] !== undefined) kept[key] = record[key]
-        }
-        // ② 大字段换成预览（保持仍是字符串，Schema 不变）
-        const preview = text.slice(0, MAX_TOOL_PAYLOAD_CHARS)
-        if (typeof record.arguments === 'string') {
-          kept.arguments = JSON.stringify({ truncated: true, note: `参数过长已截断（原 ${text.length} 字符）`, preview })
-        } else if (record.content !== undefined) {
-          kept.content = `[工具结果过长已截断（原 ${text.length} 字符）] ${preview}`
-        } else {
-          kept.truncated = true
-          kept.note = `工具载荷过长已截断（原 ${text.length} 字符）`
-          kept.preview = preview
-        }
-        out.push(kept)
-        continue
-      }
-      out.push({ truncated: true, note: `工具载荷过长已截断（原 ${text.length} 字符）`, preview: text.slice(0, MAX_TOOL_PAYLOAD_CHARS) })
-      continue
-    }
-    out.push(item)
-  }
-  return out
-}
 
 /**
  * 把 `params` 的 JSON 字符串解析成对象。
@@ -224,6 +142,21 @@ function messageView(row: MessageRow): MessageView {
     createdAt: row.createdAt,
     toolCalls: parseJsonArray(row.toolCalls),
     toolResults: parseJsonArray(row.toolResults),
+  }
+}
+
+/**
+ * 容量类拒绝（不是内部故障，是**可解释的配额结果**）。
+ *
+ * ⚠️ 用专门的错误类型而不是普通 `Error`：路由层要能把它翻成 507，
+ * 而不是落进「所有可用账号均失败」那类含糊的 502。
+ */
+export class ChatCapacityError extends Error {
+  readonly reason: 'conversation_count' | 'storage_quota'
+  constructor(reason: 'conversation_count' | 'storage_quota') {
+    super(`chat capacity exceeded: ${reason}`)
+    this.name = 'ChatCapacityError'
+    this.reason = reason
   }
 }
 
@@ -295,23 +228,36 @@ export class ChatStoreDO extends DurableObject<Env> {
       params: JSON.stringify(input.params),
       now: input.now,
     })
-    // ⚠️ 超出上限时淘汰**最旧的**，并如实返回被淘汰的 id。
-    // 静默丢弃是最糟的形态：用户会发现聊天记录莫名消失，却没有任何线索。
-    const evicted = created ? evictOldest(this.sql, MAX_CONVERSATIONS) : []
-    if (evicted.length > 0) {
-      // ⚠️ 不静默：淘汰是**有损**操作，日志是唯一的事后线索。
-      console.warn(`[chat] 会话数超上限（${MAX_CONVERSATIONS}），已淘汰最旧的 ${evicted.length} 个：${evicted.join(', ')}`)
+    /*
+     * 🔴 **不再静默删除历史会话**（2026-12-14 审查 P2）。
+     *
+     * 原实现在会话数超 `MAX_CONVERSATIONS` 时**自动淘汰最旧的会话**，
+     * 只打一条 `console.warn`。审查明确指出：
+     * 「不要只写日志就认为用户已经知情」「不允许无提示地删除用户聊天记录」。
+     *
+     * ⇒ 改为**拒绝新建**并返回可解释的原因：让用户自己决定删哪个会话。
+     *   `console.warn` 保留（它是运维线索），但**不再是唯一通知渠道** ——
+     *   路由层会把 `overCapacity` 原样回给前端显示。
+     *
+     * ⚠️ 已存在的旧会话不会被这次改动删除；只是「新建」会被挡住。
+     */
+    if (created && countLiveConversations(this.sql) > MAX_CONVERSATIONS) {
+      // 把刚插入的这条撤掉，保证「拒绝」是原子的（不留一个半成品会话）
+      purgeConversation(this.sql, input.id)
+      console.warn(`[chat] 会话数超上限（${MAX_CONVERSATIONS}），已拒绝新建（不删除任何已有会话）`)
+      throw new ChatCapacityError('conversation_count')
     }
     /*
-     * ⚠️ **总字节上限**必须在条数上限之后再判一次：条数没超、但内容很大
-     *（长对话 + 工具输出）时，只有这一道能拦住存储膨胀。
-     * 见 `MAX_TENANT_MESSAGE_BYTES` 的说明。
+     * ⚠️ 总字节同理：**不淘汰**，只在超限时把状态回给路由层。
+     * 写入阶段（`appendMessageWithQuota`）会直接拒绝新消息；
+     * 这里只在「已经超了」时保持可见，让 API 能提示用户清理。
      */
-    const evictedByBytes = created ? evictByBytes(this.sql, MAX_TENANT_MESSAGE_BYTES) : []
-    if (evictedByBytes.length > 0) {
+    const usedBytes = created ? totalMessageBytes(this.sql) : 0
+    const overCapacity = created && MAX_TENANT_MESSAGE_BYTES > 0 && usedBytes > MAX_TENANT_MESSAGE_BYTES
+    if (overCapacity) {
       console.warn(
-        `[chat] 分区总字节超上限（${MAX_TENANT_MESSAGE_BYTES}），已淘汰最旧的 `
-          + `${evictedByBytes.length} 个会话：${evictedByBytes.join(', ')}`,
+        `[chat] 分区总字节已超上限（${usedBytes}/${MAX_TENANT_MESSAGE_BYTES}），`
+          + '新建的消息会被拒绝；未删除任何历史会话',
       )
     }
     /*
@@ -434,42 +380,26 @@ export class ChatStoreDO extends DurableObject<Env> {
     toolCalls?: unknown[]
     /** 工具执行结果（数组）。 */
     toolResults?: unknown[]
-  }): Promise<{ message: MessageView; created: boolean; messageCount: number } | undefined> {
-    const conversation = readConversation(this.sql, input.conversationId)
-    if (conversation === undefined) return undefined
-
-    // ⚠️ 上限判定要**先于**插入，且幂等命中**不受上限限制** ——
-    // 否则「会话已满」时连重复提交都存不进去，用户会以为消息丢了。
-    const existingToken = input.clientToken === ''
-      ? undefined
-      : readMessageByToken(this.sql, input.conversationId, input.clientToken)
-    if (existingToken !== undefined) {
-      return { message: existingToken, created: false, messageCount: conversation.messageCount }
-    }
-    if (conversation.messageCount >= MAX_MESSAGES_PER_CONVERSATION) return undefined
-
-    const result = sqlAppendMessage(this.sql, {
-      id: input.id,
-      conversationId: input.conversationId,
-      role: input.role,
-      content: input.content,
-      reasoning: input.reasoning,
-      status: input.status,
-      model: input.model,
-      createdAt: input.now,
-      clientToken: input.clientToken,
-      // ⚠️ 限长：工具结果可能很大（虽然前端已限 4000 字符/条），
-      // 而这里落的是**整轮**的全部结果。DO 的单行有 2 MB 上限，
-      // 真撞上会写入失败 —— 故在入口再夹一道。
-      toolCalls: JSON.stringify(trimToolPayload(input.toolCalls)),
-      toolResults: JSON.stringify(trimToolPayload(input.toolResults)),
-    })
-    if (result === undefined) return undefined
-    const after = readConversation(this.sql, input.conversationId)
+  }): Promise<AppendOutcome> {
+    /*
+     * 🔴 **写入逻辑已抽到 `chat/append.ts`**（2026-12-14 审查 P2）。
+     *
+     * 两个原因：
+     * 1. 配额必须在**每次写入**时检查，而不是只在建会话时 ——
+     *    否则在已有会话里持续发消息可以绕过总字节上限；
+     * 2. 测试必须能调用**同一份生产代码**，而不是在测试里复刻一套算法。
+     *
+     * ⚠️ 本方法只做「DO 侧的视图转换（`messageView`）」，判断逻辑全在共享函数里。
+     */
+    const outcome = appendMessageWithQuota(this.sql, input)
+    if (outcome === undefined) return undefined
+    if (outcome.ok !== true) return outcome
     return {
-      message: messageView(result.message),
-      created: result.created,
-      messageCount: after?.messageCount ?? conversation.messageCount,
+      ok: true,
+      // ⚠️ ppendMessageWithQuota 已返回视图（含解析后的工具字段），不再二次转换
+      message: outcome.message,
+      created: outcome.created,
+      messageCount: outcome.messageCount,
     }
   }
 
@@ -488,36 +418,3 @@ export class ChatStoreDO extends DurableObject<Env> {
 }
 
 /** 按幂等令牌查消息（`appendMessage` 的预检用）。 */
-function readMessageByToken(sql: SqlLike, conversationId: string, clientToken: string): MessageView | undefined {
-  const rows = sql.exec<{
-    id: string
-    seq: number
-    role: string
-    content: string
-    reasoning: string
-    status: string
-    model: string
-    created_at: number
-    tool_calls: string
-    tool_results: string
-  }>(
-    `SELECT id, seq, role, content, reasoning, status, model, created_at, tool_calls, tool_results
-       FROM messages WHERE conversation_id = ? AND client_token = ?`,
-    conversationId,
-    clientToken,
-  )
-  const row = rows[0]
-  if (row === undefined) return undefined
-  return {
-    id: row.id,
-    seq: row.seq,
-    role: row.role,
-    content: row.content,
-    reasoning: row.reasoning,
-    status: row.status,
-    model: row.model,
-    createdAt: row.created_at,
-    toolCalls: parseJsonArray(row.tool_calls),
-    toolResults: parseJsonArray(row.tool_results),
-  }
-}

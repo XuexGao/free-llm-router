@@ -4801,7 +4801,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     && request.method === 'POST') {
     const guard = await guardV1(request, env, v1Auth)
     if (guard.denied !== undefined) return guard.denied
-    const result = await handleCountTokens(request, env)
+    const result = await handleCountTokens(request, env, guard.key)
     return result.response
   }
 

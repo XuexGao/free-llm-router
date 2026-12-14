@@ -22,6 +22,7 @@ import {
   migrateChat,
   purgeSoftDeleted,
   softDeleteConversation,
+  takeToolQuotaRow,
   totalMessageBytes,
   type SqlLike,
 } from '../src/chat/sql.ts'
@@ -130,36 +131,74 @@ test('⚠️ 行为：保留期内不回收（给误删留恢复窗口）', () =
 
 // ─────────────────────────── 工具限速 ───────────────────────────
 
-test('🔴 行为：工具调用滑动窗口限速（超限拒绝并给出等待时间）', async () => {
+test('🔴 行为：工具限速**直接调用生产实现** takeToolQuotaRow（真实 SQLite）', () => {
   /*
-   * 直接实例化 DO 需要 workerd，这里复刻同一算法做行为验证：
-   * ⚠️ 若 ChatStoreDO.takeToolQuota 的实现变了而这里没同步，
-   * 会有源码级断言（见 tests/stability.test.ts）兜住。
+   * 🔴 2026-12-14 审查 P2：原测试自己复刻了一套内存算法 ——
+   * 即使全绿也不能证明生产 SQLite 逻辑正确。
+   *
+   * ⇒ 现在直接调用 `takeToolQuotaRow()`（生产里 ChatStoreDO 就是调它），
+   *   打在真实 SQLite 上（`node:sqlite`，与 DO 的同步 exec 语义一致）。
    */
-  const window = { startedAt: 0, count: 0 }
-  const take = (now: number, limit: number, windowMs: number) => {
-    if (limit <= 0) return { allowed: true as const }
-    if (window.startedAt === 0 || now - window.startedAt >= windowMs) {
-      window.startedAt = now; window.count = 1
-      return { allowed: true as const }
-    }
-    if (window.count >= limit) return { allowed: false as const, retryAfterMs: Math.max(0, windowMs - (now - window.startedAt)) }
-    window.count += 1
-    return { allowed: true as const }
-  }
+  const sql = freshDb()
+  const NOW = 1_800_000_000_000
+  const LIMIT = 5
+  const WINDOW = 120_000
 
-  const t0 = 1_000_000
-  for (let i = 0; i < 5; i += 1) {
-    assert.equal(take(t0 + i, 5, 120_000).allowed, true, `第 ${i + 1} 次应放行`)
+  // ① 配额范围内：前 5 次全部放行
+  for (let i = 0; i < LIMIT; i += 1) {
+    const r = takeToolQuotaRow(sql, NOW + i, LIMIT, WINDOW)
+    assert.equal(r.allowed, true, `第 ${i + 1} 次应放行`)
   }
-  const denied = take(t0 + 10, 5, 120_000)
-  assert.equal(denied.allowed, false, '第 6 次必须被拒')
+  // ② 第 6 次：拒绝，并给出剩余等待时间
+  const denied = takeToolQuotaRow(sql, NOW + LIMIT, LIMIT, WINDOW)
+  assert.equal(denied.allowed, false, '第 6 次必须拒绝')
   assert.ok((denied as { retryAfterMs: number }).retryAfterMs > 0, '必须给出等待时间')
+  assert.ok((denied as { retryAfterMs: number }).retryAfterMs <= WINDOW, '等待时间不应超过窗口')
 
-  // 窗口过去后重置
-  assert.equal(take(t0 + 120_001, 5, 120_000).allowed, true, '窗口滚动后应重新放行')
+  // ③ 窗口滚动后重置
+  const afterWindow = takeToolQuotaRow(sql, NOW + WINDOW + 1, LIMIT, WINDOW)
+  assert.equal(afterWindow.allowed, true, '窗口滚过后应重新放行')
+
+  // ④ 拒绝**不消耗**配额：连续拒绝后，窗口内仍然只有 LIMIT 次
+  for (let i = 0; i < 3; i += 1) {
+    takeToolQuotaRow(sql, NOW + WINDOW + 2, LIMIT, WINDOW)
+  }
+  const row = sql.exec<{ count: number }>('SELECT count FROM tool_quota WHERE id = 1')[0]
+  assert.ok((row?.count ?? 0) <= LIMIT + 1, `拒绝不应累加计数，实际 count=${row?.count}`)
 })
 
+test('🔴 行为：不同分区（不同 DO）的配额互相隔离', () => {
+  /*
+   * 每个子密钥有自己的 ChatStoreDO 实例 ⇒ 各自的 `tool_quota` 行。
+   * 这里用两个独立的 SQLite 库模拟两个分区：A 打满不应该影响 B。
+   */
+  const a = freshDb()
+  const b = freshDb()
+  const NOW = 1_800_000_000_000
+  const LIMIT = 3
+  const WINDOW = 120_000
+
+  for (let i = 0; i < LIMIT; i += 1) takeToolQuotaRow(a, NOW + i, LIMIT, WINDOW)
+  assert.equal(takeToolQuotaRow(a, NOW + LIMIT, LIMIT, WINDOW).allowed, false, 'A 应被限流')
+  assert.equal(takeToolQuotaRow(b, NOW + LIMIT, LIMIT, WINDOW).allowed, true, '🔴 B 不该受影响')
+})
+
+test('⚠️ 行为：limit=0 视为不限（合法配置，不是「全拒」）', () => {
+  const sql = freshDb()
+  for (let i = 0; i < 100; i += 1) {
+    assert.equal(takeToolQuotaRow(sql, 1_800_000_000_000 + i, 0, 120_000).allowed, true)
+  }
+})
+
+test('⚠️ 行为：SQLite 异常时抛错（而不是静默放行或静默拒绝）', () => {
+  /*
+   * 配额表不存在时 `exec` 会抛。生产环境里 `migrateChat` 必然先建表，
+   * 但「抛」是正确行为：静默 catch 掉会让限速失效而不留痕迹。
+   */
+  const db = new DatabaseSync(':memory:')
+  const raw = nodeSqlAdapter(db as never)
+  assert.throws(() => takeToolQuotaRow(raw, 1_800_000_000_000, 5, 120_000), /no such table/i)
+})
 test('⚠️ 源码：takeToolQuota 必须真的被 /chat/api/tools 调用且先于执行', () => {
   // 这条是**补充**（行为测试在 workerd 外无法实例化 DO），不是替代。
   const api = readSource('src/chat/api.ts')

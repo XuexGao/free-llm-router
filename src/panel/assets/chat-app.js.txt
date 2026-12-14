@@ -130,12 +130,49 @@ function $(id) { return document.getElementById(id) }
 
 /** 显示轻提示。 */
 let toastTimer
-function toast(message) {
+/**
+ * 轻提示。
+ *
+ * @param {string} message 文案
+ * @param {number} [ms] 停留时长；默认 2.2s，**配额类错误应传更长**
+ *
+ * ⚠️ 配额与容量类消息需要用户**读并采取行动**（去删会话），
+ * 2.2 秒根本读不完一句话。这类提示给 8 秒是有意的取舍。
+ */
+function toast(message, ms) {
   const box = $('toast')
   box.textContent = message
   box.hidden = false
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { box.hidden = true }, 2200)
+  toastTimer = setTimeout(() => { box.hidden = true }, typeof ms === 'number' ? ms : 2200)
+}
+
+/**
+ * 把「会失败且需要用户行动」的响应翻成可读提示。
+ *
+ * ## 为什么单独一个函数
+ *
+ * 507 / 429 不是「再试一次就好」的错误：
+ * - **507**（存储配额）：只有用户删掉会话才能恢复，必须说清「我们不会代删」；
+ * - **429**（工具限速）：明确告诉他等多久（后端已给 `Retry-After`）。
+ *
+ * ⚠️ 这两种都需要更长的展示时间 —— 2.2 秒读不完，用户会以为「点了没反应」。
+ *
+ * @returns 已展示过就返回 `true`（调用方可跳过后面的通用 toast）
+ */
+function showActionableError(response, fallbackPrefix) {
+  if (response.status === 507) {
+    toast(errorText(response), 12_000)
+    return true
+  }
+  if (response.status === 429) {
+    const seconds = response.retryAfter ?? 0
+    const suffix = seconds > 0 ? `（约 ${seconds} 秒后可再试）` : ''
+    toast(errorText(response) + suffix, 6000)
+    return true
+  }
+  if (fallbackPrefix !== undefined) toast(`${fallbackPrefix}${errorText(response)}`)
+  return false
 }
 
 /** 清空元素（比 `innerHTML=''` 明确，且不解析 HTML）。 */
@@ -298,7 +335,19 @@ async function api(path, options) {
   }
   let body
   try { body = JSON.parse(text) } catch { body = text }
-  return { status: res.status, ok: res.ok, body }
+  /*
+   * ⚠️ 把 `Retry-After` 一并带出来（秒）。
+   *
+   * 429 的正文里虽然有「请 N 秒后再试」，但那是后端拼的句子；
+   * 头部才是**标准**字段。前端要能显示「约 N 秒后可再试」，
+   * 而不必去正则解析自己的错误文案。
+   */
+  let retryAfter
+  const retryHeader = res.headers.get('retry-after')
+  if (retryHeader !== null && /^\d+$/.test(retryHeader.trim())) {
+    retryAfter = Number.parseInt(retryHeader.trim(), 10)
+  }
+  return { status: res.status, ok: res.ok, body, retryAfter }
 }
 
 /** 从错误响应里提取可读信息。 */
@@ -2205,7 +2254,10 @@ async function sendMessageInner(input, text, hasAttachments) {
       const target = state.messages.find((m) => m.clientToken === userToken)
       if (target !== undefined) target.unsaved = true
       renderMessages()
-      toast('用户消息未能保存，可点「重试保存」')
+      // ⚠️ 配额类失败要给可执行提示（见 showActionableError 的说明）
+      if (!showActionableError(result)) {
+        toast('用户消息未能保存，可点「重试保存」')
+      }
     }
   })
 
@@ -2649,7 +2701,13 @@ async function streamOnce(allowTools = true) {
     const target2 = state.messages.find((m) => m.clientToken === assistantToken)
     if (target2 !== undefined) target2.unsaved = true
     renderMessages()
-    toast('回答未能保存到服务器（内容仍在页面上）')
+    /*
+     * ⚠️ 配额类失败（507）要说清「你的历史不会被自动删除、请自己清理」，
+     * 并给足阅读时间 —— 否则用户只会看到「没保存」，不知道该怎么办。
+     */
+    if (!showActionableError({ status: saved.status, body: saved.body, retryAfter: saved.retryAfter })) {
+      toast('回答未能保存到服务器（内容仍在页面上）')
+    }
   }
 
   // 自动命名：只在默认标题时做一次

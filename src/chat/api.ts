@@ -27,6 +27,7 @@ import { jsonError } from '../gateway/http.js'
 import { hashApiKey } from '../store/apikeys.js'
 import type { ChatStoreDO } from './ChatStoreDO.js'
 import { chatPartitionName, isChatPartitionName } from './tenant.js'
+import { MAX_CONVERSATIONS } from './types.js'
 import { runTool, toolCatalog, toolDefinitions } from './tools.js'
 
 /**
@@ -420,13 +421,42 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
       const rawId = body.value.id
       const id = typeof rawId === 'string' && isConversationId(rawId) ? rawId : newConversationId()
       const model = normalizeModel(body.value.model)
-      const result = await stub.createConversation({
-        id,
-        title: normalizeTitle(body.value.title),
-        model,
-        params: normalizeParams(body.value.params),
-        now: Date.now(),
-      })
+      /*
+       * 🔴 **容量拒绝必须翻译成可解释的 507**（2026-12-14 审查 P2）。
+       *
+       * 原来会话数超上限时后端会**静默删除最旧的会话**（只打日志）。
+       * 现在改为拒绝新建并抛 `ChatCapacityError`：
+       * 用户看到的是「请先删除一些会话」，而不是「我的历史莫名其妙少了」。
+       */
+      let result: Awaited<ReturnType<typeof stub.createConversation>>
+      try {
+        result = await stub.createConversation({
+          id,
+          title: normalizeTitle(body.value.title),
+          model,
+          params: normalizeParams(body.value.params),
+          now: Date.now(),
+        })
+      } catch (error) {
+        const name = (error as { name?: string })?.name
+        if (name === 'ChatCapacityError') {
+          const reason = (error as { reason?: string }).reason
+          if (reason === 'conversation_count') {
+            return fail(
+              507,
+              `会话数量已达上限（${MAX_CONVERSATIONS} 个）。`
+                + '请删除一些不需要的会话后再新建 —— 我们不会自动删除你的历史记录。',
+              'conversation_limit_reached',
+            )
+          }
+          return fail(
+            507,
+            '聊天存储配额已用满，无法新建会话。请删除一些不需要的会话后重试。',
+            'storage_quota_exceeded',
+          )
+        }
+        throw error
+      }
       return json({ conversation: result.conversation, created: result.created }, result.created ? 201 : 200)
     }
 
@@ -552,15 +582,43 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
           clientToken: normalizeClientToken(body.value.clientToken),
           toolCalls,
           toolResults,
-        }) as { message: unknown; created: boolean; messageCount: number } | undefined
-        const result = appended
-        if (result === undefined) {
-          // ⚠️ 两种可能：会话不存在，或已达消息数上限。
-          // 必须**区分**开 —— 前者是 404，后者是 409 且要告诉用户「该怎么办」。
+        }) as
+          | { ok: true, message: unknown, created: boolean, messageCount: number }
+          | { ok: false, reason: 'conversation_too_large' }
+          | { ok: false, reason: 'storage_quota', usedBytes: number, limitBytes: number }
+          | undefined
+        /*
+         * 🔴 **配额满时必须给用户可解释的错误**（2026-12-14 审查 P2）。
+         *
+         * 三种失败要分别说清，因为用户该做的事完全不同：
+         * - 会话不存在 → 404（可能被别的标签页删了）
+         * - 会话消息数满 → 409（新建会话即可）
+         * - 分区总存储满 → **507**（必须自己删掉一些会话，我们**不代删**）
+         *
+         * ⚠️ 用 507 Insufficient Storage：语义就是「存储配额不足」，
+         * 比 409/429 更准确；同时给 `usedBytes`/`limitBytes` 让客户端能显示进度。
+         * ⚠️ 绝不在用户不知情时删除历史 —— 审查明确禁止静默删除。
+         */
+        if (appended === undefined) {
           const exists = await stub.getConversation(id)
           if (exists === undefined) return fail(404, '会话不存在', 'not_found')
           return fail(409, '这个会话的消息数已达上限，请新建会话继续', 'conversation_full')
         }
+        if (appended.ok !== true) {
+          if (appended.reason === 'conversation_too_large') {
+            return fail(409, '这个会话的消息数已达上限，请新建会话继续', 'conversation_full')
+          }
+          const usedMb = Math.round(appended.usedBytes / 1048576)
+          const limitMb = Math.round(appended.limitBytes / 1048576)
+          return fail(
+            507,
+            `聊天存储配额已用满（${usedMb} MB / ${limitMb} MB）。`
+              + '为避免影响其它功能，新的消息暂时无法保存。'
+              + '请删除一些不再需要的会话后重试 —— 你的历史记录不会被自动删除。',
+            'storage_quota_exceeded',
+          )
+        }
+        const result = appended
         // ⚠️ 幂等命中返回 200（不是 201）：语义是「这条早就存过了」。
         return json(result, result.created ? 201 : 200)
       }

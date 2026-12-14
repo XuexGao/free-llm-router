@@ -71,6 +71,65 @@ test('🔴 SSRF：IPv6 形态的内网地址必须全部拦下', () => {
   }
 })
 
+test('🔴 SSRF：重定向必须**逐跳**重新校验（不能只校验原始 URL）', async () => {
+  /*
+   * 2026-12-14 审查 P2：`redirect: 'follow'` 会让 Worker 自动跟随到内网，
+   * 而我们只看得到「原始 URL」。必须：
+   *   1. `redirect: 'manual'`（自己跟）
+   *   2. **每一跳**都重新 `isAllowedFetchUrl`
+   *
+   * 这里用真实 `runTool` + 本地 fetch 桩驱动完整循环，断言第二跳被拦。
+   */
+  const original = globalThis.fetch
+  const calls: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : String((input as Request).url ?? input)
+    calls.push(url)
+    assert.equal(init?.redirect, 'manual', '🔴 必须用 redirect:manual 自己跟')
+    if (url === 'https://public.example/start') {
+      // 第一跳：公网 302 指向云元数据
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+      })
+    }
+    throw new Error(`不应真的请求 ${url}（第二跳应被校验拦下）`)
+  }) as typeof fetch
+  try {
+    const outcome = await runTool('http_get', JSON.stringify({ url: 'https://public.example/start', maxBytes: 1024 }), {
+      model: 'test/model',
+      allowNetwork: true,
+    })
+    assert.equal(outcome.ok, false, '🔴 跟随到内网必须失败')
+    assert.match(outcome.content, /169\.254\.169\.254|链路本地|云元数据/, '错误里要指出被拦的地址')
+    assert.deepEqual(calls, ['https://public.example/start'], '🔴 第二跳不该真的发出')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('⚠️ SSRF：相对 Location 也要按绝对地址校验', async () => {
+  const original = globalThis.fetch
+  const calls: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : String((input as Request).url ?? input)
+    calls.push(url)
+    if (url === 'https://public.example/a/b') {
+      return new Response(null, { status: 301, headers: { location: '//localhost/admin' } })
+    }
+    throw new Error(`不应请求 ${url}`)
+  }) as typeof fetch
+  try {
+    const outcome = await runTool('http_get', JSON.stringify({ url: 'https://public.example/a/b', maxBytes: 512 }), {
+      model: 'test/model',
+      allowNetwork: true,
+    })
+    assert.equal(outcome.ok, false, '协议相对跳转到 localhost 必须被拦')
+    assert.deepEqual(calls, ['https://public.example/a/b'])
+  } finally {
+    globalThis.fetch = original
+  }
+})
 test('⚠️ SSRF：公网 IPv6 与普通域名不得被误伤', () => {
   // 公网地址必须能过 —— 否则这个工具就没用了
   for (const url of [
