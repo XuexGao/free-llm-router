@@ -469,6 +469,17 @@ export function listMessages(
 }
 
 /** 读单条消息（幂等校验 / 调试用）。 */
+/** 按会话内幂等 token 读取消息；统一走 RawMessage → MessageRow 映射，避免 snake_case 泄漏。 */
+export function readMessageByToken(sql: SqlLike, conversationId: string, clientToken: string): MessageRow | undefined {
+  const row = sql.exec<RawMessage>(
+    'SELECT * FROM messages WHERE conversation_id = ? AND client_token = ?',
+    conversationId,
+    clientToken,
+  )[0]
+  return row === undefined ? undefined : mapMessage(row)
+}
+
+/** 读单条消息（幂等校验 / 调试用）。 */
 export function readMessage(sql: SqlLike, conversationId: string, messageId: string): MessageRow | undefined {
   const row = sql.exec<RawMessage>(
     'SELECT * FROM messages WHERE conversation_id = ? AND id = ?',
@@ -587,7 +598,10 @@ export function evictOldest(sql: SqlLike, limit: number): string[] {
  * 被软删除的会话仍然占着字节（见 {@link purgeSoftDeleted}）。
  */
 /**
- * 本分区消息数据的**真实 UTF-8 字节数**。
+ * 本分区消息 payload 的**真实 UTF-8 字节数**（正文、思考、工具调用与工具结果）。
+ *
+ * 会话标题属于可变元数据，不计入消息配额；这样标题不会随消息条数被重复累计，
+ * 且追加消息的预检口径与落库后的统计口径完全一致。
  *
  * ## 🔴 必须 `CAST(... AS BLOB)`（真实缺陷，2026-12-14 审查 P2）
  *
@@ -600,13 +614,12 @@ export function evictOldest(sql: SqlLike, limit: number): string[] {
 export function totalMessageBytes(sql: SqlLike): number {
   const row = sql.exec<{ n: number }>(
     `SELECT COALESCE(SUM(
-       length(CAST(messages.content AS BLOB))
-       + length(CAST(messages.reasoning AS BLOB))
-       + length(CAST(messages.tool_calls AS BLOB))
-       + length(CAST(messages.tool_results AS BLOB))
-       + length(CAST(conversations.title AS BLOB))
+       length(CAST(content AS BLOB))
+       + length(CAST(reasoning AS BLOB))
+       + length(CAST(tool_calls AS BLOB))
+       + length(CAST(tool_results AS BLOB))
      ), 0) AS n
-     FROM messages JOIN conversations ON conversations.id = messages.conversation_id`,
+     FROM messages`,
   )[0]
   return row?.n ?? 0
 }

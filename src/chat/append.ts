@@ -25,6 +25,7 @@ import {
   type SqlLike,
   appendMessage as sqlAppendMessage,
   readConversation,
+  readMessageByToken,
   totalMessageBytes,
   utf8ByteLength,
 } from './sql.js'
@@ -56,24 +57,6 @@ export function messageView(row: MessageRow): MessageView {
   }
 }
 
-/**
- * 按 `client_token` 查一条已存在的消息（幂等判定用）。
- *
- * ⚠️ 从 `ChatStoreDO` 搬到这里：幂等检查是**写入逻辑的一部分**，
- * 必须与写入在同一处，否则「测试调共享函数」时会缺这一段。
- */
-export function readMessageByToken(
-  sql: SqlLike,
-  conversationId: string,
-  clientToken: string,
-): MessageRow | undefined {
-  return sql.exec<MessageRow>(
-    `SELECT id, seq, role, content, reasoning, status, model, created_at, client_token, tool_calls, tool_results
-       FROM messages WHERE conversation_id = ? AND client_token = ?`,
-    conversationId,
-    clientToken,
-  )[0]
-}
 import { MAX_MESSAGES_PER_CONVERSATION, MAX_TENANT_MESSAGE_BYTES } from './types.js'
 
 /** 单条工具载荷（调用或结果）的字符上限（超出则截断并保留配对字段）。 */

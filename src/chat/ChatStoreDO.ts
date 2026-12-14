@@ -26,7 +26,7 @@ import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
 import { type MessageRow, migrateChat, type SqlLike } from './sql.js'
 import type { ConversationView, MessageView } from './views.js'
-import { type AppendOutcome, appendMessageWithQuota, readMessageByToken, trimToolPayload } from './append.js'
+import { type AppendOutcome, appendMessageWithQuota, trimToolPayload } from './append.js'
 import { doSqlAdapter } from './sql-adapter.js'
 // ⚠️ 用 `sql` 前缀别名导入：本类有同名的**方法**（`appendMessage` / `listMessages` …）。
 // 虽在方法体里裸名解析到的是 import（类方法必须经 `this.` 访问），
@@ -43,6 +43,7 @@ import {
   purgeConversation,
   readConversation,
   readMessage,
+  readMessageByToken,
   softDeleteConversation,
   truncateFromMessage as sqlTruncateFromMessage,
   updateConversation as sqlUpdateConversation,

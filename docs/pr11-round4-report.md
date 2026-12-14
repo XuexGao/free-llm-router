@@ -1,7 +1,8 @@
 # PR #11 第二轮质量修复报告（2026-12-14）
 
 > 分支 `quality/stability-ui-polish` ｜ 生产 Worker `free-llm-router` ｜ 域名 `https://api.xiegao.top`
-> 本轮新增 2 个提交：`5d92a78`、`bda7027a`（后者含前端宽限期修复）
+> PR #11 对应 Git HEAD：`a5706b0d39fde5bb3e7f1e26637362454f049c6f`。
+> Cloudflare Worker Version ID：`bda7027a-4ad5-4d6e-b61c-b4fe2789050f`（不是 Git commit SHA）。
 > **未合并 PR**，保持 OPEN 等你审核
 
 ---
@@ -147,8 +148,9 @@
 | 项 | 值 |
 |---|---|
 | PR | [#11](https://github.com/XuexGao/free-llm-router/pull/11)（OPEN） |
-| 本轮新增提交 | `5d92a78`（后端四项修复）、`bda7027a`（前端宽限期） |
-| 最新 PR HEAD | `bda7027a` |
+| 本轮新增提交 | `5d92a7842d1ceff1432418ee58ef9883df107c5f`（后端修复）、`a5706b0d39fde5bb3e7f1e26637362454f049c6f`（前端宽限期） |
+| 报告对应 PR HEAD | `a5706b0d39fde5bb3e7f1e26637362454f049c6f` |
+| Cloudflare Worker Version ID | `bda7027a-4ad5-4d6e-b61c-b4fe2789050f`（独立版本标识，不能据此推断 Git SHA） |
 | 修改文件 | `src/chat/{append,views}.ts`（新增）、`src/chat/{ChatStoreDO,api,sql,types}.ts`、`src/gateway/{messages,server,http}.ts`、`src/chat/tools.ts`、`src/index.ts`、`src/panel/assets/chat-app.js.txt`、6 个测试文件 |
 | CI 状态 | ⚠️ 仓库未配置 GitHub Actions（`wrangler.jsonc` 与仓库根无 workflow），**没有 CI 结果可报** |
 
@@ -161,7 +163,7 @@
 | Worker | `free-llm-router`（现有，未新建） |
 | 生产版本 ID | `bda7027a-4ad5-4d6e-b61c-b4fe2789050f` |
 | 部署时间 | 2026-12-14（UTC ~11:2x） |
-| 对应 Git 提交 | `bda7027a`（HEAD 一致） |
+| 对应 Git 提交 | 未从 Cloudflare 版本元数据独立验证；报告记录的 PR HEAD 为 `a5706b0d39fde5bb3e7f1e26637362454f049c6f`，不将其视为已证明的生产部署 SHA |
 | 部署日志 | `Uploaded free-llm-router (6.48 sec)` / `Deployed triggers (1.31 sec)` |
 | 回滚基点 | 部署前版本 `b77af780` 之前为 `b3109a2a`（均已记录） |
 

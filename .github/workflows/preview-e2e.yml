@@ -1,0 +1,78 @@
+name: Preview E2E
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [automation/cloudflare-preview-e2e]
+  workflow_dispatch:
+    inputs:
+      preview_url:
+        description: HTTPS workers.dev Preview URL (never production)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  deployments: read
+
+concurrency:
+  group: preview-e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      preview_url: ${{ steps.resolve.outputs.preview_url }}
+    steps:
+      - name: Validate branch Preview URL
+        id: resolve
+        env:
+          MANUAL_PREVIEW_URL: ${{ inputs.preview_url || '' }}
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          node -e '
+            const manual = process.env.MANUAL_PREVIEW_URL.trim();
+            const branch = process.env.HEAD_BRANCH;
+            const slug = branch.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+            const candidate = manual || ("https://" + slug + ".preview.xiegao.top");
+            const u = new URL(candidate);
+            if (u.protocol !== "https:" || !u.hostname.endsWith(".preview.xiegao.top") || u.hostname === "api.xiegao.top") {
+              throw new Error("Only HTTPS *.preview.xiegao.top Preview URLs are allowed");
+            }
+            require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "preview_url=" + u.origin + "\n");
+          '
+
+  browser-test:
+    needs: resolve-preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+          cache: npm
+      - run: npm ci
+      - name: Install isolated Playwright runtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/playwright"
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-package-lock playwright@1.58.2
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Run Preview-only browser checks
+        env:
+          PREVIEW_URL: ${{ needs.resolve-preview.outputs.preview_url }}
+          NODE_PATH: ${{ runner.temp }}/playwright/node_modules
+        run: node scripts/e2e-preview.cjs
+      - name: Upload HTML report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-e2e-report
+          path: artifacts/preview-e2e/
+          if-no-files-found: warn
+          retention-days: 14

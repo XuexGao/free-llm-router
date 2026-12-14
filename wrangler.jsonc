@@ -82,6 +82,21 @@
   "workers_dev": true,
 
   /*
+   * Preview-only hostname. The apex hostname is deliberately disabled:
+   * only branch subdomains such as
+   * automation-cloudflare-preview-e2e.preview.xiegao.top route to Previews.
+   * This avoids the account's workers.dev edge issue and never routes production.
+   */
+  "routes": [
+    {
+      "pattern": "preview.xiegao.top",
+      "custom_domain": true,
+      "previews_enabled": true,
+      "enabled": false
+    }
+  ],
+
+  /*
    * ⚠️ **`routes` 默认注释掉了 —— 这是脱敏与可部署性的取舍**（2026-10-04 实测）。
    *
    * ## 为什么注释掉
@@ -164,5 +179,26 @@
     "UPSTREAM_CHAT_BASE": "https://copilot.tencent.com",
     "UPSTREAM_BILLING_BASE": "https://www.codebuddy.cn",
     "UPSTREAM_WEB_BASE": "https://www.workbuddy.cn"
+  },
+
+  /*
+   * Workers Previews 为每个 Preview 自动创建独立的 Durable Objects namespace
+   * 与 SQLite storage。不要在这里复制生产 routes、cron triggers 或 secrets。
+   * 预览测试仅访问公开页面与健康端点，不需要供应商凭据。
+   */
+  "previews": {
+    "vars": {
+      "UPSTREAM_CHAT_BASE": "https://copilot.tencent.com",
+      "UPSTREAM_BILLING_BASE": "https://www.codebuddy.cn",
+      "UPSTREAM_WEB_BASE": "https://www.workbuddy.cn",
+      "PREVIEW_ENV": "true"
+    },
+    "durable_objects": {
+      "bindings": [
+        { "name": "ACCOUNT_POOL", "class_name": "AccountPoolDO" },
+        { "name": "TASK_RUNNER", "class_name": "TaskRunnerDO" },
+        { "name": "CHAT_STORE", "class_name": "ChatStoreDO" }
+      ]
+    }
   }
 }
