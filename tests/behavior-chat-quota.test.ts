@@ -108,6 +108,21 @@ test('🔴 totalMessageBytes 必须按 UTF-8 字节（不是 SQLite 的字符数
   )
 })
 
+test('🔴 长会话标题只属于元数据，不会随消息条数重复计入消息配额', () => {
+  const sql = freshDb()
+  const id = nextId('c')
+  insertConversation(sql, { id, title: '很长的会话标题'.repeat(200), model: '', params: '{}', now: 1000 })
+
+  // 每条消息的配额 = 正文 1 字节 + reasoning 0 + 两个空工具数组各 2 字节。
+  // 两条恰好 10 字节；第三条必须拒绝。标题长度与消息条数无关。
+  assert.equal(append(sql, id, 'x', { maxTenantBytes: 10 })?.ok, true)
+  assert.equal(totalMessageBytes(sql), 5)
+  assert.equal(append(sql, id, 'y', { maxTenantBytes: 10 })?.ok, true)
+  assert.equal(totalMessageBytes(sql), 10)
+  assert.equal(append(sql, id, 'z', { maxTenantBytes: 10 })?.ok, false)
+  assert.equal(totalMessageBytes(sql), 10)
+})
+
 test('⚠️ utf8ByteLength 与 TextEncoder 一致（中文 3 字节 / Emoji 4 字节）', () => {
   assert.equal(utf8ByteLength('abc'), 3)
   assert.equal(utf8ByteLength('汉'), 3)
@@ -220,8 +235,8 @@ test('🔴 并发追加不会突破配额（同步 SQL 读改写无 await）', a
   assert.ok(okCount >= 1, '至少应写入一条')
   /*
    * ⚠️ 不要写死「恰好 N 条」：每条消息的实际字节数不只是 content
-   *（还有 `tool_calls`/`tool_results` 的空数组 `[]`，以及 JOIN 时
-   * 每个消息行都会重复计入一次会话标题）。写死数字会在无关改动后假失败。
+   *（还有 `tool_calls`/`tool_results` 的空数组 `[]`）。会话标题是元数据，
+   * 不计入消息配额。写死数字会在无关改动后假失败。
    *
    * 真正要证明的是：**写入的条数 × 单条字节 = 实际用量，且不超上限**。
    */
@@ -318,7 +333,11 @@ test('⚠️ messageView 解析工具字段（幂等命中路径也要给数组�
   })
   assert.equal(again?.ok, true)
   assert.equal((again as { created: boolean }).created, false)
-  assert.ok(Array.isArray((again as { message: { toolCalls: unknown[] } }).message.toolCalls))
+  assert.deepEqual(
+    (again as { message: unknown }).message,
+    (r as { message: unknown }).message,
+    '🔴 幂等重试必须返回与首次写入完全一致的消息视图（包括时间与工具载荷）',
+  )
 })
 
 test('⚠️ messageView 对脏 JSON 回落空数组（不让会话打不开）', () => {
