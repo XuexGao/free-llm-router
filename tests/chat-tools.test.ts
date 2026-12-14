@@ -83,6 +83,34 @@ test('⚠️ SSRF：公网 IPv6 与普通域名不得被误伤', () => {
   }
 })
 
+test('🔴 SSRF：DNS 通配服务与保留本地域必须拦（绕过纯 IP 判定的常见手法）', () => {
+  /*
+   * 真实缺口（2026-12-14 要求 P2）：`169.254.169.254.sslip.io` 这类
+   * 把 IP 编进子域的写法，字面上**没有**内网 IP，纯 IP 判定必然放行。
+   *
+   * ⚠️ 必须诚实：这不是完整的 DNS 防护 —— Workers 的 fetch 自行解析、
+   * 我们拿不到连接目标 IP，DNS rebinding 与自建 DNS 指向内网**挡不住**
+   *（已在 `isBlockedHost` 的文件头记录平台限制）。
+   * 这里只把「公开可用、随手能拼」的通配服务抬掉。
+   */
+  for (const url of [
+    'http://169.254.169.254.sslip.io/latest/meta-data/',
+    'http://127.0.0.1.nip.io/',
+    'http://10.0.0.1.xip.io/',
+    'http://localhost.localtest.me/',
+    'http://lvh.me/',
+    'http://printer.local/',
+    'http://router.home.arpa/',
+    'http://nas.lan/',
+  ]) {
+    const verdict = isAllowedFetchUrl(url)
+    assert.equal(verdict.allowed, false, `必须拦下：${url}（${verdict.reason ?? '未给原因'}）`)
+  }
+  // ⚠️ 不能误伤正常公网域名
+  for (const url of ['https://example.com/', 'https://api.github.com/', 'https://nip.io.example.com/']) {
+    assert.equal(isAllowedFetchUrl(url).allowed, true, `不应拦下：${url}`)
+  }
+})
 test('⚠️ SSRF：非法 IPv6 字面量保守拒绝（宁挡勿放）', () => {
   // 解析不了的形态一律拒绝：放过一个未知地址可能就等于放过内网
   assert.equal(isBlockedHost('[zzzz::1]').blocked, true)

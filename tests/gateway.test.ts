@@ -2519,14 +2519,28 @@ test('🔴 peekModel 不得对 clone 的 reader 调 cancel()（会永久挂住�
   assert.ok(/scanModelField/.test(block), '应走轻量字段扫描')
 })
 
-test('⚠️ readJsonCapped 不得无条件为「量长度」编码整个 body', () => {
-  // 原写法 `new TextEncoder().encode(text).length` 把整个 body 再编码一遍
-  // 只为取长度 —— 对 1 MiB 中文正文与 JSON.parse 同量级，且发生在每个对话请求上。
-  // ⇒ 先用 UTF-16 长度做廉价判定（≤ limit/3 时不编码），超了才精确复核。
+test('🔴 readJsonCapped 必须**流式**累计字节数（不能先读完再检查）', () => {
+  /*
+   * 2026-12-14 要求（P2）：原实现 `await request.text()` 之后再判长度 ——
+   * 一个 100 MB 的 body 会**先被完整读进内存**，检查发生在内存已经爆掉之后。
+   *
+   * ⇒ 必须逐块读取 + 实时累计 `byteLength` + 超限立即 `cancel()`。
+   *
+   * ⚠️ 这条测试**取代**了旧的「cheapSafe / limit÷3」断言：那个优化是为
+   * `text()` 之后量长度服务的，现在读取本身就是流式的，不需要再编码一遍。
+   */
   const src = srcNoComments(readFileSync('src/gateway/http.ts', 'utf8'))
   const i = src.indexOf('export async function readJsonCapped')
-  const block = src.slice(i, i + 3000)
-  assert.ok(/cheapSafe/.test(block), '应有廉价判定（避免无条件全量编码）')
-  assert.ok(/Math\.floor\(limit \/ 3\)/.test(block),
-    '⚠️ 廉价判定阈值应为 limit/3（一个 UTF-16 码元最多 3 字节，偏保守是安全的）')
+  assert.ok(i > 0, '必须能找到 readJsonCapped')
+  const block = src.slice(i, i + 4000)
+  assert.ok(/readBodyCapped/.test(block), '🔴 必须走流式读取函数')
+  // 不得再出现「先把整个 body 读成字符串」的写法
+  assert.ok(!/await request\.text\(\)/.test(block), '🔴 不得再用 request.text() 整包读取')
+  assert.ok(!/await request\.json\(\)/.test(block), '🔴 不得用 request.json() 整包读取')
+
+  const fn = src.slice(src.indexOf('async function readBodyCapped'))
+  assert.ok(/getReader\(\)/.test(fn), '必须用 ReadableStream 的 reader 逐块读')
+  assert.ok(/total \+= value\.byteLength/.test(fn), '🔴 必须按**字节**累加（不是字符数）')
+  assert.ok(/total > limit/.test(fn), '必须有超限判据')
+  assert.ok(/reader\.cancel\(\)/.test(fn), '🔴 超限必须 cancel() 停止读取（否则数据继续被推入）')
 })

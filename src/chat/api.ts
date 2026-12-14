@@ -28,6 +28,18 @@ import { hashApiKey } from '../store/apikeys.js'
 import type { ChatStoreDO } from './ChatStoreDO.js'
 import { chatPartitionName, isChatPartitionName } from './tenant.js'
 import { runTool, toolCatalog, toolDefinitions } from './tools.js'
+
+/**
+ * 工具调用的速率限制：**每租户**每 2 分钟最多 40 次。
+ *
+ * 取值依据（不是拍脑袋）：
+ * - 一次正常的工具密集对话，一轮里最多 3–5 次工具调用；
+ * - 真人打字节奏下，2 分钟内连续不超过 8 轮 ⇒ 上限 24 次；
+ * - 取 40 次留出「同一会话里连续重试」的余量，同时把
+ *   「拿它当免费 HTTP 代理」的收益压到很低（40 × 256 KiB ≈ 10 MiB / 2 分钟）。
+ */
+const TOOL_RATE_LIMIT = 40
+const TOOL_RATE_WINDOW_MS = 2 * 60 * 1000
 import {
   MAX_CHAT_BODY_BYTES,
   deriveTitle,
@@ -346,11 +358,37 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
         : JSON.stringify(body.value.arguments ?? {})
 
       const model = typeof body.value.model === 'string' ? body.value.model : ''
+
+      /*
+       * 🔴 **必须限速**（真实缺口，2026-12-14 要求 P2）。
+       *
+       * 这个端点是本产品**唯一**由模型输出驱动、又能访问公网的通道
+       *（`http_get` 每次最多 256 KiB，还可跟 3 跳重定向）。原先它只校验
+       * 密钥有效性、**不计任何配额** ⇒ 一把有效子密钥就能把它当免费代理无限用。
+       *
+       * ⇒ 在 DO 侧做**按租户**的滑动窗口（每租户一份，互不影响）。
+       * ⚠️ 必须在 `runTool` **之前**判定：超限的那一次不能产生出站流量。
+       */
+      const quota = await resolved.stub.takeToolQuota(Date.now(), TOOL_RATE_LIMIT, TOOL_RATE_WINDOW_MS)
+      if (!quota.allowed) {
+        const seconds = Math.ceil(quota.retryAfterMs / 1000)
+        const response = fail(
+          429,
+          `工具调用过于频繁（每 ${Math.round(TOOL_RATE_WINDOW_MS / 60000)} 分钟最多 ${TOOL_RATE_LIMIT} 次），`
+            + `请 ${seconds} 秒后再试`,
+          'rate_limit_exceeded',
+        )
+        // ⚠️ 带上 `Retry-After`，让客户端知道该等多久（而不是盲目重试）
+        response.headers.set('retry-after', String(seconds))
+        return response
+      }
+
       const outcome = await runTool(name, rawArguments, { model, allowNetwork: true })
       return json({
         ok: outcome.ok,
         content: outcome.content,
         ...(outcome.summary === undefined ? {} : { summary: outcome.summary }),
+
       })
     }
 

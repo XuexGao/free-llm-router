@@ -133,11 +133,25 @@ test('🔴 上游等响应头必须有超时（否则请求永久挂住）', () 
   const src = stripComments(readFileSync('src/gateway/server.ts', 'utf8'))
   // 常量存在
   assert.ok(/UPSTREAM_HEADER_TIMEOUT_MS\s*=\s*\d/.test(src), '必须有独立的「等响应头」超时常量')
-  // 组合函数存在且**同时**保留客户端信号
+  /*
+   * 组合函数存在且**同时**保留客户端信号。
+   *
+   * 🔴 2026-12-14 修正：**不得**用 `AbortSignal.timeout()`。
+   * 那个定时器对整个 fetch 生命周期生效且无法取消 ⇒ 会在第 60 秒
+   * 把**正在正常输出**的 SSE 响应体一起掐断（长回答 >60s 时必现）。
+   * 必须自己建 AbortController + 显式 clear()。
+   */
   const helper = sliceFunction(src, 'function upstreamSignal')
   assert.ok(helper !== '', '必须有 upstreamSignal 组合器')
   assert.ok(/request\.signal/.test(helper), '必须保留客户端 signal（用户点停止要能立刻中断）')
-  assert.ok(/AbortSignal\.timeout/.test(helper), '必须叠加超时')
+  assert.ok(/clearTimeout\(timer\)/.test(helper), '🔴 必须能清除计时器（收到响应头后调用）')
+  assert.ok(
+    !/AbortSignal\.timeout/.test(helper),
+    '🔴 不得用 AbortSignal.timeout（它对整个 fetch 生效且无法取消，会掐断长 SSE）',
+  )
+  // 每个调用点都必须 clear（否则等于没修）
+  const clears = (src.match(/headerWait\.clear\(\)/g) ?? []).length
+  assert.ok(clears >= 4, `收到响应头后必须 clear，实际 ${clears} 处`)
   // 主路径与 provider 路径都用了它
   const uses = (src.match(/upstreamSignal\(request\)/g) ?? []).length
   assert.ok(uses >= 4, `主路径 + provider 路径（含续期重放）都应走组合信号，实际 ${uses} 处`)

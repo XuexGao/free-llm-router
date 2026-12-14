@@ -58,15 +58,22 @@ export function parseRetryAfterMs(headers: Headers | undefined): number | undefi
  *   一个莫名其妙的 500/1101，完全看不出是「body 太大」。
  *
  * ⇒ 在**读之前**用 `content-length` 拦一道（廉价、零 CPU），
- * 再在**读之后**用实际字节数兜一道（有些客户端不发/谎报 `content-length`，
+ * 再在**读的过程中**用实际字节数兜一道（有些客户端不发/谎报 `content-length`，
  * 也可能是 chunked 编码）。
  *
- * ## ⚠️ 为什么不用 `request.body` 流式计数
+ * ## 🔴 为什么必须**流式**计数（真实缺陷，2026-12-14）
  *
- * 那需要自己实现流式 JSON 解析（或先落盘到 buffer），复杂度远高于收益：
- * 免费档的请求体本来就不可能很大，`text()` + 一次字节数检查已经足够，
- * 且 `text()` 的真实内存成本被上限**提前**约束住了 —— 因为 `content-length`
- * 那道会在绝大多数情况下先生效。
+ * 原实现是 `await request.text()` 之后才看长度 —— 也就是说，
+ * **一个 100 MB 的请求体会先被完整读进内存**，然后才被判超限。
+ * 那等于「限制」只挡住了后续处理，没挡住内存分配：
+ * Worker 的 128 MB 上限会在检查之前就被打爆，表现为 1101/1102
+ * 而不是一个可读的 413。
+ *
+ * ⇒ 改成逐块读取 + 实时累计字节数，**一旦超限立刻 `cancel()` 停止读取**。
+ *   这样超限请求的内存占用被压在「上限 + 一个 chunk」以内。
+ *
+ * ⚠️ 必须按**字节**而不是字符数累计：中文一个字 3 字节，
+ *   `text.length` 会低估三分之一。
  *
  * @param limit 字节上限；`0` = 不限制（`MAX_REQUEST_BYTES=0` 的合法配置）
  * @returns 解析结果，或一个**可直接返回**的错误响应（调用方 `return result.response`）
@@ -75,6 +82,7 @@ export async function readJsonCapped(
   request: Request,
   limit: number,
 ): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
+  // ① 廉价前置：`content-length` 可信时直接拒（零 CPU、零内存）
   if (limit > 0) {
     const declared = request.headers.get('content-length')
     if (declared !== null && /^\d+$/.test(declared.trim())) {
@@ -85,41 +93,20 @@ export async function readJsonCapped(
     }
   }
 
+  // ② 流式读 + 实时累计
+  const bytes = await readBodyCapped(request, limit)
+  if (!bytes.ok) return { ok: false, response: bytes.response }
+
   let text: string
   try {
-    text = await request.text()
+    // ⚠️ 用 `stream: false` 一次性解码：分块边界可能切开一个多字节字符，
+    // 逐块 `decode(chunk, {stream:true})` 也能做，但一次性解码更简单且不会错。
+    text = new TextDecoder('utf-8').decode(bytes.value)
   } catch {
     return {
       ok: false,
-      response: jsonError(400, '无法读取请求体（连接中断或编码异常）', 'invalid_request_error'),
+      response: jsonError(400, '无法读取请求体（编码异常）', 'invalid_request_error'),
     }
-  }
-
-  // ⚠️ 用**实际字节数**复查（`content-length` 可能缺失/谎报/chunked）。
-  // `TextEncoder` 的字节数才是真正占用内存的量 —— `text.length` 是 UTF-16 码元数，
-  // 对中文会**低估**三分之一。
-  //
-  // ## 🔴 但要避免「为量一个数而编码整个 body」（CPU 优化，2026-12-07）
-  //
-  // 原写法 `new TextEncoder().encode(text).length` 会把**整个 body 再编码一遍**
-  // 只为取长度 —— 对 1 MiB 的中文正文，那是纯 CPU 浪费（与 JSON.parse 同一量级），
-  // 而它发生在**每一个**对话请求的主路径上。
-  //
-  // ⇒ 先用 `content-length`（可信时）与 UTF-16 长度做**廉价判定**：
-  //   - UTF-16 码元数 ≤ limit/3 ⇒ 字节数必然 ≤ limit（一个码元最多 3 字节），
-  //     可以**直接放行，不必编码**；
-  //   - 超过则再精确编码复核（此时说明确实接近上限，值得付这个代价）。
-  //
-  // ⚠️ 判据必须偏保守：`limit/3` 用的是「最多 3 字节/码元」的上界，
-  //   不会漏掉真正超限的请求（超限时走下面的精确计算）。
-  const utf16Length = text.length
-  const cheapSafe = limit > 0 && utf16Length <= Math.floor(limit / 3)
-  const actualBytes = cheapSafe ? utf16Length : (() => {
-    const encoded = new TextEncoder().encode(text).length
-    return encoded
-  })()
-  if (limit > 0 && !cheapSafe && actualBytes > limit) {
-    return { ok: false, response: bodyTooLarge(limit, actualBytes) }
   }
 
   if (text.trim() === '') {
@@ -134,6 +121,67 @@ export async function readJsonCapped(
       response: jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error'),
     }
   }
+}
+
+/**
+ * 流式读取请求体并**实时累计字节数**，超限立即取消。
+ *
+ * ⚠️ 三件事必须同时做到，少一件就等于没做：
+ * 1. 每块都累加 `byteLength`（按字节，不是字符）；
+ * 2. 超限时 `reader.cancel()` —— 只 `return` 不取消的话，
+ *    底层连接会继续把剩余数据推进来（Workers 上表现为资源不释放）；
+ * 3. 拼接时按**总长度**一次分配，避免 `chunks.join()` 那种隐式字符串化
+ *   （对二进制不安全，且会多一次完整拷贝）。
+ */
+async function readBodyCapped(
+  request: Request,
+  limit: number,
+): Promise<{ ok: true; value: Uint8Array } | { ok: false; response: Response }> {
+  const body = request.body
+  if (body === null) return { ok: true, value: new Uint8Array(0) }
+
+  let reader: ReadableStreamDefaultReader<Uint8Array>
+  try {
+    reader = body.getReader()
+  } catch {
+    // body 已被读过 / 不可读
+    return {
+      ok: false,
+      response: jsonError(400, '无法读取请求体（连接中断或已被消费）', 'invalid_request_error'),
+    }
+  }
+
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      total += value.byteLength
+      if (limit > 0 && total > limit) {
+        // ⚠️ 必须取消：否则剩余数据仍会被推过来，内存继续涨
+        try { await reader.cancel() } catch { /* 已被取消 */ }
+        return { ok: false, response: bodyTooLarge(limit, total) }
+      }
+      chunks.push(value)
+    }
+  } catch {
+    try { await reader.cancel() } catch { /* ignore */ }
+    return {
+      ok: false,
+      response: jsonError(400, '无法读取请求体（连接中断或编码异常）', 'invalid_request_error'),
+    }
+  }
+
+  if (chunks.length === 1) return { ok: true, value: chunks[0] ?? new Uint8Array(0) }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return { ok: true, value: merged }
 }
 
 /**

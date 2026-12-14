@@ -107,13 +107,60 @@ export const STREAM_IDLE_TIMEOUT_MS = 120_000
 export const UPSTREAM_HEADER_TIMEOUT_MS = 60_000
 
 /**
- * 给上游请求用的信号：**客户端断开** 或 **等响应头超时**，任一触发即中止。
+ * 「等响应头」的信号 + **清除钩子**。
  *
- * ⚠️ 与 `request.signal` 组合而不是替换：客户端主动停止必须能立刻中断上游
- *（那是用户点「停止」后的唯一正确行为）。
+ * ⚠️ 必须显式 `clear()`：`AbortSignal.timeout()` 是一次性定时器，
+ * 它**不会**因为 fetch 拿到了响应头就失效 —— 到点仍然会 abort，
+ * 而那个 abort 会**连响应体一起掐断**。
  */
-export function upstreamSignal(request: Request, ms: number = UPSTREAM_HEADER_TIMEOUT_MS): AbortSignal {
-  return AbortSignal.any([request.signal, AbortSignal.timeout(ms)])
+export interface HeaderTimeoutSignal {
+  /** 传给 fetch 的信号（客户端断开 或 等头超时）。 */
+  signal: AbortSignal
+  /**
+   * 收到响应头后**立刻**调用：清除等待计时器。
+   *
+   * ⚠️ 不调用会造成一个极隐蔽的缺陷：>60 秒的正常 SSE 长回答
+   * 会在第 60 秒被自己的超时信号切断（见下方说明）。
+   */
+  clear(): void
+}
+
+/**
+ * 给上游请求用的信号：**客户端断开** 或 **等响应头超时**。
+ *
+ * ## 🔴 为什么不能用 `AbortSignal.timeout(ms)`
+ *
+ * 2026-12-14 复审发现（上一轮引入的真实缺陷）：
+ *
+ * `fetch(url, { signal: AbortSignal.any([request.signal, AbortSignal.timeout(60_000)]) })`
+ * 里的超时定时器**从发起请求开始计时，且永远不会被取消**。它对
+ * **整个 fetch 生命周期**生效 —— 包括**读完响应头之后的响应体**。
+ *
+ * 后果：一个正常输出、但总时长超过 60 秒的 SSE 回答，会在第 60 秒
+ * 被我们自己的信号 abort 掉。用户看到的是「回答说到一半突然停了」，
+ * 而且我们会把这次中断当成上游故障去记账/换号。
+ *
+ * ⚠️ 这不是理论风险：推理型模型 + 长回答很容易超过 60 秒
+ *（`STREAM_IDLE_TIMEOUT_MS` 之所以设成 120s 正是因为这个）。
+ *
+ * ⇒ 正确做法：自己建 `AbortController`，**收到响应头就 `clearTimeout`**。
+ *   之后只剩「客户端主动断开」还能中止流 —— 那正是我们想要的语义。
+ *   响应体传输期间的空闲超时由 `readWithIdleTimeout` 单独负责。
+ *
+ * ⚠️ 与 `request.signal` 组合而不是替换：客户端点「停止」必须能立刻
+ *   中断上游，否则那个连接会一直占着并发槽。
+ */
+export function upstreamSignal(request: Request, ms: number = UPSTREAM_HEADER_TIMEOUT_MS): HeaderTimeoutSignal {
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('upstream header timeout', 'TimeoutError'))
+  }, ms)
+  return {
+    signal: AbortSignal.any([request.signal, controller.signal]),
+    clear() {
+      clearTimeout(timer)
+    },
+  }
 }
 
 /**
@@ -867,6 +914,12 @@ export async function handleChatCompletions(
     const conversationRequestId = crypto.randomUUID().replaceAll('-', '')
 
     let upstream: Response
+    /*
+     * ⚠️ 必须在 fetch **之前**建：它同时提供 signal 与「收到头后清除计时器」。
+     * 不在这里声明（例如内联 `upstreamSignal(request)`）就**没机会 clear**，
+     * 于是定时器会在 60 秒后掐断一个正在正常输出的流。
+     */
+    const headerWait = upstreamSignal(request)
     try {
       upstream = await fetch(`${bases.chat}/v2/chat/completions`, {
         method: 'POST',
@@ -882,17 +935,37 @@ export async function handleChatCompletions(
         body: prepared,
         // ⚠️ 等响应头也要有上限（见 UPSTREAM_HEADER_TIMEOUT_MS）：
         // 只绑 request.signal 时，上游「接了连接却不回头」会让这个 await 永久挂着。
-        signal: upstreamSignal(request),
+        signal: headerWait.signal,
       })
+      /*
+       * 🔴 **拿到响应头就必须立刻清掉等待计时器**（真实缺陷，2026-12-14）。
+       *
+       * `upstreamSignal` 里的定时器对**整个 fetch 生命周期**生效 ——
+       * 不在收到响应头后清掉，它会在第 60 秒把**正在正常输出**的
+       * SSE 响应体一起掐断（长回答 >60s 时必现）。
+       */
+      headerWait.clear()
     } catch (error) {
+      // 失败路径也要清：否则定时器会在这个请求结束后仍然持有 controller
+      headerWait.clear()
       const message = error instanceof Error ? error.message : String(error)
       /*
        * ⚠️ 客户端主动断开 ≠ 上游失败：前者不该记账、也不该换号
        * （客户端都走了，再打下一个号纯属浪费配额）。
        */
       if (request.signal.aborted) {
-        lastError = { status: 499, message: '请求已被客户端取消（连接已断开）', kind: 'network' }
-        continue
+        /*
+         * 🔴 **客户端取消必须立刻结束，不能 `continue`**（真实缺陷，2026-12-14）。
+         *
+         * `continue` 会回到循环顶部**再选下一个候选账号**并再发一次上游请求 ——
+         * 而客户端早就断开了，那个请求的响应没人接收，纯属浪费配额与并发槽。
+         *
+         * ⚠️ 症状：用户点一次「停止」，后台却继续按候选数量打 N 个上游请求；
+         * 池子里还会逐个 `applyFailure`，把健康账号一个个弄成冷却。
+         */
+        return {
+          response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request'),
+        }
       }
       /*
        * 等响应头超时 ⇒ **值得换号**：多半是这个账号背后的上游节点半死。
@@ -1412,9 +1485,16 @@ async function handleProviderChat(input: {
      */
     let refreshFailure = ''
     let upstream: Response
+    /*
+     * ⚠️ 见 buddy 主路径的同名说明：**必须先声明**，才能在拿到响应头后 clear。
+     * 内联 `upstreamSignal(request)` 会让 60s 定时器无法取消 ⇒ 长回答被腰斩。
+     */
+    let headerWait = upstreamSignal(request)
     try {
-      upstream = await provider.chat(credential, { model, body, signal: upstreamSignal(request) })
+      upstream = await provider.chat(credential, { model, body, signal: headerWait.signal })
+      headerWait.clear()
     } catch (error) {
+      headerWait.clear()
       const message = error instanceof Error ? error.message : String(error)
 
       // ⚠️ **续期也要在 catch 分支里做**（实测踩到的架构不一致）。
@@ -1435,7 +1515,9 @@ async function handleProviderChat(input: {
           await pool.putCredential(picked.uid, fresh, Date.now())
           refreshedDuringRetry = true
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
-          const retry = await provider.chat(fresh, { model, body, signal: upstreamSignal(request) })
+          headerWait = upstreamSignal(request)
+          const retry = await provider.chat(fresh, { model, body, signal: headerWait.signal })
+          headerWait.clear()
           if (retry.ok && retry.body !== null) {
             const startedAt2 = Date.now()
             return {
@@ -1517,8 +1599,10 @@ async function handleProviderChat(input: {
       // （客户端都走了还在打 3 个号），而且记账也会冤枉健康账号。
       const clientGone = request.signal.aborted
       if (clientGone) {
-        lastError = { status: 499, message: '请求已被客户端取消（连接已断开）' }
-        continue
+        // 🔴 同上：取消 = 整轮结束，不再试任何候选（见 buddy 路径的详细说明）。
+        return {
+          response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request'),
+        }
       }
 
       // 分类：优先用 `ProviderError.httpStatus`（它已经带上了上游状态码），
@@ -1595,7 +1679,9 @@ async function handleProviderChat(input: {
             refreshedDuringRetry = true
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
-          const retry = await provider.chat(fresh, { model, body, signal: upstreamSignal(request) })
+          headerWait = upstreamSignal(request)
+          const retry = await provider.chat(fresh, { model, body, signal: headerWait.signal })
+          headerWait.clear()
           if (retry.ok && retry.body !== null) {
             const startedAt2 = Date.now()
             return {

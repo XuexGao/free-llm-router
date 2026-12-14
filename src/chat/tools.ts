@@ -75,10 +75,21 @@ const MAX_REDIRECTS = 3
  * | 点结尾 | `localhost.` | DNS 允许末尾点，等价于 `localhost` |
  * | 大小写/尾点混合 | `LOCALHOST.` | 归一化后判 |
  *
- * ⚠️ **不做 DNS 解析再判 IP**：Worker 的 `fetch` 会自己解析，而 DNS 可能
- * 返回公网地址却在连接时改指内网（DNS rebinding）。这里采用**保守策略**：
- * 只允许「字面量是公网 IP」或「已知公网域名」的请求，其余一律拒绝并说明原因。
- * 代价是某些合法内网用途不可用 —— 对这个产品而言那是正确的取舍。
+ * ## ⚠️ 平台限制：**DNS 层无法在本运行时验证**（必须如实声明）
+ *
+ * Workers 的 `fetch` **自行解析 DNS**，我们拿不到「这次连接实际连到了哪个 IP」：
+ * - 无法在解析后再判私有网段（没有 `dns.lookup` 这类 API 可用于预解析 + 固定 IP）；
+ * - 无法防御 **DNS rebinding**（解析时返回公网、连接时改指内网）；
+ * - 因此「任意域名解析到 127.0.0.1 / 10.x」这类攻击，**本实现挡不住**。
+ *
+ * ⇒ 本函数只做**字面量**层面的判定（IP 形态 + 已知内部域名 + 常见
+ *   DNS 通配服务），并对**无法验证的部分如实记录**，不声称已完全解决。
+ *
+ * 已额外拦截的「解析到内网」常见载体（它们本身就是 DNS 通配服务，
+ * 攻击者常用 `169.254.169.254.sslip.io` 这种写法绕过纯 IP 判定）：
+ * `nip.io` / `sslip.io` / `xip.io` / `localtest.me` / `lvh.me` / `vcap.me` / `traefik.me`。
+ *
+ * ⚠️ 代价：合法内网用途不可用 —— 对这个产品而言那是正确的取舍。
  */
 export function isBlockedHost(rawHost: string): { blocked: boolean; reason?: string } {
   // 归一化：URL 已做过大小写归一，这里只去末尾点与方括号
@@ -91,6 +102,31 @@ export function isBlockedHost(rawHost: string): { blocked: boolean; reason?: str
   }
   if (host === 'metadata' || host === 'metadata.google.internal' || host.endsWith('.internal')) {
     return { blocked: true, reason: '禁止访问云元数据 / 内部域名' }
+  }
+  /*
+   * 保留域名（RFC 6761/8375）：这些名字**按规范不该出现在公网 DNS**，
+   * 但一旦客户端配了本地解析器就会指向内网或本机。
+   */
+  if (host === 'local' || host.endsWith('.local')
+    || host === 'home.arpa' || host.endsWith('.home.arpa')
+    || host.endsWith('.lan') || host.endsWith('.intranet')) {
+    return { blocked: true, reason: '禁止访问保留的本地域名' }
+  }
+  /*
+   * 🔴 **DNS 通配服务**：把 IP 直接编进子域（`169.254.169.254.sslip.io`
+   * 会解析到 169.254.169.254）。这是绕过「纯 IP 字面量判定」最常见的写法。
+   *
+   * ⚠️ 这不是穷举 —— 攻击者可以自建 DNS 指向内网，而 Workers 无法在
+   * 连接前验证解析结果（见文件头的平台限制说明）。这里只覆盖
+   * 「公开可用、随手能拼」的那几个，抬高门槛但不假装已经解决。
+   */
+  const DNS_WILDCARD_SUFFIXES = [
+    'nip.io', 'sslip.io', 'xip.io', 'localtest.me', 'lvh.me', 'vcap.me', 'traefik.me',
+  ] as const
+  for (const suffix of DNS_WILDCARD_SUFFIXES) {
+    if (host === suffix || host.endsWith(`.${suffix}`)) {
+      return { blocked: true, reason: `禁止访问 DNS 通配服务（${suffix} 可解析到内网）` }
+    }
   }
 
   // ── 十进制 / 十六进制 / 八进制形式的主机名 ──

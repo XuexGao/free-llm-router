@@ -32,7 +32,10 @@ import { doSqlAdapter } from './sql-adapter.js'
 import {
   appendMessage as sqlAppendMessage,
   countLiveConversations,
+  evictByBytes,
   evictOldest,
+  purgeSoftDeleted,
+  takeToolQuotaRow,
   insertConversation,
   listConversations as sqlListConversations,
   listMessages as sqlListMessages,
@@ -43,7 +46,12 @@ import {
   truncateFromMessage as sqlTruncateFromMessage,
   updateConversation as sqlUpdateConversation,
 } from './sql.js'
-import { MAX_CONVERSATIONS, MAX_MESSAGES_PER_CONVERSATION } from './types.js'
+import {
+  MAX_CONVERSATIONS,
+  MAX_MESSAGES_PER_CONVERSATION,
+  MAX_TENANT_MESSAGE_BYTES,
+  SOFT_DELETE_RETENTION_MS,
+} from './types.js'
 
 /** 一次会话创建请求。 */
 export interface CreateConversationInput {
@@ -244,6 +252,33 @@ export class ChatStoreDO extends DurableObject<Env> {
     return { conversations: countLiveConversations(this.sql) }
   }
 
+  /**
+   * 工具调用的**速率限制**（每分区滑动窗口）。
+   *
+   * ## 🔴 为什么必须用同步 SQLite 读改写（真实缺陷，2026-12-14 线上实测）
+   *
+   * 前两版都不работа：
+   * 1. **类字段**（`this.toolWindow`）：Cloudflare 会驱逐空闲 DO 实例，
+   *    字段随实例消失 —— 线上连续 46 次调用**一次 429 都没有**，
+   *    限制形同虚设。
+   * 2. **`storage.get` + `storage.put`**：中间有 `await` 会让出执行权，
+   *    并发请求可能读到同一个旧值 ⇒ 都放行 ⇒ 少算。
+   *
+   * ⇒ 用 SQLite：`exec` 同步、DO 单线程、两条语句间无 `await`
+   *   ⇒ 读改写在事件循环层面不可能被打断。
+   *
+   * ⚠️ 「看起来有限制、实际没有」比没有限制**更糟** —— 它会让审查者
+   *   以为这条唯一的出站通道已经被约束住了。
+   */
+
+  async takeToolQuota(
+    now: number,
+    limit: number,
+    windowMs: number,
+  ): Promise<{ allowed: true } | { allowed: false, retryAfterMs: number }> {
+    return takeToolQuotaRow(this.sql, now, limit, windowMs)
+  }
+
   // ─────────────────────────── 会话 ───────────────────────────
 
   /**
@@ -266,6 +301,30 @@ export class ChatStoreDO extends DurableObject<Env> {
     if (evicted.length > 0) {
       // ⚠️ 不静默：淘汰是**有损**操作，日志是唯一的事后线索。
       console.warn(`[chat] 会话数超上限（${MAX_CONVERSATIONS}），已淘汰最旧的 ${evicted.length} 个：${evicted.join(', ')}`)
+    }
+    /*
+     * ⚠️ **总字节上限**必须在条数上限之后再判一次：条数没超、但内容很大
+     *（长对话 + 工具输出）时，只有这一道能拦住存储膨胀。
+     * 见 `MAX_TENANT_MESSAGE_BYTES` 的说明。
+     */
+    const evictedByBytes = created ? evictByBytes(this.sql, MAX_TENANT_MESSAGE_BYTES) : []
+    if (evictedByBytes.length > 0) {
+      console.warn(
+        `[chat] 分区总字节超上限（${MAX_TENANT_MESSAGE_BYTES}），已淘汰最旧的 `
+          + `${evictedByBytes.length} 个会话：${evictedByBytes.join(', ')}`,
+      )
+    }
+    /*
+     * 🔴 **顺带回收过期软删除**（2026-12-14 要求 P2）：`deleteConversation`
+     * 只写 `deleted_at`，而 `purgeConversation` 原先只在「会话数超上限」时
+     * 被调用 —— 那个候选集是 `deleted_at = 0`。于是用户「删掉」的会话
+     * **永远不会被回收**：列表里看不见，字节却一直占着。
+     */
+    if (created) {
+      const purged = purgeSoftDeleted(this.sql, input.now, SOFT_DELETE_RETENTION_MS)
+      if (purged.length > 0) {
+        console.log(`[chat] 已回收超保留期的软删除会话 ${purged.length} 个`)
+      }
     }
     const existing = readConversation(this.sql, input.id)
     if (existing === undefined) {
