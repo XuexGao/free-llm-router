@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   resolve-preview:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     outputs:
       preview_url: ${{ steps.resolve.outputs.preview_url }}
