@@ -23,8 +23,18 @@ function escapeHtml(value) {
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     page.on('pageerror', error => pageErrors.push(error.message));
-    const health = await page.request.get(new URL('/healthz', base).toString());
-    assert(health.status() === 200, '/healthz returned HTTP ' + health.status());
+    let health;
+    let lastHealthError = '';
+    const readyDeadline = Date.now() + 5 * 60 * 1000;
+    while (Date.now() < readyDeadline) {
+      try {
+        health = await page.request.get(new URL('/healthz', base).toString(), { timeout: 10000 });
+        if (health.status() === 200) break;
+        lastHealthError = 'HTTP ' + health.status();
+      } catch (error) { lastHealthError = error.message; }
+      await new Promise(resolve => setTimeout(resolve, 10000));
+    }
+    assert(health && health.status() === 200, 'Preview did not become ready: ' + lastHealthError);
     const healthJson = await health.json();
     assert(healthJson && healthJson.ok === true, '/healthz did not return { ok: true }.');
     results.push({ name: 'Preview health endpoint', detail: 'GET /healthz returned 200 and { ok: true }' });
