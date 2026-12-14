@@ -1,7 +1,8 @@
 # PR #11 第二轮质量修复报告（2026-12-14）
 
 > 分支 `quality/stability-ui-polish` ｜ 生产 Worker `free-llm-router` ｜ 域名 `https://api.xiegao.top`
-> 本轮新增 2 个提交：`5d92a78`、`bda7027a`（后者含前端宽限期修复）
+> PR #11 对应 Git HEAD：`a5706b0d39fde5bb3e7f1e26637362454f049c6f`。
+> Cloudflare Worker Version ID：`bda7027a-4ad5-4d6e-b61c-b4fe2789050f`（不是 Git commit SHA）。
 > **未合并 PR**，保持 OPEN 等你审核
 
 ---
@@ -161,7 +162,7 @@
 | Worker | `free-llm-router`（现有，未新建） |
 | 生产版本 ID | `bda7027a-4ad5-4d6e-b61c-b4fe2789050f` |
 | 部署时间 | 2026-12-14（UTC ~11:2x） |
-| 对应 Git 提交 | `bda7027a`（HEAD 一致） |
+| 对应 Git 提交 | 未从 Cloudflare 版本元数据独立验证；报告记录的 PR HEAD 为 `a5706b0d39fde5bb3e7f1e26637362454f049c6f`，不将其视为已证明的生产部署 SHA |
 | 部署日志 | `Uploaded free-llm-router (6.48 sec)` / `Deployed triggers (1.31 sec)` |
 | 回滚基点 | 部署前版本 `b77af780` 之前为 `b3109a2a`（均已记录） |
 
