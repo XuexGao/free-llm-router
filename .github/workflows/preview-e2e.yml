@@ -29,12 +29,12 @@ jobs:
       - name: Validate branch Preview URL
         id: resolve
         env:
-          PREVIEW_URL: ${{ inputs.preview_url || 'https://automation-cloudflare-preview-e2e-free-llm-router.xiegao.workers.dev' }}
+          PREVIEW_URL: ${{ inputs.preview_url || 'https://automation-cloudflare-preview-e2e.preview.xiegao.top' }}
         run: |
           node -e '
             const u = new URL(process.env.PREVIEW_URL);
-            if (u.protocol !== "https:" || !u.hostname.endsWith(".workers.dev") || u.hostname === "api.xiegao.top") {
-              throw new Error("Only HTTPS workers.dev Preview URLs are allowed");
+            if (u.protocol !== "https:" || !u.hostname.endsWith(".preview.xiegao.top") || u.hostname === "api.xiegao.top") {
+              throw new Error("Only HTTPS *.preview.xiegao.top Preview URLs are allowed");
             }
             require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "preview_url=" + u.origin + "\n");
           '
