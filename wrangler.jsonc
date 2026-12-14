@@ -82,6 +82,21 @@
   "workers_dev": true,
 
   /*
+   * Preview-only hostname. The apex hostname is deliberately disabled:
+   * only branch subdomains such as
+   * automation-cloudflare-preview-e2e.preview.xiegao.top route to Previews.
+   * This avoids the account's workers.dev edge issue and never routes production.
+   */
+  "routes": [
+    {
+      "pattern": "preview.xiegao.top",
+      "custom_domain": true,
+      "previews_enabled": true,
+      "enabled": false
+    }
+  ],
+
+  /*
    * ⚠️ **`routes` 默认注释掉了 —— 这是脱敏与可部署性的取舍**（2026-10-04 实测）。
    *
    * ## 为什么注释掉
