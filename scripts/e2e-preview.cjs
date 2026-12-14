@@ -15,7 +15,7 @@ function escapeHtml(value) {
 (async () => {
   const parsed = new URL(base);
   assert(parsed.protocol === 'https:', 'Preview must use HTTPS.');
-  assert(parsed.hostname.endsWith('.workers.dev'), 'Refusing to test anything outside a Cloudflare workers.dev Preview.');
+  assert(parsed.hostname.endsWith('.preview.xiegao.top'), 'Refusing to test anything outside the dedicated Preview custom domain.');
   assert(parsed.hostname !== 'api.xiegao.top', 'Production host is forbidden.');
   const results = [];
   const pageErrors = [];
