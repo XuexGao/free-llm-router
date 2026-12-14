@@ -30,7 +30,9 @@ function escapeHtml(value) {
       try {
         health = await page.request.get(new URL('/healthz', base).toString(), { timeout: 10000 });
         if (health.status() === 200) break;
-        lastHealthError = 'HTTP ' + health.status();
+        const body = (await health.text()).slice(0, 1200);
+        lastHealthError = 'HTTP ' + health.status() + ': ' + body;
+        if (health.status() >= 500) break;
       } catch (error) { lastHealthError = error.message; }
       await new Promise(resolve => setTimeout(resolve, 10000));
     }
@@ -41,7 +43,7 @@ function escapeHtml(value) {
     const panel = await page.request.get(new URL('/panel/', base).toString());
     assert(panel.status() === 200, '/panel/ returned HTTP ' + panel.status());
     results.push({ name: 'Management panel route', detail: 'GET /panel/ returned 200' });
-    const response = await page.goto(new URL('/chat/', base).toString(), { waitUntil: 'networkidle', timeout: 45000 });
+    const response = await page.goto(new URL('/chat/', base).toString(), { waitUntil: 'domcontentloaded', timeout: 30000 });
     assert(response && response.status() === 200, '/chat/ did not return HTTP 200');
     assert((await page.title()).includes('free-llm-router'), 'Chat page title is unexpected.');
     await page.locator('#gate').waitFor({ state: 'visible', timeout: 15000 });
@@ -55,7 +57,7 @@ function escapeHtml(value) {
     await page.screenshot({ path: path.join(outDir, 'chat-desktop.png'), fullPage: true });
     results.push({ name: 'Chat onboarding interaction', detail: 'Key field accepts input and remains password-masked.' });
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.reload({ waitUntil: 'networkidle', timeout: 45000 });
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.locator('#gate').waitFor({ state: 'visible', timeout: 15000 });
     const dimensions = await page.evaluate(() => ({
       viewport: document.documentElement.clientWidth,
