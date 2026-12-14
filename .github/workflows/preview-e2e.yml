@@ -1,0 +1,102 @@
+name: Preview E2E
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      preview_url:
+        description: HTTPS workers.dev Preview URL (never production)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  deployments: read
+
+concurrency:
+  group: preview-e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      preview_url: ${{ steps.resolve.outputs.preview_url }}
+    steps:
+      - uses: actions/github-script@v7
+        id: resolve
+        env:
+          MANUAL_PREVIEW_URL: ${{ inputs.preview_url || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        with:
+          script: |
+            const manual = process.env.MANUAL_PREVIEW_URL.trim();
+            const valid = (value) => {
+              try {
+                const u = new URL(value);
+                return u.protocol === 'https:' && u.hostname.endsWith('.workers.dev') &&
+                  u.hostname !== 'api.xiegao.top';
+              } catch { return false; }
+            };
+            if (manual) {
+              if (!valid(manual)) throw new Error('Preview URL must be HTTPS on *.workers.dev; production/custom domains are forbidden.');
+              core.setOutput('preview_url', manual.replace(/\/$/, ''));
+              return;
+            }
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const sha = process.env.HEAD_SHA;
+            const deadline = Date.now() + 10 * 60 * 1000;
+            while (Date.now() < deadline) {
+              const deployments = await github.paginate(github.rest.repos.listDeployments, {
+                owner, repo, ref: sha, per_page: 100
+              });
+              for (const deployment of deployments) {
+                const statuses = await github.paginate(github.rest.repos.listDeploymentStatuses, {
+                  owner, repo, deployment_id: deployment.id, per_page: 20
+                });
+                for (const status of statuses) {
+                  const candidate = status.environment_url || deployment.payload?.web_url || '';
+                  if (status.state === 'success' && valid(candidate)) {
+                    core.setOutput('preview_url', candidate.replace(/\/$/, ''));
+                    core.info('Using workers.dev Preview deployment ' + deployment.id);
+                    return;
+                  }
+                }
+              }
+              await new Promise(resolve => setTimeout(resolve, 15000));
+            }
+            throw new Error('No successful Cloudflare workers.dev Preview deployment found within 10 minutes. Verify Workers Builds Preview is enabled, or rerun with workflow_dispatch and the Preview URL.');
+
+  browser-test:
+    needs: resolve-preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+          cache: npm
+      - run: npm ci
+      - name: Install isolated Playwright runtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/playwright"
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-package-lock playwright@1.58.2
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Run Preview-only browser checks
+        env:
+          PREVIEW_URL: ${{ needs.resolve-preview.outputs.preview_url }}
+          NODE_PATH: ${{ runner.temp }}/playwright/node_modules
+        run: node scripts/e2e-preview.cjs
+      - name: Upload HTML report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-e2e-report
+          path: artifacts/preview-e2e/
+          if-no-files-found: warn
+          retention-days: 14
