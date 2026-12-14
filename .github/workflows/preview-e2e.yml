@@ -1,6 +1,9 @@
 name: Preview E2E
 
 on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [automation/cloudflare-preview-e2e]
   workflow_dispatch:
@@ -29,10 +32,15 @@ jobs:
       - name: Validate branch Preview URL
         id: resolve
         env:
-          PREVIEW_URL: ${{ inputs.preview_url || 'https://automation-cloudflare-preview-e2e.preview.xiegao.top' }}
+          MANUAL_PREVIEW_URL: ${{ inputs.preview_url || '' }}
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           node -e '
-            const u = new URL(process.env.PREVIEW_URL);
+            const manual = process.env.MANUAL_PREVIEW_URL.trim();
+            const branch = process.env.HEAD_BRANCH;
+            const slug = branch.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+            const candidate = manual || ("https://" + slug + ".preview.xiegao.top");
+            const u = new URL(candidate);
             if (u.protocol !== "https:" || !u.hostname.endsWith(".preview.xiegao.top") || u.hostname === "api.xiegao.top") {
               throw new Error("Only HTTPS *.preview.xiegao.top Preview URLs are allowed");
             }
