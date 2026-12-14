@@ -39,6 +39,142 @@ const OFFLINE = { model: 'test/model', allowNetwork: false }
 
 // ─────────────────────────── 工具表 ───────────────────────────
 
+/**
+ * 🔴 **SSRF：IPv6 语法写内网必须被挡**（安全缺陷，2026-12-13）。
+ *
+ * 原实现只认「尾部点分 IPv4」的正则，而 WHATWG `URL` 会把
+ * `http://[::ffff:169.254.169.254]/` 归一成 **`[::ffff:a9fe:a9fe]`**（点分转十六进制）
+ * ⇒ 正则不匹配 ⇒ **放行**。同一路径覆盖 IPv4-mapped / NAT64 / 6to4 ——
+ * 全是「用 IPv6 语法写内网 IPv4」的绕过形态。
+ *
+ * ⚠️ 必须**走 `isAllowedFetchUrl`（含 URL 归一化）**，不能只测 `isBlockedHost`
+ * 的字符串形态 —— 旧测试正是只测了点分字符串，因此漏掉了真实绕过路径。
+ */
+test('🔴 SSRF：IPv6 形态的内网地址必须全部拦下', () => {
+  const blocked = [
+    'http://[::ffff:169.254.169.254]/latest/meta-data/', // 云元数据（最危险）
+    'http://[::ffff:127.0.0.1]/',                        // 环回
+    'http://[::ffff:10.0.0.1]/',                         // 私有 10/8
+    'http://[::ffff:192.168.1.1]/',                      // 私有 192.168/16
+    'http://[64:ff9b::a9fe:a9fe]/',                      // NAT64 包装的 169.254.169.254
+    'http://[2002:a9fe:a9fe::]/',                        // 6to4 包装的 169.254.169.254
+    'http://[::1]/',                                     // IPv6 环回
+    'http://[::]/',                                      // 未指定
+    'http://[fd00::1]/',                                 // 唯一本地
+    'http://[fe80::1]/',                                 // 链路本地
+    'http://[ff02::1]/',                                 // 组播
+    'http://[2001:db8::1]/',                             // 文档保留
+  ]
+  for (const url of blocked) {
+    const verdict = isAllowedFetchUrl(url)
+    assert.equal(verdict.allowed, false, `必须拦下：${url}（${verdict.reason ?? '未给原因'}）`)
+  }
+})
+
+test('🔴 SSRF：重定向必须**逐跳**重新校验（不能只校验原始 URL）', async () => {
+  /*
+   * 2026-12-14 审查 P2：`redirect: 'follow'` 会让 Worker 自动跟随到内网，
+   * 而我们只看得到「原始 URL」。必须：
+   *   1. `redirect: 'manual'`（自己跟）
+   *   2. **每一跳**都重新 `isAllowedFetchUrl`
+   *
+   * 这里用真实 `runTool` + 本地 fetch 桩驱动完整循环，断言第二跳被拦。
+   */
+  const original = globalThis.fetch
+  const calls: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : String((input as Request).url ?? input)
+    calls.push(url)
+    assert.equal(init?.redirect, 'manual', '🔴 必须用 redirect:manual 自己跟')
+    if (url === 'https://public.example/start') {
+      // 第一跳：公网 302 指向云元数据
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+      })
+    }
+    throw new Error(`不应真的请求 ${url}（第二跳应被校验拦下）`)
+  }) as typeof fetch
+  try {
+    const outcome = await runTool('http_get', JSON.stringify({ url: 'https://public.example/start', maxBytes: 1024 }), {
+      model: 'test/model',
+      allowNetwork: true,
+    })
+    assert.equal(outcome.ok, false, '🔴 跟随到内网必须失败')
+    assert.match(outcome.content, /169\.254\.169\.254|链路本地|云元数据/, '错误里要指出被拦的地址')
+    assert.deepEqual(calls, ['https://public.example/start'], '🔴 第二跳不该真的发出')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('⚠️ SSRF：相对 Location 也要按绝对地址校验', async () => {
+  const original = globalThis.fetch
+  const calls: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : String((input as Request).url ?? input)
+    calls.push(url)
+    if (url === 'https://public.example/a/b') {
+      return new Response(null, { status: 301, headers: { location: '//localhost/admin' } })
+    }
+    throw new Error(`不应请求 ${url}`)
+  }) as typeof fetch
+  try {
+    const outcome = await runTool('http_get', JSON.stringify({ url: 'https://public.example/a/b', maxBytes: 512 }), {
+      model: 'test/model',
+      allowNetwork: true,
+    })
+    assert.equal(outcome.ok, false, '协议相对跳转到 localhost 必须被拦')
+    assert.deepEqual(calls, ['https://public.example/a/b'])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+test('⚠️ SSRF：公网 IPv6 与普通域名不得被误伤', () => {
+  // 公网地址必须能过 —— 否则这个工具就没用了
+  for (const url of [
+    'http://[2606:4700:4700::1111]/',      // Cloudflare DNS（公网）
+    'https://example.com/',
+    'http://93.184.216.34/',
+  ]) {
+    const verdict = isAllowedFetchUrl(url)
+    assert.equal(verdict.allowed, true, `不应拦下：${url}（${verdict.reason ?? ''}）`)
+  }
+})
+
+test('🔴 SSRF：DNS 通配服务与保留本地域必须拦（绕过纯 IP 判定的常见手法）', () => {
+  /*
+   * 真实缺口（2026-12-14 要求 P2）：`169.254.169.254.sslip.io` 这类
+   * 把 IP 编进子域的写法，字面上**没有**内网 IP，纯 IP 判定必然放行。
+   *
+   * ⚠️ 必须诚实：这不是完整的 DNS 防护 —— Workers 的 fetch 自行解析、
+   * 我们拿不到连接目标 IP，DNS rebinding 与自建 DNS 指向内网**挡不住**
+   *（已在 `isBlockedHost` 的文件头记录平台限制）。
+   * 这里只把「公开可用、随手能拼」的通配服务抬掉。
+   */
+  for (const url of [
+    'http://169.254.169.254.sslip.io/latest/meta-data/',
+    'http://127.0.0.1.nip.io/',
+    'http://10.0.0.1.xip.io/',
+    'http://localhost.localtest.me/',
+    'http://lvh.me/',
+    'http://printer.local/',
+    'http://router.home.arpa/',
+    'http://nas.lan/',
+  ]) {
+    const verdict = isAllowedFetchUrl(url)
+    assert.equal(verdict.allowed, false, `必须拦下：${url}（${verdict.reason ?? '未给原因'}）`)
+  }
+  // ⚠️ 不能误伤正常公网域名
+  for (const url of ['https://example.com/', 'https://api.github.com/', 'https://nip.io.example.com/']) {
+    assert.equal(isAllowedFetchUrl(url).allowed, true, `不应拦下：${url}`)
+  }
+})
+test('⚠️ SSRF：非法 IPv6 字面量保守拒绝（宁挡勿放）', () => {
+  // 解析不了的形态一律拒绝：放过一个未知地址可能就等于放过内网
+  assert.equal(isBlockedHost('[zzzz::1]').blocked, true)
+  assert.equal(isBlockedHost('[::1::2]').blocked, true)
+})
 test('工具表非空且名字唯一', () => {
   const names = toolNames()
   assert.ok(names.length >= 6, `工具太少（${names.length}），至少要有时间/计算/统计/抓取/哈希/随机`)

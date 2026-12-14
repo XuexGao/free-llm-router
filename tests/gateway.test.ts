@@ -1085,11 +1085,28 @@ test('🔴 帧翻译不得退化成二次方（该路径实测已休眠，但不
     for (let i = 0; i < n; i += 1) t.translate(legacy)
     return performance.now() - start
   }
-  run(2000) // 预热
-  const t1 = run(10_000)
-  const t2 = run(20_000)
-  const ratio = t2 / Math.max(t1, 0.01)
-  assert.ok(ratio < 4, `⚠️ 2 万帧/1 万帧 耗时比 ${ratio.toFixed(2)} —— 疑似退化成二次方`)
+  /*
+   * ⚠️ **取 3 次最小值**，不要用单次测量（2026-12-13 实测到抖动）。
+   *
+   * 单次 `run()` 的耗时很短（1 万帧约 20–40ms），一次 GC 或调度抖动就能让
+   * `t1` 偏大/偏小，比值随之漂到 4 以上 —— 我本轮就遇到一次 4.38 的**假失败**，
+   * 复跑即通过。最小值的含义是「纯计算时间」，受噪声影响最小。
+   *
+   * ⚠️ 另加**绝对下限**：若 `t1` 小到 < 5ms（极快的机器/被 JIT 优化掉），
+   * 比值本身失去意义，此时直接跳过比值断言 —— 免得把「太快」判成「退化」。
+   */
+  const best = (n: number): number => {
+    let min = Number.POSITIVE_INFINITY
+    for (let k = 0; k < 3; k += 1) min = Math.min(min, run(n))
+    return min
+  }
+  run(2000) // 预热（让 JIT 稳定）
+  const t1 = best(10_000)
+  const t2 = best(20_000)
+  if (t1 >= 5) {
+    const ratio = t2 / t1
+    assert.ok(ratio < 4, `⚠️ 2 万帧/1 万帧 耗时比 ${ratio.toFixed(2)} —— 疑似退化成二次方`)
+  }
 
   // ⚠️ 配对的**正向**用例：证明这条路径确实会被走到（断言不是恒真）。
   assert.ok(needsNormalize(legacy), '该帧确实含空值（会走净化路径）')
@@ -2150,8 +2167,23 @@ test('🔴 /v1/models 的每条条目都必须带 OpenAI 必填的 object / crea
   const src = srcNoComments(readFileSync('src/index.ts', 'utf8'))
   const i = src.indexOf('data.push({')
   assert.ok(i > 0, '应能定位到 models 的 push')
-  // 取这条 push 的整块（到下一个 `})` 收尾）
-  const block = src.slice(i, src.indexOf('})\n        }', i) + 2)
+  /*
+   * ⚠️ 用**括号配平**取这一条 push 的整块，不要用「找下一个固定缩进的 `})`」：
+   * 那个结束标记依赖恰好 8 个空格的缩进，一旦周边代码重排，
+   * `indexOf` 返回 -1 ⇒ `slice(i, 1)` 得到**空串** ⇒ 断言报「必须补 object」
+   * 这种**假失败**（本轮改 admin body 读取后就踩到了）。
+   */
+  const open = src.indexOf('{', i)
+  let depth = 0
+  let end = src.length
+  for (let k = open; k < src.length; k += 1) {
+    if (src[k] === '{') depth += 1
+    else if (src[k] === '}') {
+      depth -= 1
+      if (depth === 0) { end = k + 1; break }
+    }
+  }
+  const block = src.slice(i, end)
 
   assert.ok(/object: 'model'/.test(block), '⚠️ 必须补 object:"model"')
   assert.ok(/created: 0/.test(block), '⚠️ 必须补 created（与 gateway/models.ts 同口径，不编造时间）')
@@ -2487,14 +2519,28 @@ test('🔴 peekModel 不得对 clone 的 reader 调 cancel()（会永久挂住�
   assert.ok(/scanModelField/.test(block), '应走轻量字段扫描')
 })
 
-test('⚠️ readJsonCapped 不得无条件为「量长度」编码整个 body', () => {
-  // 原写法 `new TextEncoder().encode(text).length` 把整个 body 再编码一遍
-  // 只为取长度 —— 对 1 MiB 中文正文与 JSON.parse 同量级，且发生在每个对话请求上。
-  // ⇒ 先用 UTF-16 长度做廉价判定（≤ limit/3 时不编码），超了才精确复核。
+test('🔴 readJsonCapped 必须**流式**累计字节数（不能先读完再检查）', () => {
+  /*
+   * 2026-12-14 要求（P2）：原实现 `await request.text()` 之后再判长度 ——
+   * 一个 100 MB 的 body 会**先被完整读进内存**，检查发生在内存已经爆掉之后。
+   *
+   * ⇒ 必须逐块读取 + 实时累计 `byteLength` + 超限立即 `cancel()`。
+   *
+   * ⚠️ 这条测试**取代**了旧的「cheapSafe / limit÷3」断言：那个优化是为
+   * `text()` 之后量长度服务的，现在读取本身就是流式的，不需要再编码一遍。
+   */
   const src = srcNoComments(readFileSync('src/gateway/http.ts', 'utf8'))
   const i = src.indexOf('export async function readJsonCapped')
-  const block = src.slice(i, i + 3000)
-  assert.ok(/cheapSafe/.test(block), '应有廉价判定（避免无条件全量编码）')
-  assert.ok(/Math\.floor\(limit \/ 3\)/.test(block),
-    '⚠️ 廉价判定阈值应为 limit/3（一个 UTF-16 码元最多 3 字节，偏保守是安全的）')
+  assert.ok(i > 0, '必须能找到 readJsonCapped')
+  const block = src.slice(i, i + 4000)
+  assert.ok(/readBodyCapped/.test(block), '🔴 必须走流式读取函数')
+  // 不得再出现「先把整个 body 读成字符串」的写法
+  assert.ok(!/await request\.text\(\)/.test(block), '🔴 不得再用 request.text() 整包读取')
+  assert.ok(!/await request\.json\(\)/.test(block), '🔴 不得用 request.json() 整包读取')
+
+  const fn = src.slice(src.indexOf('async function readBodyCapped'))
+  assert.ok(/getReader\(\)/.test(fn), '必须用 ReadableStream 的 reader 逐块读')
+  assert.ok(/total \+= value\.byteLength/.test(fn), '🔴 必须按**字节**累加（不是字符数）')
+  assert.ok(/total > limit/.test(fn), '必须有超限判据')
+  assert.ok(/reader\.cancel\(\)/.test(fn), '🔴 超限必须 cancel() 停止读取（否则数据继续被推入）')
 })

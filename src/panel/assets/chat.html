@@ -108,6 +108,12 @@
         </div>
         <h2 id="empty-title">开始新的对话</h2>
         <p class="muted" id="empty-sub">选一个模型，然后随便问点什么。</p>
+        <!-- 示例问题：点一下即填入输入框并聚焦（由 JS 接线，不是装饰） -->
+        <div class="empty-samples" id="empty-samples" hidden>
+          <button class="sample-chip" type="button" data-sample="用 Python 实现快速排序，并对比它和归并排序的时间复杂度">用 Python 实现快速排序，并对比时间复杂度</button>
+          <button class="sample-chip" type="button" data-sample="解释一下什么是 CAP 定理，并举一个实际系统的例子">解释 CAP 定理并举一个实例</button>
+          <button class="sample-chip" type="button" data-sample="帮我把下面这段文字改得更简洁：">帮我把一段文字改得更简洁</button>
+        </div>
       </div>
     </section>
 
@@ -119,7 +125,7 @@
         <!-- 附件预览条 -->
         <div class="attachments" id="attachments" hidden></div>
 
-        <textarea id="input" rows="1" placeholder="给 AI 发消息…（Enter 发送，Shift+Enter 换行）" aria-label="消息输入框"></textarea>
+        <textarea id="input" rows="1" placeholder="询问任何问题…" aria-label="消息输入框" title="Enter 发送，Shift+Enter 换行"></textarea>
 
         <div class="composer-bar">
           <div class="composer-left">

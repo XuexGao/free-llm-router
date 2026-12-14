@@ -37,6 +37,18 @@ const KEY_STORAGE = 'fr_chat_key'
 const THEME_STORAGE = 'wb_theme'
 const PARAMS_STORAGE = 'fr_chat_params'
 const MODEL_STORAGE = 'fr_chat_model'
+/**
+ * 当前会话 id。
+ *
+ * 🔴 **刷新后必须回到同一个会话**（真实缺陷，2026-12-13，生产实测）。
+ *
+ * 此前既不读 URL 也不读本地存储：用户每次刷新都掉回「新对话」，
+ * 得从侧栏再点一次。会话列表本身是对的（能列出来），但
+ * 「我正在看的那个」丢了 —— 这是打断工作流的那一类缺陷。
+ * 
+ * ⚠️ 存 id 不存内容：内容以服务端为准，本地只记「看的是哪一个」。
+ */
+const CURRENT_STORAGE = 'fr_chat_current'
 const SIDEBAR_STORAGE = 'fr_chat_sidebar'
 
 /** 消息字符上限（与服务端 `MAX_MESSAGE_CHARS` 保持一致）。 */
@@ -74,6 +86,14 @@ const state = {
   messages: [],
   /** @type {boolean} 是否正在生成 */
   streaming: false,
+  /**
+   * 「发送动作正在进行中」的互斥标志（与 `streaming` **生命周期不同**）。
+   *
+   * ⚠️ `streaming` = 正在接收回复，持续到整轮结束；
+   * `sending` = 这次「按下发送」还在跑（含 `ensureConversation` 的网络往返），
+   * 在首个响应到达前就该结束。用它挡住双击回车/连点造成的重复消息。
+   */
+  sending: false,
   /** @type {AbortController|undefined} */
   abort: undefined,
   /** @type {Array<{id:string,name:string,provider:string}>} 模型目录 */
@@ -110,12 +130,49 @@ function $(id) { return document.getElementById(id) }
 
 /** 显示轻提示。 */
 let toastTimer
-function toast(message) {
+/**
+ * 轻提示。
+ *
+ * @param {string} message 文案
+ * @param {number} [ms] 停留时长；默认 2.2s，**配额类错误应传更长**
+ *
+ * ⚠️ 配额与容量类消息需要用户**读并采取行动**（去删会话），
+ * 2.2 秒根本读不完一句话。这类提示给 8 秒是有意的取舍。
+ */
+function toast(message, ms) {
   const box = $('toast')
   box.textContent = message
   box.hidden = false
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { box.hidden = true }, 2200)
+  toastTimer = setTimeout(() => { box.hidden = true }, typeof ms === 'number' ? ms : 2200)
+}
+
+/**
+ * 把「会失败且需要用户行动」的响应翻成可读提示。
+ *
+ * ## 为什么单独一个函数
+ *
+ * 507 / 429 不是「再试一次就好」的错误：
+ * - **507**（存储配额）：只有用户删掉会话才能恢复，必须说清「我们不会代删」；
+ * - **429**（工具限速）：明确告诉他等多久（后端已给 `Retry-After`）。
+ *
+ * ⚠️ 这两种都需要更长的展示时间 —— 2.2 秒读不完，用户会以为「点了没反应」。
+ *
+ * @returns 已展示过就返回 `true`（调用方可跳过后面的通用 toast）
+ */
+function showActionableError(response, fallbackPrefix) {
+  if (response.status === 507) {
+    toast(errorText(response), 12_000)
+    return true
+  }
+  if (response.status === 429) {
+    const seconds = response.retryAfter ?? 0
+    const suffix = seconds > 0 ? `（约 ${seconds} 秒后可再试）` : ''
+    toast(errorText(response) + suffix, 6000)
+    return true
+  }
+  if (fallbackPrefix !== undefined) toast(`${fallbackPrefix}${errorText(response)}`)
+  return false
 }
 
 /** 清空元素（比 `innerHTML=''` 明确，且不解析 HTML）。 */
@@ -278,7 +335,19 @@ async function api(path, options) {
   }
   let body
   try { body = JSON.parse(text) } catch { body = text }
-  return { status: res.status, ok: res.ok, body }
+  /*
+   * ⚠️ 把 `Retry-After` 一并带出来（秒）。
+   *
+   * 429 的正文里虽然有「请 N 秒后再试」，但那是后端拼的句子；
+   * 头部才是**标准**字段。前端要能显示「约 N 秒后可再试」，
+   * 而不必去正则解析自己的错误文案。
+   */
+  let retryAfter
+  const retryHeader = res.headers.get('retry-after')
+  if (retryHeader !== null && /^\d+$/.test(retryHeader.trim())) {
+    retryAfter = Number.parseInt(retryHeader.trim(), 10)
+  }
+  return { status: res.status, ok: res.ok, body, retryAfter }
 }
 
 /** 从错误响应里提取可读信息。 */
@@ -365,8 +434,41 @@ async function enterApp() {
   } else {
     updateModelLabels()
   }
+  /*
+   * 🔴 **刷新后回到上次打开的会话**（真实缺陷，2026-12-13，生产实测）。
+   *
+   * 会话列表能正确恢复（本地/服务端都在），但「我正在看哪一个」丢了 ——
+   * 用户每次刷新都掉回空状态，得从侧栏再点一次。
+   *
+   * ⚠️ 只在**不冲突**时恢复：URL 里显式带 `?c=<id>` 时以 URL 为准
+   *（便于分享/书签），否则用本地记录。
+   * ⚠️ 恢复失败（会话已被删）必须**静默降级**成新对话，并清掉记录 ——
+   *   否则每次刷新都会重试一个不存在的 id。
+   */
+  const fromUrl = new URLSearchParams(location.search).get('c')
+  const rememberedConv = fromUrl ?? (() => {
+    try { return localStorage.getItem(CURRENT_STORAGE) } catch { return null }
+  })()
+  if (rememberedConv !== null && rememberedConv !== '' && /^c[0-9a-f]{24}$/.test(rememberedConv)) {
+    const exists = state.conversations.some((x) => x.id === rememberedConv)
+    if (exists) await openConversation(rememberedConv)
+    else forgetCurrentConversation()
+  }
   updateEmptyState()
   $('input').focus()
+}
+
+/** 记下当前会话 id（刷新恢复用）。 */
+function rememberCurrentConversation(id) {
+  try {
+    if (id === '') localStorage.removeItem(CURRENT_STORAGE)
+    else localStorage.setItem(CURRENT_STORAGE, id)
+  } catch { /* 隐私模式下 localStorage 可能抛错，不影响聊天 */ }
+}
+
+/** 忘掉当前会话记录（会话被删 / 恢复失败时调用）。 */
+function forgetCurrentConversation() {
+  try { localStorage.removeItem(CURRENT_STORAGE) } catch { /* ignore */ }
 }
 
 // ─────────────────────────── 模型 ───────────────────────────
@@ -623,6 +725,26 @@ $('model-btn').addEventListener('click', openModelModal)
 $('model-close').addEventListener('click', closeModelModal)
 $('model-search').addEventListener('input', (event) => renderModelList(event.target.value))
 
+/*
+ * 空状态里的示例问题：点一下**填入输入框并聚焦**，不直接发送。
+ *
+ * ⚠️ 为什么不直接发：用户点「解释 CAP 定理」时往往想先改两个字
+ * （比如换成自己的领域）。直接发送会让他们来不及调整，还消耗一次配额。
+ * ChatGPT 的引导也是「填入」而不是「即发」。
+ */
+for (const chip of document.querySelectorAll('.sample-chip')) {
+  chip.addEventListener('click', () => {
+    const text = chip.getAttribute('data-sample') ?? ''
+    const input = $('input')
+    input.value = text
+    // ⚠️ 必须派发 input 事件：发送按钮的启用状态与字数计数都挂在它上面
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.focus()
+    // 光标落到末尾，用户直接继续打字即可
+    input.setSelectionRange(input.value.length, input.value.length)
+  })
+}
+
 // ─────────────────────────── 会话列表 ───────────────────────────
 
 /**
@@ -723,6 +845,8 @@ $('new-chat').addEventListener('click', () => { void startNewConversation() })
 async function startNewConversation() {
   if (state.streaming) stopStreaming()
   state.currentId = ''
+  // ⚠️ 清掉「上次看的是哪一个」，否则刷新会把人拉回旧会话（与用户意图相反）
+  rememberCurrentConversation('')
   state.messages = []
   state.hasMoreMessages = false
   $('conv-title').textContent = '新对话'
@@ -746,8 +870,19 @@ async function ensureConversation() {
     toast(`创建会话失败：${errorText(res)}`)
     return ''
   }
+  /*
+   * ⚠️ **新建的会话也要记进「当前会话」**（真实缺陷，2026-12-13，生产实测）。
+   *
+   * 恢复逻辑只在 `openConversation`（点侧栏）里写存储。
+   * 而「新建会话 → 发第一条消息」走的是 `ensureConversation`，
+   * 页面上根本不会经过 `openConversation` ⇒ 刷新后掉回「新对话」，
+   * 明明会话已经建好、消息也已落库。
+   *
+   * ⇒ 这里也记一次。用户视角这才是「我最近在看的会话」。
+   */
   const conversation = res.body.conversation
   state.currentId = conversation.id
+  rememberCurrentConversation(conversation.id)
   state.conversations.unshift(conversation)
   $('rename-conv').hidden = false
   renderConversationList()
@@ -761,6 +896,23 @@ async function openConversation(id) {
     if (window.matchMedia('(max-width: 820px)').matches) closeSidebar()
     return
   }
+  /*
+   * 🔴 **每次打开会话递增一个令牌，回来后先核对**（真实缺陷，2026-12-13，前端审计 P1）。
+   *
+   * 原实现「先写 `state.currentId = id` → await → 无复核直接写
+   * `state.messages` / `state.model` / 标题」。
+   *
+   * 于是 A→B 快速连点时，若 **A 的响应比 B 慢**，A 落地时 `state.currentId`
+   * 已经是 B —— 但写进去的是 A 的消息、A 的模型、A 的标题 ⇒
+   * **标题、模型、消息三者来自三个不同会话**。
+   *
+   * ⚠️ 这一类的症状最难解释：「点开会话 B，看到的是 A 的内容，刷新又好了」
+   *（因为服务端数据一直是对的，错的只是这一帧的界面）。
+   *
+   * ⇒ 令牌方案：只有「最后一次点击」对应的响应才允许落地。
+   */
+  const loadToken = (state.loadToken ?? 0) + 1
+  state.loadToken = loadToken
   // ⚠️ 先切成空 + 显示加载态：否则用户点了没反应（等待期间界面完全静止）
   state.currentId = id
   state.messages = []
@@ -775,6 +927,12 @@ async function openConversation(id) {
     api(`/chat/api/conversations/${id}/messages?limit=${PAGE_LIMIT}`),
   ])
 
+  /*
+   * ⚠️ **响应回来第一件事是核对令牌**：期间用户可能已经点开了别的会话。
+   * 不核对就会把旧会话的数据写进新会话的界面（见上面那段说明）。
+   */
+  if (state.loadToken !== loadToken || state.currentId !== id) return
+
   if (convRes.status === 404) {
     toast('这个会话不存在（可能已被删除）')
     state.currentId = ''
@@ -785,7 +943,28 @@ async function openConversation(id) {
   if (!convRes.ok) { toast(`会话加载失败：${errorText(convRes)}`); return }
   if (!msgRes.ok) { toast(`消息加载失败：${errorText(msgRes)}`); return }
 
-  const conversation = convRes.body.conversation
+  /*
+   * 🔴 **响应形状不符时必须明确报错并恢复标题**（真实缺陷，2026-12-13）。
+   *
+   * 原实现直接 `const conversation = convRes.body.conversation` 然后
+   * `conversation.title` —— 若响应里没有 `conversation`（网关错误页被当成
+   * 200、中间层改写了响应、或未来协议变更），这里会抛
+   * `Cannot read properties of undefined`：
+   *
+   * - 标题**永久停在「加载中…」**（用户以为卡死）；
+   * - `rename-conv` 按钮不出现；
+   * - 消息区保持空 —— 但会话其实可能是好的。
+   *
+   * ⇒ 显式校验形状，给出可读错误，并把标题恢复成可操作的状态。
+   */
+  const conversation = convRes.body !== null && typeof convRes.body === 'object'
+    ? convRes.body.conversation
+    : undefined
+  if (conversation === null || typeof conversation !== 'object') {
+    toast('会话数据格式异常，请刷新后重试')
+    $('conv-title').textContent = '新对话'
+    return
+  }
   $('conv-title').textContent = conversation.title || '新对话'
   $('rename-conv').hidden = false
   state.model = conversation.model !== '' ? conversation.model : state.model
@@ -796,6 +975,8 @@ async function openConversation(id) {
   updateModelLabels()
 
   state.messages = Array.isArray(msgRes.body.messages) ? msgRes.body.messages : []
+  // ⚠️ 记下「正在看哪一个」，刷新后才能回到这里（见 enterApp 的恢复逻辑）
+  rememberCurrentConversation(id)
   state.hasMoreMessages = msgRes.body.hasMore === true
   renderMessages()
   updateEmptyState()
@@ -1063,6 +1244,76 @@ function renderMessages() {
  *
  * @param {Array<{id: string, name: string, arguments: string, content: string, ok: boolean}>} results
  */
+/**
+ * 把一个工具调用的参数压成**一句人类可读的短语**（放摘要行）。
+ *
+ * ## 与「原样打印参数」的区别（真实缺陷，第二轮重构）
+ *
+ * 原实现是 `code=def quick_sort(arr, low=0, high=None): ...` ——
+ * 直接把参数值整个拼上，再靠 CSS 截断。后果：
+ * - 截断点落在标识符中间，**读不出它在干什么**；
+ * - 长参数把「完成/失败」状态挤出视野；
+ * - 一行里混着标识符、引号、换行符（被压成空格），视觉噪声极大。
+ *
+ * ⇒ 按工具类型给**语义短语**：代码类只说行数与首行注释，文本类说长度，
+ * 其余取最关键的一两个参数。**只在拿不到更好信息时**才退回截断原文。
+ *
+ * ⚠️ 这里只影响展示，不影响发给模型的参数（那份是 `arguments` 原文）。
+ * @param {string} name 工具名
+ * @param {string} rawArguments 原始 JSON 字符串
+ * @returns {string} 摘要短语（可能为空串）
+ */
+function toolArgsBrief(name, rawArguments) {
+  let parsed
+  try {
+    parsed = JSON.parse(rawArguments)
+  } catch {
+    return ''
+  }
+  if (parsed === null || typeof parsed !== 'object') return ''
+
+  // 代码类：说「多少行」，并带首行注释（模型几乎总在第一行写用途）
+  if (typeof parsed.code === 'string') {
+    const lines = parsed.code.split('\n').length
+    const firstComment = parsed.code
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line.startsWith('#') || line.startsWith('//'))
+    if (firstComment !== undefined) {
+      const text = firstComment.replace(/^[#/]+\s*/, '')
+      return `${lines} 行 · ${truncate(text, 46)}`
+    }
+    return `${lines} 行代码`
+  }
+  // 文本类：说字数
+  if (typeof parsed.text === 'string') {
+    return `${parsed.text.length} 字`
+  }
+  // URL 类
+  if (typeof parsed.url === 'string') {
+    return truncate(parsed.url.replace(/^https?:\/\//, ''), 56)
+  }
+  // 数学表达式
+  if (typeof parsed.expression === 'string') {
+    return truncate(parsed.expression, 46)
+  }
+  // 其余：取第一个标量值（跳过对象/数组，它们打印出来就是噪声）
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value === 'string') return `${key}: ${truncate(value, 40)}`
+    if (typeof value === 'number' || typeof value === 'boolean') return `${key}: ${value}`
+  }
+  // 全是不适合展示的形状（数组/对象）⇒ 给键名列表，别贴 JSON
+  const keys = Object.keys(parsed)
+  return keys.length > 0 ? keys.slice(0, 3).join(', ') : ''
+}
+
+/** 按字符截断并加省略号（避免在代理对中间切断）。 */
+function truncate(text, max) {
+  const value = typeof text === 'string' ? text : String(text)
+  if (value.length <= max) return value
+  return `${value.slice(0, max - 1)}…`
+}
+
 function buildToolCards(results) {
   const wrap = el('div', 'tool-cards')
   for (const result of results) {
@@ -1092,17 +1343,22 @@ function buildToolCards(results) {
     summary.appendChild(icon)
     summary.appendChild(el('span', 'tool-name', result.name))
 
-    // 参数压成一行显示（详情里给完整 JSON）
-    let argsPreview = ''
-    try {
-      const parsed = JSON.parse(result.arguments)
-      argsPreview = Object.entries(parsed)
-        .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
-        .join(', ')
-    } catch {
-      argsPreview = result.arguments
-    }
-    if (argsPreview !== '') summary.appendChild(el('span', 'tool-args', argsPreview))
+    /*
+     * 摘要行**只放一句人类可读的概括**，不放原始参数。
+     *
+     * 🔴 真实缺陷（第二轮视觉重构，2026-12-13）：
+     *
+     * 原先这里是 `参数压成一行显示` —— `code=def quick_sort(arr, low=0, high=None): ...`
+     * 直接把**整段 Python 代码**塞进单行、靠 CSS 截断成省略号。
+     * 截图里那一行既读不懂（截在半个标识符上）、又占满宽度、
+     * 还把右侧的「完成/失败」状态挤出视野。
+     *
+     * ⇒ 摘要行改成「工具名 + 一个短语 + 状态」，原始参数进展开区
+     *   （那里本来就有一份完整的「调用参数」JSON）。
+     * 这与 assistant-ui 的工具调用折叠行一致：**行是索引，详情才是内容**。
+     */
+    const brief = toolArgsBrief(result.name, result.arguments)
+    if (brief !== '') summary.appendChild(el('span', 'tool-args', brief))
     summary.appendChild(el('span', 'tool-state', result.ok === false ? '失败' : '完成'))
     card.appendChild(summary)
 
@@ -1332,13 +1588,57 @@ function paintMarkdown(bubble, text, done) {
 }
 
 /** 更新流式气泡的内容（增量）。 */
+/**
+ * 流式渲染（**帧合并**）。
+ *
+ * ## 🔴 为什么必须合并（真实缺陷，2026-12-13，前端审计 P1）
+ *
+ * 原实现在**每个 SSE delta** 上直接 `clear(bubble)` 再 `renderMarkdown(整段)`：
+ *
+ * - 第 k 帧要重新解析 k 个字符 ⇒ 一条回答的总解析量约 **O(n²)**；
+ * - 回答里若有代码块，`highlightCode` 每帧重跑一次词法切分（最贵的部分）；
+ * - `clear()` 删掉所有文本节点 ⇒ **流式途中无法选中正在输出的文字**（选区被销毁）；
+ * - 每帧新建 `.caret` ⇒ `animation: blink 1s` 每帧重启，光标闪烁错乱；
+ * - 每帧 `scrollToBottom` 先读 `scrollHeight` 再写 `scrollTop` ⇒ 每帧一次强制布局。
+ *
+ * ⇒ 改成「只登记最新文本，用 `requestAnimationFrame` 合并到一帧」：
+ * 一帧最多渲染一次，上述四个副作用同时消失。
+ *
+ * ⚠️ `done` 时必须**同步**渲染最后一帧 —— 否则它会排在
+ * `target.wrap.remove()` 之后执行，最后一段文字永远不显示。
+ */
 function paintStreaming(target, text, done) {
-  /*
-   * ⚠️ **保留工具卡片**：`clear(bubble)` 会把 `renderStreamingToolCards`
-   * 刚插进去的卡片一起清掉 —— 用户会看到工具调用闪一下就没了。
-   *
-   * ⇒ 先摘下卡片容器，清空后按原顺序放回最前面。
-   */
+  target.pendingText = text
+  target.pendingDone = done
+  if (done === true) {
+    // 收尾：取消排队中的帧，立刻画（不能让它排到节点移除之后）
+    if (target.rafId !== undefined) {
+      cancelAnimationFrame(target.rafId)
+      target.rafId = undefined
+    }
+    paintStreamingNow(target, text, true)
+    return
+  }
+  if (target.rafId !== undefined) return // 已有一帧在排队，它会取最新文本
+  target.rafId = requestAnimationFrame(() => {
+    target.rafId = undefined
+    const next = target.pendingText ?? ''
+    const finished = target.pendingDone === true
+    if (next === target.lastPainted && !finished) return
+    target.lastPainted = next
+    paintStreamingNow(target, next, finished)
+  })
+}
+
+/**
+ * 真正画一帧。
+ *
+ * ⚠️ **保留工具卡片**：`clear(bubble)` 会把 `renderStreamingToolCards`
+ * 刚插进去的卡片一起清掉 —— 用户会看到工具调用闪一下就没了。
+ *
+ * ⇒ 先摘下卡片容器，清空后按原顺序放回最前面。
+ */
+function paintStreamingNow(target, text, done) {
   const live = target.bubble.querySelector(':scope > .tool-cards-live')
   if (live !== null) live.remove()
 
@@ -1383,12 +1683,23 @@ async function loadOlderMessages(button) {
   if (state.currentId === '' || state.messages.length === 0) return
   button.disabled = true
   button.textContent = '加载中…'
+  /*
+   * ⚠️ **会话 id 必须在 await 之前钉住**（真实缺陷，2026-12-13，前端审计 P1）。
+   *
+   * 原实现直接拼 `state.currentId` 进 URL，并在 await 之后**无复核**地
+   * `incoming.concat(state.messages)`。于是：
+
+   * 加载历史期间切到另一个会话 ⇒ A 的历史被**拼到 B 的数组头部**，
+   * 还按 A 的高度差调了滚动位置 ⇒ 用户看到「B 里凭空多出几十条 A 的消息」，
+   * 刷新又消失（服务端没变）。这是最难解释的一类缺陷。
+   */
+  const convId = state.currentId
   const firstSeqMessage = state.messages[0]
   // ⚠️ 游标用 `seq`（服务端分配的稳定序号），**不用** `createdAt`：
   // 同一毫秒插入两条是常态（一次请求落 user + assistant），
   // 按时间分页会漏消息或重复。`seq` 由 `appendMessage` 单调分配，天然唯一。
   const before = typeof firstSeqMessage.seq === 'number' ? firstSeqMessage.seq : 0
-  const res = await api(`/chat/api/conversations/${state.currentId}/messages?limit=${PAGE_LIMIT}&before=${before}`)
+  const res = await api(`/chat/api/conversations/${convId}/messages?limit=${PAGE_LIMIT}&before=${before}`)
   button.disabled = false
   button.textContent = '加载更早的消息'
   if (!res.ok) { toast(`加载失败：${errorText(res)}`); return }
@@ -1396,6 +1707,15 @@ async function loadOlderMessages(button) {
   if (incoming.length === 0) {
     state.hasMoreMessages = false
     renderMessages()
+    return
+  }
+  /*
+   * ⚠️ 回来了先核对：**会话没变**、且**数组还是同一个**（用户可能已刷新/切换）。
+   * 两者任一不符就丢弃这批历史 —— 宁可少显示几条，也不能把别的会话拼进来。
+   */
+  if (state.currentId !== convId || state.messages[0] !== firstSeqMessage) {
+    button.disabled = false
+    button.textContent = '加载更早的消息'
     return
   }
   const thread = $('thread')
@@ -1426,6 +1746,15 @@ async function loadTools() {
 
 /** 单文件上限（图片按 Base64 膨胀 4/3，故实际占用更大）。 */
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
+/**
+ * 附件**总量**上限。
+ *
+ * ⚠️ 必须明显小于网关的 `MAX_REQUEST_BYTES`（默认 8 MiB）：
+ * 图片会 base64（体积 ×4/3）再包进 JSON，且正文与历史也要占额度。
+ * 6 MiB 原始字节 ≈ 8 MiB base64 —— 正好卡在上限，留不出余量，
+ * 故取 5 MiB。
+ */
+const MAX_ATTACHMENT_TOTAL_BYTES = 5 * 1024 * 1024
 /** 单次最多附件数。 */
 const MAX_ATTACHMENTS = 6
 /** 文本附件最多读取的字符数（超出截断并说明）。 */
@@ -1487,7 +1816,25 @@ async function addAttachments(fileList) {
       toast(`最多 ${MAX_ATTACHMENTS} 个附件`)
       break
     }
-    const verdict = classifyAttachment(file)
+    /*
+   * 🔴 **附件总量也要有上限**（真实缺陷，2026-12-13，前端审计 F3）。
+   *
+   * 原来只校验**单个**文件（4 MiB）与**个数**（6 个）：
+   * 6 × 4 MiB 图片经 base64 后约 **32 MiB**，而网关的请求体上限是 8 MiB
+   *（`MAX_REQUEST_BYTES`）⇒ 这条消息**必然**被 413 拒绝。
+   *
+   * ⚠️ 用户是在「点了发送、等了一会儿」之后才知道失败 —— 而其实在
+   *   选附件的那一刻就可以告诉他。前端不该允许构造一个注定失败的请求。
+   */
+  const usedBytes = state.attachments.reduce((sum, a) => sum + (a.size ?? 0), 0)
+  if (usedBytes + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+    toast(
+      `附件总量不能超过 ${humanSize(MAX_ATTACHMENT_TOTAL_BYTES)}`
+        + `（已用 ${humanSize(usedBytes)}，这张 ${humanSize(file.size)}）`,
+    )
+    continue
+  }
+  const verdict = classifyAttachment(file)
     if (!verdict.ok) {
       toast(verdict.reason)
       continue
@@ -1655,6 +2002,15 @@ function updateEmptyState() {
       : state.models.length === 0
         ? '还没有可用模型 —— 先去管理面板登录账号。'
         : '选一个模型，然后随便问点什么。'
+    /*
+     * 示例问题只在「真的能开始对话」时出现：
+     * - 没有模型时点它只会弹「请先选择模型」，那是**假的引导**；
+     * - 已有历史消息时不该出现（用户不是新手了）。
+     */
+    const samples = $('empty-samples')
+    if (samples !== null) {
+      samples.hidden = state.models.length === 0 || state.modelsFailed
+    }
   }
 }
 
@@ -1796,6 +2152,32 @@ async function sendMessage() {
   if (text.length > MAX_MESSAGE_CHARS) { toast('消息太长，请分段发送'); return }
   if (state.model === '') { toast('请先选择模型'); openModelModal(); return }
 
+  /*
+   * 🔴 **互斥必须在入口立刻生效**（真实缺陷，2026-12-13）。
+   *
+   * `state.streaming = true` 原本在 `streamAssistant()` 里才置位，而
+   * `await ensureConversation()`（一次网络往返，首条消息时还要**新建会话**）
+   * 在这之前。那个窗口里 `state.streaming` 仍是 false、输入框也还没清空
+   * ⇒ 双击 Enter / 连点发送会各自走完一遍：
+   *   - 产出**两条重复的用户消息**（各自 `newToken()`，幂等键不同 ⇒ 服务端也挡不住）；
+   *   - 首条消息时还会**建出两个会话**（两次 `POST /conversations`）。
+   *
+   * ⇒ 用一个独立的「发送中」标志在**第一行**加锁，`finally` 里释放。
+   * 不用 `state.streaming` 是因为它表达的是「正在接收回复」，
+   * 而这里要表达的是「这次发送动作还在进行中」——两者生命周期不同：
+   * 发送动作在收到首个响应前就结束了，而 streaming 要持续到整轮结束。
+   */
+  if (state.sending) return
+  state.sending = true
+  try {
+    await sendMessageInner(input, text, hasAttachments)
+  } finally {
+    state.sending = false
+  }
+}
+
+/** 真正的发送逻辑（由 `sendMessage` 持锁调用）。 */
+async function sendMessageInner(input, text, hasAttachments) {
   const conversationId = await ensureConversation()
   if (conversationId === '') return
 
@@ -1830,6 +2212,8 @@ async function sendMessage() {
     reasoning: '',
     status: 'done',
     model: state.model,
+    // 消息要记住自己属于哪个会话（retrySave 靠它，见该函数的说明）
+    conversationId,
     createdAt: Date.now(),
     clientToken: userToken,
   }
@@ -1870,7 +2254,10 @@ async function sendMessage() {
       const target = state.messages.find((m) => m.clientToken === userToken)
       if (target !== undefined) target.unsaved = true
       renderMessages()
-      toast('用户消息未能保存，可点「重试保存」')
+      // ⚠️ 配额类失败要给可执行提示（见 showActionableError 的说明）
+      if (!showActionableError(result)) {
+        toast('用户消息未能保存，可点「重试保存」')
+      }
     }
   })
 
@@ -1887,6 +2274,16 @@ async function sendMessage() {
  * ⇒ 用 `fetch` 读响应流，自己按 SSE 规则切帧。
  */
 async function streamAssistant(conversationId, userSavePromise) {
+  /*
+   * 🔴 **本轮用的模型必须在这里快照**（真实缺陷，2026-12-13，前端审计 P2）。
+   *
+   * `streamOnce` 在发请求时取 `state.model`（正确），但收尾构造
+   * `assistantMessage` 时**又读了一次** `state.model`。
+   * 于是「生成期间打开模型弹窗换一个」会让这条回答被记成**新模型** ——
+   * 而且因为聊天页「模型名与当前模型相同就不显示」，
+   * 这个错误永远不会显示出来，只能从落库/刷新后看到。
+   */
+  const runModel = state.model
   const assistantToken = newToken()
   const target = buildStreamingNode()
   const controller = new AbortController()
@@ -2122,7 +2519,8 @@ async function streamOnce(allowTools = true) {
        * 白名单、参数校验、SSRF 防护、体积上限全在服务端 ——
        * 前端**没有**任何可以绕过的实现。
        */
-      const outcome = await runToolRemotely(api, call.name, call.arguments, state.model)
+      // ⚠️ 传 controller.signal：否则工具执行期间点「停止」没有任何效果（最长等 25s）
+      const outcome = await runToolRemotely(api, call.name, call.arguments, runModel, controller.signal)
       roundMessage.toolResults.push({
         id: call.id,
         name: call.name,
@@ -2219,10 +2617,30 @@ async function streamOnce(allowTools = true) {
   state.abort = undefined
   updateComposerState()
 
-  // 收尾渲染
+  /*
+   * 🔴 **切走后不得再写本地界面**（真实缺陷，2026-12-13，前端审计 P1）。
+   *
+   * 落库用的是闭包里的 `conversationId`（服务端数据一直是对的），
+   * 但下面的 `state.messages.push()` + `renderMessages()` 用的是**全局当前会话**。
+   *
+   * 于是：用户在生成中点「新对话」或点开别的会话（两者都会把
+   * `state.messages` 置空）后，这一轮的回答收尾时被 push 进**新会话的数组**
+   * 并渲染出来 ⇒ 「我明明开了个新对话，上一条回答却出现在这里」。
+   *
+   * ⇒ 把「落库」与「渲染」拆开：**落库永远按 convId**，
+   *   **渲染必须先核对 `state.currentId === convId`**。
+   */
+  const stillHere = state.currentId === conversationId
+  if (stillHere) {
+    // 收尾渲染
+    const status = failed !== '' ? 'error' : stopped ? 'stopped' : 'done'
+    paintStreaming(target, content, true)
+    target.wrap.remove()
+  } else {
+    // 已经切走：把这条临时节点从**它原来所在的**气泡里清掉（不是当前界面）
+    try { target.wrap.remove() } catch { /* 已被移除 */ }
+  }
   const status = failed !== '' ? 'error' : stopped ? 'stopped' : 'done'
-  paintStreaming(target, content, true)
-  target.wrap.remove()
 
   const assistantMessage = {
     id: `local-${assistantToken}`,
@@ -2230,7 +2648,9 @@ async function streamOnce(allowTools = true) {
     content,
     reasoning,
     status,
-    model: state.model,
+    model: runModel,
+    // ⚠️ 同上：记住所属会话（切换后「重试保存」不会存错地方）
+    conversationId,
     createdAt: Date.now(),
     clientToken: assistantToken,
   }
@@ -2245,10 +2665,12 @@ async function streamOnce(allowTools = true) {
     assistantMessage.content = '（工具已执行，但模型没有给出文字回答。工具结果见上方。）'
   }
 
-  state.messages.push(assistantMessage)
-  renderMessages()
-  updateEmptyState()
-  scrollToBottom(false)
+  if (stillHere) {
+    state.messages.push(assistantMessage)
+    renderMessages()
+    updateEmptyState()
+    scrollToBottom(false)
+  }
 
   // 落库 assistant 消息
   await userSavePromise
@@ -2279,7 +2701,13 @@ async function streamOnce(allowTools = true) {
     const target2 = state.messages.find((m) => m.clientToken === assistantToken)
     if (target2 !== undefined) target2.unsaved = true
     renderMessages()
-    toast('回答未能保存到服务器（内容仍在页面上）')
+    /*
+     * ⚠️ 配额类失败（507）要说清「你的历史不会被自动删除、请自己清理」，
+     * 并给足阅读时间 —— 否则用户只会看到「没保存」，不知道该怎么办。
+     */
+    if (!showActionableError({ status: saved.status, body: saved.body, retryAfter: saved.retryAfter })) {
+      toast('回答未能保存到服务器（内容仍在页面上）')
+    }
   }
 
   // 自动命名：只在默认标题时做一次
@@ -2384,14 +2812,21 @@ async function regenerate(messageId) {
   }
   if (userIndex < 0) { toast('这条回答前面没有用户消息，无法重新生成'); return }
 
-  if (state.currentId !== '') {
+  /*
+   * ⚠️ 会话 id 必须在 await **之前**钉住（真实缺陷，2026-12-13，前端审计 P1）：
+   * 截断请求飞行期间用户可能已切走，回来后若继续用 `state.messages` /
+   * `state.currentId` 推导，截的与重放的就是**另一个会话**的内容。
+   */
+  const convId = state.currentId
+  if (convId !== '') {
     // 从**这一轮的第一条**截断，服务端才会把整轮（含工具轮次）一起删掉
     const firstId = state.messages[firstAssistantIndex].id
     const res = await api(`/chat/api/messages/${firstId}/truncate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ conversationId: state.currentId }),
+      body: JSON.stringify({ conversationId: convId }),
     })
+    if (state.currentId !== convId) return
     if (!res.ok && res.status !== 404) {
       toast(`服务端截断失败：${errorText(res)}`)
       return
@@ -2410,8 +2845,21 @@ async function regenerate(messageId) {
 
 /** 重试保存一条标记为「未保存」的消息。 */
 async function retrySave(message) {
-  if (state.currentId === '') { toast('会话已不存在，无法保存'); return }
-  const saved = await saveMessage(state.currentId, {
+  /*
+   * 🔴 **用消息自己的会话 id，不用「当前会话」**（真实缺陷，2026-12-13，前端审计 F1）。
+   *
+   * 场景：某条消息没保存成功 → 用户切到另一个会话 → 点那条旧消息的
+   * 「重试保存」。原实现用 `state.currentId` ⇒ 这条消息被**存进错误的会话**，
+   * 污染另一个会话的历史（后端按 conversationId 隔离，不会串给别人，
+   * 但会串到**自己的另一个会话**里）。
+   */
+  const targetConvId = message.conversationId ?? state.currentId
+  if (targetConvId === '') { toast('会话已不存在，无法保存'); return }
+  if (message.conversationId !== undefined && message.conversationId !== state.currentId) {
+    toast('这条消息属于另一个会话，请先切回那个会话再重试')
+    return
+  }
+  const saved = await saveMessage(targetConvId, {
     role: message.role,
     content: message.content,
     reasoning: message.reasoning ?? '',
@@ -2688,15 +3136,76 @@ function init() {
   state.params = loadParams()
 
   // 移动端默认收起侧边栏（首帧就要是收起的，否则会看到抽屉「滑进来」）
-  const isMobile = window.matchMedia('(max-width: 820px)').matches
-  let sidebarPref = ''
-  try { sidebarPref = localStorage.getItem(SIDEBAR_STORAGE) ?? '' } catch { /* ignore */ }
-  if (isMobile ? sidebarPref !== 'open' : sidebarPref === 'closed') closeSidebar()
-  else openSidebar()
+  /*
+   * 🔴 **移动端一律以「收起」开始，不读桌面端的偏好**（真实缺陷，2026-12-13）。
+   *
+   * 原逻辑是 `isMobile ? 偏好 !== 'open' : 偏好 === 'closed'`：
+   * 它仍然**尊重存储值**。于是「在桌面端点了展开 → 存储 open → 换手机打开」
+   * 时，手机一进页面就是**侧栏铺满 + 遮罩全亮**，正文完全看不见，
+   * 用户必须先找到一个关闭按钮才能用（实测截图确认）。
+   *
+   * ⇒ 移动端的抽屉是**临时态**：每次进入都收起，需要时再点开。
+   * 桌面端的「记住收起/展开」保持不变（那是有意义的工作区偏好）。
+   */
+  if (isMobileLayout()) {
+    closeSidebar()
+  } else {
+    let sidebarPref = ''
+    try { sidebarPref = localStorage.getItem(SIDEBAR_STORAGE) ?? '' } catch { /* ignore */ }
+    if (sidebarPref === 'closed') closeSidebar()
+    else openSidebar()
+  }
 
   state.key = loadKey()
   updateComposerState()
   updateModelLabels()
+
+  /*
+   * 🔴 **页面卸载 / 切到后台时必须收尾**（真实缺陷，2026-12-13，前端审计 P2）。
+   *
+   * 原实现没有任何 `pagehide` / `visibilitychange` 钩子：
+   * - 生成中关标签页 ⇒ `state.abort` 不会被 abort，上游请求要等
+   *   Worker 侧超时才发现对端没了（白占一个并发槽）；
+   * - `toastTimer` / `searchTimer` 也不会被清。
+   *
+   * ⚠️ 用 `pagehide` 而不是 `beforeunload`：后者在移动端（尤其 iOS）
+   *   经常不触发，而且会阻止 bfcache。
+   */
+  window.addEventListener('pagehide', () => {
+    try { state.abort?.abort() } catch { /* ignore */ }
+    clearTimeout(toastTimer)
+    clearTimeout(searchTimer)
+  })
+  /*
+   * 🔴 **切到后台不能立即停流**（真实缺陷，2026-12-14，生产实测）。
+   *
+   * 上一版是「只要 `hidden` 且正在生成就 abort」。那太激进：
+   * 用户**切一下标签页看一眼别的东西**是极常见的动作，回来发现
+   * 回答被截断成「（已停止生成，没有收到任何内容）」—— 白白浪费一次生成。
+   * 我在线上复现到了这个症状。
+   *
+   * ⇒ 改成**宽限期**：进入后台后等 60 秒仍在后台才停。
+   *   - 短暂切走（回来看）⇒ 流继续，什么都不丢；
+   *   - 真的离开（开会去了）⇒ 60 秒后停，省下配额与并发槽。
+   *
+   * ⚠️ 回到前台必须取消这个计时器，否则「切走 50 秒又回来」仍会在第 60 秒被停。
+   * ⚠️ 仍然只在**真的在生成**时动手。
+   */
+  let hiddenStopTimer
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(hiddenStopTimer)
+    hiddenStopTimer = undefined
+    if (document.visibilityState === 'hidden') {
+      if (!state.streaming) return
+      hiddenStopTimer = setTimeout(() => {
+        hiddenStopTimer = undefined
+        // 二次确认：这 60 秒里用户可能已经回来了
+        if (document.visibilityState === 'hidden' && state.streaming) {
+          try { state.abort?.abort() } catch { /* ignore */ }
+        }
+      }, 60_000)
+    }
+  })
 
   if (state.key === '') {
     showGate('')

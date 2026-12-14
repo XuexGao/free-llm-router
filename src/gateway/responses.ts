@@ -54,6 +54,9 @@ import {
   type AggregatedCompletion,
 } from './stream.js'
 import { handleChatCompletions, readWithIdleTimeout } from './server.js'
+// ⚠️ 请求体上限必须与 chat/messages 同口径（超限回 413，而不是打爆内存）。
+import { readJsonCapped } from './http.js'
+import { resolveMaxRequestBytes } from '../env.js'
 import type { SubkeyContext } from './authz.js'
 import type { Env } from '../env.js'
 
@@ -860,10 +863,21 @@ export async function handleResponses(
   subkey?: SubkeyContext,
 ): Promise<{ response: Response }> {
   let body: ResponsesRequest
+  /*
+   * 🔴 **必须走 `readJsonCapped`，不能用裸 `request.json()`**（安全缺陷，2026-12-13）。
+   *
+   * `/v1/chat/completions` 与 `/v1/messages` 都有请求体上限（超限回 **413**），
+   * 而这个新入口手写 `request.json()` 绕过了它 ⇒ 一个 100 MB 的 body
+   * 会直接吃满 Worker 的 128 MB 内存 / 打爆 CPU 预算（表现为 1101/1102），
+   * 而不是一个可读的 413。
+   *
+   * ⚠️ 三个入口必须同口径 —— 否则「哪个体积上限生效」取决于客户端选了哪条路径。
+   */
+  const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
+  if (!capped.ok) return { response: capped.response }
   try {
-    const parsed = (await request.json()) as unknown
-    if (!isObject(parsed)) throw new ResponsesError('request body must be a JSON object')
-    body = parsed as ResponsesRequest
+    if (!isObject(capped.value)) throw new ResponsesError('request body must be a JSON object')
+    body = capped.value as ResponsesRequest
   } catch (error) {
     if (error instanceof ResponsesError) {
       return { response: errorJson(error.message) }

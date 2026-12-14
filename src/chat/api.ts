@@ -26,8 +26,21 @@ import { authenticate, clientIpOf } from '../gateway/authz.js'
 import { jsonError } from '../gateway/http.js'
 import { hashApiKey } from '../store/apikeys.js'
 import type { ChatStoreDO } from './ChatStoreDO.js'
-import { chatPartitionName } from './tenant.js'
+import { chatPartitionName, isChatPartitionName } from './tenant.js'
+import { MAX_CONVERSATIONS } from './types.js'
 import { runTool, toolCatalog, toolDefinitions } from './tools.js'
+
+/**
+ * 工具调用的速率限制：**每租户**每 2 分钟最多 40 次。
+ *
+ * 取值依据（不是拍脑袋）：
+ * - 一次正常的工具密集对话，一轮里最多 3–5 次工具调用；
+ * - 真人打字节奏下，2 分钟内连续不超过 8 轮 ⇒ 上限 24 次；
+ * - 取 40 次留出「同一会话里连续重试」的余量，同时把
+ *   「拿它当免费 HTTP 代理」的收益压到很低（40 × 256 KiB ≈ 10 MiB / 2 分钟）。
+ */
+const TOOL_RATE_LIMIT = 40
+const TOOL_RATE_WINDOW_MS = 2 * 60 * 1000
 import {
   MAX_CHAT_BODY_BYTES,
   deriveTitle,
@@ -221,6 +234,34 @@ async function resolveStore(
     partition = await chatPartitionName(secret, await hashApiKey(subkeyPlaintext(request)))
   }
 
+  /*
+   * 🔴 **分区名必须过形状校验**（真实缺陷，2026-12-13，安全审计 P3）。
+   *
+   * `isChatPartitionName` 早就写好、注释也写着「拿不到就 503」，
+   * 但**全仓库没有任何调用点** —— 它是一条死代码，守卫从未生效。
+   *
+   * 若 `chatPartitionName` 因任何原因返回空串/异常形状，
+   * `idFromName('')` 会把**所有租户**落进同一个默认 DO 而没有任何断言拦截，
+   * 那是「隔离静默失效」的最坏形态。
+   *
+   * ⇒ 在这里接上：形状不符一律 503（与 `CREDENTIAL_KEY` 缺失同一条纪律：
+   *   宁可拒绝服务，也不允许退化共用分区）。
+   */
+  /*
+   * ⚠️ 管理员走的是**固定名 `k1-admin`**（不是 HMAC 派生），
+   * 而 `isChatPartitionName` 的语义是「校验**子密钥**派生名」——
+   * 故这里只对子密钥校验，管理员单独放行。
+   * 把 `k1-admin` 塞进那个函数会让它失去意义（任何固定串都能伪装成派生名）。
+   */
+  if (auth.kind !== 'admin' && !isChatPartitionName(partition)) {
+    return {
+      response: fail(
+        503,
+        '聊天分区名派生异常，已拒绝服务（这不会损坏已有数据，请稍后重试或联系管理员）',
+        'chat_not_configured',
+      ),
+    }
+  }
   return { stub: env.CHAT_STORE.get(env.CHAT_STORE.idFromName(partition)) }
 }
 
@@ -318,11 +359,37 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
         : JSON.stringify(body.value.arguments ?? {})
 
       const model = typeof body.value.model === 'string' ? body.value.model : ''
+
+      /*
+       * 🔴 **必须限速**（真实缺口，2026-12-14 要求 P2）。
+       *
+       * 这个端点是本产品**唯一**由模型输出驱动、又能访问公网的通道
+       *（`http_get` 每次最多 256 KiB，还可跟 3 跳重定向）。原先它只校验
+       * 密钥有效性、**不计任何配额** ⇒ 一把有效子密钥就能把它当免费代理无限用。
+       *
+       * ⇒ 在 DO 侧做**按租户**的滑动窗口（每租户一份，互不影响）。
+       * ⚠️ 必须在 `runTool` **之前**判定：超限的那一次不能产生出站流量。
+       */
+      const quota = await resolved.stub.takeToolQuota(Date.now(), TOOL_RATE_LIMIT, TOOL_RATE_WINDOW_MS)
+      if (!quota.allowed) {
+        const seconds = Math.ceil(quota.retryAfterMs / 1000)
+        const response = fail(
+          429,
+          `工具调用过于频繁（每 ${Math.round(TOOL_RATE_WINDOW_MS / 60000)} 分钟最多 ${TOOL_RATE_LIMIT} 次），`
+            + `请 ${seconds} 秒后再试`,
+          'rate_limit_exceeded',
+        )
+        // ⚠️ 带上 `Retry-After`，让客户端知道该等多久（而不是盲目重试）
+        response.headers.set('retry-after', String(seconds))
+        return response
+      }
+
       const outcome = await runTool(name, rawArguments, { model, allowNetwork: true })
       return json({
         ok: outcome.ok,
         content: outcome.content,
         ...(outcome.summary === undefined ? {} : { summary: outcome.summary }),
+
       })
     }
 
@@ -354,13 +421,42 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
       const rawId = body.value.id
       const id = typeof rawId === 'string' && isConversationId(rawId) ? rawId : newConversationId()
       const model = normalizeModel(body.value.model)
-      const result = await stub.createConversation({
-        id,
-        title: normalizeTitle(body.value.title),
-        model,
-        params: normalizeParams(body.value.params),
-        now: Date.now(),
-      })
+      /*
+       * 🔴 **容量拒绝必须翻译成可解释的 507**（2026-12-14 审查 P2）。
+       *
+       * 原来会话数超上限时后端会**静默删除最旧的会话**（只打日志）。
+       * 现在改为拒绝新建并抛 `ChatCapacityError`：
+       * 用户看到的是「请先删除一些会话」，而不是「我的历史莫名其妙少了」。
+       */
+      let result: Awaited<ReturnType<typeof stub.createConversation>>
+      try {
+        result = await stub.createConversation({
+          id,
+          title: normalizeTitle(body.value.title),
+          model,
+          params: normalizeParams(body.value.params),
+          now: Date.now(),
+        })
+      } catch (error) {
+        const name = (error as { name?: string })?.name
+        if (name === 'ChatCapacityError') {
+          const reason = (error as { reason?: string }).reason
+          if (reason === 'conversation_count') {
+            return fail(
+              507,
+              `会话数量已达上限（${MAX_CONVERSATIONS} 个）。`
+                + '请删除一些不需要的会话后再新建 —— 我们不会自动删除你的历史记录。',
+              'conversation_limit_reached',
+            )
+          }
+          return fail(
+            507,
+            '聊天存储配额已用满，无法新建会话。请删除一些不需要的会话后重试。',
+            'storage_quota_exceeded',
+          )
+        }
+        throw error
+      }
       return json({ conversation: result.conversation, created: result.created }, result.created ? 201 : 200)
     }
 
@@ -370,7 +466,19 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
   // ── /chat/api/conversations/:id[/messages] ──
   const conversationMatch = /^conversations\/([^/]+)(\/messages)?$/.exec(rest)
   if (conversationMatch !== null) {
-    const id = decodeURIComponent(conversationMatch[1] ?? '')
+    /*
+     * ⚠️ decodeURIComponent 对畸形百分号编码会抛 URIError（真实缺陷，2026-12-13）。
+     *
+     * GET /chat/api/conversations/% 原本会穿过整个路由、落到 Worker 异常边界，
+     * 回一个 **500 + 内部错误原文** —— 而正确答案是 **404**（这个 id 不存在）。
+     * 500 既误导排查方向，又让未鉴权者能触发异常路径。
+     */
+    let id: string
+    try {
+      id = decodeURIComponent(conversationMatch[1] ?? '')
+    } catch {
+      return fail(404, '会话不存在', 'not_found')
+    }
     const isMessages = conversationMatch[2] !== undefined
 
     // ⚠️ **非法 id 直接 404，不产生任何 DO 访问**。
@@ -474,15 +582,43 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
           clientToken: normalizeClientToken(body.value.clientToken),
           toolCalls,
           toolResults,
-        }) as { message: unknown; created: boolean; messageCount: number } | undefined
-        const result = appended
-        if (result === undefined) {
-          // ⚠️ 两种可能：会话不存在，或已达消息数上限。
-          // 必须**区分**开 —— 前者是 404，后者是 409 且要告诉用户「该怎么办」。
+        }) as
+          | { ok: true, message: unknown, created: boolean, messageCount: number }
+          | { ok: false, reason: 'conversation_too_large' }
+          | { ok: false, reason: 'storage_quota', usedBytes: number, limitBytes: number }
+          | undefined
+        /*
+         * 🔴 **配额满时必须给用户可解释的错误**（2026-12-14 审查 P2）。
+         *
+         * 三种失败要分别说清，因为用户该做的事完全不同：
+         * - 会话不存在 → 404（可能被别的标签页删了）
+         * - 会话消息数满 → 409（新建会话即可）
+         * - 分区总存储满 → **507**（必须自己删掉一些会话，我们**不代删**）
+         *
+         * ⚠️ 用 507 Insufficient Storage：语义就是「存储配额不足」，
+         * 比 409/429 更准确；同时给 `usedBytes`/`limitBytes` 让客户端能显示进度。
+         * ⚠️ 绝不在用户不知情时删除历史 —— 审查明确禁止静默删除。
+         */
+        if (appended === undefined) {
           const exists = await stub.getConversation(id)
           if (exists === undefined) return fail(404, '会话不存在', 'not_found')
           return fail(409, '这个会话的消息数已达上限，请新建会话继续', 'conversation_full')
         }
+        if (appended.ok !== true) {
+          if (appended.reason === 'conversation_too_large') {
+            return fail(409, '这个会话的消息数已达上限，请新建会话继续', 'conversation_full')
+          }
+          const usedMb = Math.round(appended.usedBytes / 1048576)
+          const limitMb = Math.round(appended.limitBytes / 1048576)
+          return fail(
+            507,
+            `聊天存储配额已用满（${usedMb} MB / ${limitMb} MB）。`
+              + '为避免影响其它功能，新的消息暂时无法保存。'
+              + '请删除一些不再需要的会话后重试 —— 你的历史记录不会被自动删除。',
+            'storage_quota_exceeded',
+          )
+        }
+        const result = appended
         // ⚠️ 幂等命中返回 200（不是 201）：语义是「这条早就存过了」。
         return json(result, result.created ? 201 : 200)
       }
@@ -526,7 +662,13 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
   const truncateMatch = /^messages\/([^/]+)\/truncate$/.exec(rest)
   if (truncateMatch !== null) {
     if (method !== 'POST') return fail(405, `不支持的方法 ${method}`, 'method_not_allowed')
-    const messageId = decodeURIComponent(truncateMatch[1] ?? '')
+    // ⚠️ 同上：畸形编码 ⇒ 404，而不是 500
+    let messageId: string
+    try {
+      messageId = decodeURIComponent(truncateMatch[1] ?? '')
+    } catch {
+      return fail(404, '消息不存在', 'not_found')
+    }
     if (!isMessageId(messageId)) return fail(404, '消息不存在', 'not_found')
     const body = await readBody(request)
     if (!body.ok) return body.response

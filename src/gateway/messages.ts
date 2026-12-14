@@ -58,6 +58,8 @@ import { handleChatCompletions, readWithIdleTimeout } from './server.js'
 import { jsonError, readJsonCapped } from './http.js'
 import { resolveMaxRequestBytes, type Env } from '../env.js'
 import type { SubkeyContext } from './authz.js'
+// ⚠️ 模型白名单的**权威校验**在完整解析之后（peek 只读前 64 KiB，可被绕过）。
+import { modelAllowed } from '../store/apikeys.js'
 
 // ─────────────────────────── 类型 ───────────────────────────
 
@@ -948,14 +950,51 @@ export async function handleMessages(
  *
  * ⚠️ Claude Code 主要用它做**提示**，不会因为数值不准而失败。
  */
-export async function handleCountTokens(request: Request): Promise<{ response: Response }> {
-  let body: unknown
-  try {
-    body = await request.json()
-  } catch {
-    return { response: anthropicErrorJson('请求体必须是合法 JSON') }
-  }
+export async function handleCountTokens(
+  request: Request,
+  env: Env,
+  /**
+   * 子密钥上下文（`undefined` = 主密钥）。
+   *
+   * 🔴 **必须传进来**（2026-12-14 要求 P1）：本端点接受 `model` 参数，
+   * 而路由层原先只靠 `guardV1` 的 `peekModel()`（只读前 64 KiB 的正则）
+   * 判白名单 —— 那**不是**授权边界。重复键或把 model 放到 64 KiB 之后，
+   * 就能让受限子密钥探测「哪些模型存在」。
+   *
+   * 虽然本端点不产生上游调用（纯本地估算），但白名单必须与其它入口
+   * **同一条判据**，否则「一个 API 修了、另一个还能绕」。
+   */
+  subkey?: SubkeyContext,
+): Promise<{ response: Response }> {
+  /*
+   * ⚠️ 同样必须有请求体上限（安全缺陷，2026-12-13）：
+   * 裸 `request.json()` 会绕过 `MAX_REQUEST_BYTES`，一个超大 body 就能
+   * 打爆内存 / CPU 预算，而不是回 413。与 `/v1/messages` 保持同口径。
+   */
+  const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
+  if (!capped.ok) return { response: capped.response }
+  const body: unknown = capped.value
   if (!isObject(body)) return { response: anthropicErrorJson('request body must be a JSON object') }
+
+  /*
+   * 🔴 **完整解析之后**再校验模型白名单（与 chat/responses 同一条判据）。
+   * `peekModel()` 只读前 64 KiB 且取第一个 `model`，重复键时可与实际解析
+   * 结果不一致 —— 它只能当预检优化，不能当授权边界。
+   */
+  if (subkey !== undefined) {
+    const requestedModel = typeof (body as Record<string, unknown>).model === 'string'
+      ? ((body as Record<string, unknown>).model as string).trim()
+      : ''
+    const allowed = subkey.record.limits.models
+    if (requestedModel !== '' && allowed.length > 0 && !modelAllowed(requestedModel, allowed)) {
+      return {
+        response: anthropicErrorJson(
+          `model ${requestedModel} is not allowed for this API key`,
+          403,
+        ),
+      }
+    }
+  }
 
   // 把整个请求体序列化后按字符/字节混合估：这样 system / messages / tools
   // 全都被计入（不需要逐字段遍历，也就不会漏字段）。

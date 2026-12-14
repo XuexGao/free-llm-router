@@ -98,6 +98,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
 export function migrateChat(sql: SqlLike): void {
   for (const statement of SCHEMA_STATEMENTS) sql.exec(statement)
   applyColumnMigrations(sql)
+  // ⚠️ 限速表必须**幂等**创建（老库升级时也会走这里）
+  ensureToolQuotaTable(sql)
 }
 
 /**
@@ -467,6 +469,17 @@ export function listMessages(
 }
 
 /** 读单条消息（幂等校验 / 调试用）。 */
+/** 按会话内幂等 token 读取消息；统一走 RawMessage → MessageRow 映射，避免 snake_case 泄漏。 */
+export function readMessageByToken(sql: SqlLike, conversationId: string, clientToken: string): MessageRow | undefined {
+  const row = sql.exec<RawMessage>(
+    'SELECT * FROM messages WHERE conversation_id = ? AND client_token = ?',
+    conversationId,
+    clientToken,
+  )[0]
+  return row === undefined ? undefined : mapMessage(row)
+}
+
+/** 读单条消息（幂等校验 / 调试用）。 */
 export function readMessage(sql: SqlLike, conversationId: string, messageId: string): MessageRow | undefined {
   const row = sql.exec<RawMessage>(
     'SELECT * FROM messages WHERE conversation_id = ? AND id = ?',
@@ -502,6 +515,58 @@ export function truncateFromMessage(sql: SqlLike, conversationId: string, messag
 }
 
 /** 会话总数（用于上限判定）。 */
+/**
+ * 工具调用的限速窗口（**每分区一行**）。
+ *
+ * ## 🔴 为什么放在 SQLite 而不是 DO 类字段或 storage.get/put
+ *
+ * 线上实测两版都不работ：
+ * 1. **类字段**：Cloudflare 会驱逐空闲 DO 实例，字段随实例消失 ⇒
+ *    连续 46 次调用一次 429 都没有（限制形同虚设）。
+ * 2. **`storage.get` + `storage.put`**：中间有 `await`，会让出执行权 ⇒
+ *    并发请求可能读到同一个旧值，都放行都写回 ⇒ 少算。
+ *
+ * ⇒ 用 SQLite：`exec` 是**同步**的，DO 又是单线程，两条语句之间
+ *   没有 `await` ⇒ 读改写在事件循环层面**不可能被打断**，天然原子。
+ */
+export function ensureToolQuotaTable(sql: SqlLike): void {
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS tool_quota (
+       id INTEGER PRIMARY KEY CHECK (id = 1),
+       window_start INTEGER NOT NULL,
+       count INTEGER NOT NULL
+     )`,
+  )
+}
+
+/**
+ * 取一次工具调用配额。**同步**读改写，无 await。
+ *
+ * @returns `{ allowed: true }` 或 `{ allowed: false, retryAfterMs }`
+ */
+export function takeToolQuotaRow(
+  sql: SqlLike,
+  now: number,
+  limit: number,
+  windowMs: number,
+): { allowed: true } | { allowed: false, retryAfterMs: number } {
+  if (limit <= 0) return { allowed: true }
+  type Row = { window_start: number, count: number }
+  const row = sql.exec<Row>('SELECT window_start, count FROM tool_quota WHERE id = 1')[0]
+  if (row === undefined || now - row.window_start >= windowMs) {
+    sql.exec(
+      `INSERT INTO tool_quota (id, window_start, count) VALUES (1, ?, 1)
+       ON CONFLICT(id) DO UPDATE SET window_start = excluded.window_start, count = 1`,
+      now,
+    )
+    return { allowed: true }
+  }
+  if (row.count >= limit) {
+    return { allowed: false, retryAfterMs: Math.max(0, windowMs - (now - row.window_start)) }
+  }
+  sql.exec('UPDATE tool_quota SET count = count + 1 WHERE id = 1')
+  return { allowed: true }
+}
 export function countLiveConversations(sql: SqlLike): number {
   const row = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM conversations WHERE deleted_at = 0')[0]
   return row?.n ?? 0
@@ -521,6 +586,109 @@ export function evictOldest(sql: SqlLike, limit: number): string[] {
   const victims = sql.exec<{ id: string }>(
     `SELECT id FROM conversations WHERE deleted_at = 0 ORDER BY updated_at ASC LIMIT ?`,
     excess,
+  ).map((row) => row.id)
+  for (const id of victims) purgeConversation(sql, id)
+  return victims
+}
+
+/**
+ * 本分区消息数据的总字节数（含软删除的会话）。
+ *
+ * ⚠️ 统计的是**全部**行，不是「存活会话」——因为存储占用与可见性无关：
+ * 被软删除的会话仍然占着字节（见 {@link purgeSoftDeleted}）。
+ */
+/**
+ * 本分区消息 payload 的**真实 UTF-8 字节数**（正文、思考、工具调用与工具结果）。
+ *
+ * 会话标题属于可变元数据，不计入消息配额；这样标题不会随消息条数被重复累计，
+ * 且追加消息的预检口径与落库后的统计口径完全一致。
+ *
+ * ## 🔴 必须 `CAST(... AS BLOB)`（真实缺陷，2026-12-14 审查 P2）
+ *
+ * SQLite 的 `length(TEXT)` 返回**字符数**，不是字节数。
+ * 中文一个字 3 字节、Emoji 4 字节，所以 `length(content)` 会把用量
+ * **低估 3–4 倍** —— 一个「看起来 200 MB」的分区实际可能已经 600 MB+。
+ *
+ * ⇒ 用 `length(CAST(x AS BLOB))` 取真实字节数（SQLite 的 blob length 是字节）。
+ */
+export function totalMessageBytes(sql: SqlLike): number {
+  const row = sql.exec<{ n: number }>(
+    `SELECT COALESCE(SUM(
+       length(CAST(content AS BLOB))
+       + length(CAST(reasoning AS BLOB))
+       + length(CAST(tool_calls AS BLOB))
+       + length(CAST(tool_results AS BLOB))
+     ), 0) AS n
+     FROM messages`,
+  )[0]
+  return row?.n ?? 0
+}
+
+/** 单条内容的真实 UTF-8 字节数（用于「写入前预判」）。 */
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length
+}
+
+/**
+ * 按**总字节**淘汰最旧的存活会话，直到总量 ≤ `maxBytes`。
+ *
+ * ## 🔴 为什么必须有（2026-12-14 要求 P2）
+ *
+ * 原实现只限「会话条数」（500）与「每会话消息数」（5000）。
+ * 但一次对话可以带 100 KB 正文 + 20 万字符工具载荷：
+ *
+ * ```
+ * 500 会话 × 1 MB ≈ 500 MB / 租户
+ * ```
+ *
+ * 而 Free 计划的 **DO 存储是账户级共享的 5 GB** ——
+ * 一个租户就能把别人（以及账号池）的额度吃满。
+ *
+ * ⚠️ 淘汰只删**最旧的存活**会话，且必须**返回被删 id** 供调用方记录：
+ * 静默删用户数据是本项目明令禁止的形态。
+ */
+export function evictByBytes(sql: SqlLike, maxBytes: number): string[] {
+  if (maxBytes <= 0) return []
+  let bytes = totalMessageBytes(sql)
+  if (bytes <= maxBytes) return []
+  const victims: string[] = []
+  // 逐批取最旧的存活会话，累积到够为止（避免一次查出几千行）
+  for (;;) {
+    if (bytes <= maxBytes) break
+    const next = sql.exec<{ id: string }>(
+      `SELECT id FROM conversations WHERE deleted_at = 0 ORDER BY updated_at ASC LIMIT 1`,
+    )[0]
+    if (next === undefined) break
+    const before = totalMessageBytes(sql)
+    purgeConversation(sql, next.id)
+    const after = totalMessageBytes(sql)
+    victims.push(next.id)
+    // ⚠️ 若删一个会话后字节数没有下降（例如它本来就没有消息），
+    // 继续循环会变成死循环 ⇒ 用「删了但没变」作为终止条件。
+    if (after >= before) continue
+    bytes = after
+  }
+  return victims
+}
+
+/**
+ * 回收**软删除**的会话（物理清除）。
+ *
+ * ## 🔴 为什么必须有（2026-12-14 要求 P2）
+ *
+ * `deleteConversation` 只写 `deleted_at`（软删除），而 `purgeConversation`
+ * 只在「会话数超上限」时被调用 —— 那个候选集是 `deleted_at = 0`。
+ * 于是用户「删掉」的会话**永远不会被回收**：列表里看不见，字节却一直占着。
+ *
+ * ⇒ 超过保留期（`retentionMs`）的软删除记录必须被物理清除。
+ *
+ * @returns 被物理删除的会话 id（供调用方记日志）
+ */
+export function purgeSoftDeleted(sql: SqlLike, now: number, retentionMs: number): string[] {
+  if (retentionMs <= 0) return []
+  const victims = sql.exec<{ id: string }>(
+    `SELECT id FROM conversations WHERE deleted_at <> 0 AND deleted_at <= ? LIMIT 200`,
+    now - retentionMs,
   ).map((row) => row.id)
   for (const id of victims) purgeConversation(sql, id)
   return victims

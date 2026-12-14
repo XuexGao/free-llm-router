@@ -65,10 +65,15 @@ export async function chatPartitionName(secret: string, keyHash: string): Promis
 }
 
 /**
- * 是否是可用的分区名（防「派生失败但没发现」）。
+ * 是否是可用的**子密钥**分区名（防「派生失败但没发现」）。
  *
  * ⚠️ 路由层在拿不到分区名时**必须 503**，不能退化成「共用一个分区」——
  * 那等于让所有子密钥看到彼此的聊天记录。
+ *
+ * ⚠️ 这个函数**只认 HMAC 派生的形状**（`k1-` + 48 hex）。
+ * 管理员的固定名 `k1-admin` **不属于**它的语义 —— 调用点要单独放行
+ *（见 `chat/api.ts` 的 `resolveStore`）。把它塞进来会让
+ * 「子密钥分区名校验」失去意义：任何固定字符串都能伪装成派生名。
  */
 export function isChatPartitionName(value: string): boolean {
   return /^k1-[0-9a-f]{48}$/.test(value)

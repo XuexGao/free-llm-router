@@ -969,7 +969,16 @@ test('🔴 loomy 发验证码不能二次读 request body（否则号码永远�
   // ⚠️ 只数**代码**里的调用（注释里会引用这个缺陷，要排除）
   const code = block.replace(/\/\*[\s\S]*?\*\//g, '').split('\n')
     .filter((l) => !l.trim().startsWith('//')).join('\n')
-  const reads = (code.match(/request\.json\(\)/g) ?? []).length
+  /*
+   * ⚠️ 「读一次」有两种合法形态：
+   * 1. 直接 `await request.json()`（历史写法）；
+   * 2. `readAdminBody<T>(request, env)`（2026-12-13 起统一走带体积上限的读取器）。
+   * 把两者**合计**计数，断言仍然是「恰好一次」—— 这才是这条测试要防的缺陷
+   *（读两次会抛 `body used already` 并被吞掉）。
+   */
+  const direct = (code.match(/request\.json\(\)/g) ?? []).length
+  const viaHelper = (code.match(/readAdminBody\s*</g) ?? []).length
+  const reads = direct + viaHelper
   assert.equal(reads, 1, `⚠️ login/start 只能读一次 request body（实际 ${reads} 次）—— 第二次会抛异常且被吞掉`)
   // loomy 分支必须用已解析的 body
   const li = code.indexOf("providerId === 'loomy'")
@@ -1015,7 +1024,13 @@ test('🔴 读上游响应失败必须翻成 502 upstream_error（不能穿透�
   // 真正的代码命中 grep，产生「顺序反了」这种**假失败**（我为此返工两次）。
   const block = stripComments(src.slice(i))
   // 读体必须有 catch
-  assert.ok(/catch \(error\) \{[\s\S]{0,600}读取上游响应/.test(block),
+  /*
+   * ⚠️ 窗口从 600 放宽到 2000：catch 与那句中文错误之间夹着
+   * 「客户端断开 / 上游超时」两段判别说明（2026-12-13 为记账口径加的）。
+   * 窗口过窄会变成「注释挤掉代码 ⇒ 假失败」，本项目已为此返工多次。
+   * 放宽是安全的：`block` 已经剥过注释，后续断言仍然只认真正的代码。
+   */
+  assert.ok(/catch \(error\) \{[\s\S]{0,2000}读取上游响应/.test(block),
     '⚠️ 读体必须有 catch 并翻译成可读错误')
   // ⚠️ 必须回 502 `upstream_error`，不是 500 `internal_error`
   assert.ok(/'upstream_error'/.test(block), '⚠️ 应回 upstream_error 类型')
