@@ -60,6 +60,7 @@ import type {
   ProviderModel,
 } from './types.js'
 import { prepareQoderInfer, type QoderInferMessage, type QoderInferTool } from './qoder-wasm.js'
+import { credentialFetch } from './outbound.js'
 
 // ─────────────────────────── 产品配置 ───────────────────────────
 
@@ -1021,10 +1022,10 @@ async function postQoderInfer(
   //
   // ⚠️ 保留原「已取消就直接透传」的短路：`request.signal.aborted` 时
   // 不必再建控制器（那会多一个悬空计时器）。
-  if (request.signal.aborted) return await fetch(prepared.url, { method: 'POST', headers: prepared.headers, body: prepared.body, signal: request.signal })
+  if (request.signal.aborted) return await credentialFetch(prepared.url, { method: 'POST', headers: prepared.headers, body: prepared.body, signal: request.signal })
   const bounded = boundedSignal(request.signal, INFER_TIMEOUT_MS)
   try {
-    return await fetch(prepared.url, {
+    return await credentialFetch(prepared.url, {
       method: 'POST',
       headers: prepared.headers,
       body: prepared.body,
@@ -1203,7 +1204,7 @@ async function balance(
   credential: ProviderCredential,
   signal: AbortSignal,
 ): Promise<ProviderBalance> {
-  const res = await fetch(`${product.openApiBase}/sash/api/v2/me/usage`, {
+  const res = await credentialFetch(`${product.openApiBase}/sash/api/v2/me/usage`, {
     method: 'GET',
     headers: sashHeaders(product, credential),
     signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
@@ -1352,7 +1353,7 @@ async function checkin(
   const timeout = AbortSignal.timeout(20_000)
   const requestSignal = signal.aborted ? signal : AbortSignal.any([signal, timeout])
 
-  const res = await fetch(`${product.openApiBase}/sash/api/v1/me/campaigns`, {
+  const res = await credentialFetch(`${product.openApiBase}/sash/api/v1/me/campaigns`, {
     method: 'GET',
     headers: sashHeaders(product, credential),
     signal: requestSignal,
@@ -1392,7 +1393,7 @@ async function checkin(
   }
 
   // ⚠️ 请求体必须是**空串**（抓包实测 `content-length: 0`）。
-  const claimRes = await fetch(
+  const claimRes = await credentialFetch(
     `${product.openApiBase}/sash/api/v1/me/campaigns/${encodeURIComponent(target.campaignId)}/claim`,
     { method: 'POST', headers: sashHeaders(product, credential), body: '', signal: requestSignal },
   )
@@ -1519,7 +1520,7 @@ async function refresh(
 
   let res: Response
   try {
-    res = await fetch(`${product.openApiBase}${REFRESH_PATH}`, {
+    res = await credentialFetch(`${product.openApiBase}${REFRESH_PATH}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1808,7 +1809,7 @@ export async function pollQoderLogin(
     verifier: session.verifier,
     challenge_method: 'S256',
   })
-  const res = await fetch(
+  const res = await credentialFetch(
     `${product.openApiBase}/api/v1/deviceToken/poll?${query.toString()}`,
     {
       method: 'GET',
@@ -1869,7 +1870,7 @@ export async function fetchQoderUserNickname(
 ): Promise<string | undefined> {
   const product = buildQoderProduct(variant)
   try {
-    const res = await fetch(`${product.openApiBase}/api/v1/userinfo`, {
+    const res = await credentialFetch(`${product.openApiBase}/api/v1/userinfo`, {
       method: 'GET',
       headers: { Accept: 'application/json', Authorization: `Bearer ${credential.accessToken}` },
       signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),

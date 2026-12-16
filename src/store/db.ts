@@ -77,6 +77,17 @@ export function migrate(sql: SqlStorage): void {
     )
   `)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_login_expires ON login_sessions(expires_at)`)
+
+  // 续期租约：跨 isolate 互斥消费一次性 refresh_token（见 refresh-service）。
+  // ⚠️ 必须落在 DO SQLite：模块级 Map 只在单 isolate 内有效，
+  // 而 Workers 水平扩展时两个 isolate 会各自持有旧 RT 并发消费。
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS refresh_leases (
+      uid        TEXT PRIMARY KEY,
+      owner      TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    )
+  `)
 }
 
 // ─────────────────────────── 凭据 ───────────────────────────
@@ -138,6 +149,34 @@ export function readLoginSession(sql: SqlStorage, state: string, now: number): s
     return undefined
   }
   return row.payload
+}
+
+/** 登录会话原始行（载荷 + 过期时刻）。 */
+export interface LoginSessionRow {
+  payload: string
+  expiresAt: number
+}
+
+/**
+ * 读登录会话原始行；已过期视为不存在（并顺手删除）。
+ *
+ * 与 {@link readLoginSession} 的区别：连过期时刻一起返回 ——
+ * 存量明文会话升级为加密格式时必须保留**原本的**过期时刻，
+ * 不能借升级把能力凭证窗口续满。
+ */
+export function readLoginSessionRow(sql: SqlStorage, state: string, now: number): LoginSessionRow | undefined {
+  const row = firstRow(
+    sql.exec<{ payload: string; expires_at: number }>(
+      'SELECT payload, expires_at FROM login_sessions WHERE state = ?',
+      state,
+    ),
+  )
+  if (row === undefined) return undefined
+  if (row.expires_at <= now) {
+    sql.exec('DELETE FROM login_sessions WHERE state = ?', state)
+    return undefined
+  }
+  return { payload: row.payload, expiresAt: row.expires_at }
 }
 
 /** 删登录会话（登录完成后清理）。 */
@@ -251,4 +290,43 @@ export function writeProgress(sql: SqlStorage, uid: string, payload: string, now
     payload,
     now,
   )
+}
+
+/** 删任务进度（删账号时连带清理 TaskRunner 状态）。 */
+export function deleteProgress(sql: SqlStorage, uid: string): void {
+  sql.exec('DELETE FROM task_progress WHERE uid = ?', uid)
+}
+
+// ─────────────────────────── 续期租约 ───────────────────────────
+
+/**
+ * 尝试获取某账号的续期租约。成功返回 true。
+ *
+ * ⚠️ **必须同步执行、中间不 await**：DO 单线程下同步 SQL 段是原子的，
+ * 这是跨 isolate 互斥成立的前提。先清过期租约再 `INSERT OR IGNORE`，
+ * 以实际写入行数判定胜负 —— 两个 isolate 同时抢，只有一个能写进去。
+ *
+ * 租约带过期：持有者崩溃/被回收时不会永久锁死账号，
+ * 过期后等待者可接管（等待者接管前会重读凭据，见 refresh-service）。
+ */
+export function tryAcquireRefreshLease(
+  sql: SqlStorage,
+  uid: string,
+  owner: string,
+  expiresAt: number,
+  now: number,
+): boolean {
+  sql.exec('DELETE FROM refresh_leases WHERE uid = ? AND expires_at <= ?', uid, now)
+  const cursor = sql.exec(
+    'INSERT OR IGNORE INTO refresh_leases (uid, owner, expires_at) VALUES (?, ?, ?)',
+    uid,
+    owner,
+    expiresAt,
+  )
+  return cursor.rowsWritten > 0
+}
+
+/** 释放续期租约（只删自己那把，防止误删接管者的租约）。 */
+export function releaseRefreshLease(sql: SqlStorage, uid: string, owner: string): void {
+  sql.exec('DELETE FROM refresh_leases WHERE uid = ? AND owner = ?', uid, owner)
 }

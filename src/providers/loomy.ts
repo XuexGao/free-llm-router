@@ -47,6 +47,7 @@ import {
 } from './types.js'
 import { md5Base64, md5Hex } from './md5.js'
 import { priceFactorFromName } from './canonical-models.js'
+import { credentialFetch } from './outbound.js'
 
 // ── 协议常量 ────────────────────────────────────────────────────────
 
@@ -373,7 +374,7 @@ async function loomyBusinessRaw(
 
   let response: Response
   try {
-    response = await fetch(`${LOOMY_API_BASE}${path}`, {
+    response = await credentialFetch(`${LOOMY_API_BASE}${path}`, {
       method: init.method,
       headers,
       ...(init.body === undefined ? {} : { body: init.body }),
@@ -918,7 +919,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   let response: Response
   try {
-    response = await fetch(`${LOOMY_API_BASE}/chat/completions`, {
+    response = await credentialFetch(`${LOOMY_API_BASE}/chat/completions`, {
       method: 'POST',
       headers: loomyChatHeaders(credential.accessToken),
       body,
@@ -1248,7 +1249,7 @@ async function postLoomyAccount(
 
   let response: Response
   try {
-    response = await fetch(`${LOOMY_ACCOUNT_BASE}${path}`, {
+    response = await credentialFetch(`${LOOMY_ACCOUNT_BASE}${path}`, {
       method: 'POST',
       headers,
       body: serialized,
@@ -1508,7 +1509,7 @@ export function extractLoomyWechatUuid(html: unknown): string {
 export async function fetchLoomyWechatUuid(state: string, signal: AbortSignal): Promise<string> {
   let response: Response
   try {
-    response = await fetch(buildLoomyWechatAuthUrl(state), {
+    response = await credentialFetch(buildLoomyWechatAuthUrl(state), {
       headers: { 'User-Agent': WECHAT_UA, Referer: 'https://open.weixin.qq.com/' },
       signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
     })
@@ -1563,7 +1564,7 @@ export async function pollLoomyWechatOnce(
 
   let body: string
   try {
-    const response = await fetch(url, {
+    const response = await credentialFetch(url, {
       headers: { 'User-Agent': WECHAT_UA, Referer: buildLoomyWechatAuthUrl('') },
       signal: AbortSignal.any([signal, AbortSignal.timeout(LOOMY_WECHAT_POLL_TIMEOUT_MS)]),
     })

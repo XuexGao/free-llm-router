@@ -46,16 +46,21 @@ import {
   pruneSessions,
   readAccount,
   readCredential,
-  readLoginSession,
+  releaseRefreshLease,
+  tryAcquireRefreshLease,
   readSession,
   writeAccount,
   writeCredential,
-  writeLoginSession,
   writeSession,
   deleteCredential,
-  deleteLoginSession,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
+import {
+  consumeLoginSessionDecrypted,
+  getLoginSessionDecrypted,
+  removeLoginSessionBoth,
+  saveLoginSessionEncrypted,
+} from '../store/login-session.js'
 import {
   type ApiKeyLimits,
   type ApiKeyRecord,
@@ -947,35 +952,50 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   // ─────────────────────── 登录会话（设备码） ───────────────────────
+  // 存储形态（加密 + state 哈希 + 单次消费）见 store/login-session.ts，
+  // 这里只做委托。必须持久化：isolate 随时被回收，「发起」与「轮询」
+  // 会落到不同 isolate，放内存会表现为「state 永远未知」。
 
-  /**
-   * 保存登录会话。
-   *
-   * ⚠️ 必须持久化：isolate 随时可能被回收，「发起登录」与「轮询结果」
-   * 会落到不同 isolate。放内存会表现为「state 永远未知」。
-   */
+  /** 保存登录会话（加密落库，state 只存哈希）。未配密钥抛错。 */
   async saveLoginSession(state: string, payload: unknown, expiresAt: number): Promise<void> {
-    writeLoginSession(this.ctx.storage.sql, state, JSON.stringify(payload), expiresAt)
+    await saveLoginSessionEncrypted(
+      this.ctx.storage.sql, this.env.CREDENTIAL_KEY, state, payload, expiresAt,
+    )
   }
 
-  /**
-   * 读登录会话（已过期视为不存在）。
-   *
-   * ⚠️ 同 `getCredential`：返回 `unknown`，泛型不透传 DO RPC。
-   */
+  /** 读登录会话（已过期视为不存在；存量明文会话读后就地升级）。 */
   async getLoginSession(state: string, now: number): Promise<unknown | undefined> {
-    const raw = readLoginSession(this.ctx.storage.sql, state, now)
-    return raw === undefined ? undefined : JSON.parse(raw)
+    return await getLoginSessionDecrypted(this.ctx.storage.sql, this.env.CREDENTIAL_KEY, state, now)
   }
 
-  /** 删除登录会话（完成或放弃后清理）。 */
+  /** 原子消费登录会话（读出即删，第二次必得 undefined）。 */
+  async consumeLoginSession(state: string, now: number): Promise<unknown | undefined> {
+    return await consumeLoginSessionDecrypted(this.ctx.storage.sql, this.env.CREDENTIAL_KEY, state, now)
+  }
+
+  /** 删除登录会话（完成或放弃后清理；新旧两种 key 都删）。 */
   async removeLoginSession(state: string): Promise<void> {
-    deleteLoginSession(this.ctx.storage.sql, state)
+    await removeLoginSessionBoth(this.ctx.storage.sql, state)
   }
 
   /** 清理过期登录会话。 */
   async pruneLoginSessions(now: number): Promise<number> {
     return pruneLoginSessions(this.ctx.storage.sql, now)
+  }
+
+  // ─────────────────────── 续期租约 ───────────────────────
+
+  /**
+   * 尝试获取续期租约（跨 isolate 互斥，见 store/db.ts 的说明）。
+   * @returns 是否抢到。抢不到说明别的 isolate 正在续期同一账号。
+   */
+  async tryAcquireRefreshLease(uid: string, owner: string, ttlMs: number, now: number): Promise<boolean> {
+    return tryAcquireRefreshLease(this.ctx.storage.sql, uid, owner, now + ttlMs, now)
+  }
+
+  /** 释放续期租约（只删自己那把）。 */
+  async releaseRefreshLease(uid: string, owner: string): Promise<void> {
+    releaseRefreshLease(this.ctx.storage.sql, uid, owner)
   }
 
   // ─────────────────────── 模型开关 ───────────────────────

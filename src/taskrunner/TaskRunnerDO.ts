@@ -33,9 +33,9 @@
 
 import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
-import { migrate, readProgress, writeProgress } from '../store/db.js'
+import { deleteProgress, migrate, readProgress, writeProgress } from '../store/db.js'
 import { executeAction, type ActionContext, type ActionResult } from './actions.js'
-import { GAP, needsCredentialFetch, effectiveAccessToken, type RunContext, type RunState, type TaskStep } from './steps.js'
+import { GAP, sanitizeRunContext, type RunContext, type RunState, type TaskStep } from './steps.js'
 
 export class TaskRunnerDO extends DurableObject<Env> {
   /** 当前运行状态（内存镜像；权威副本在 SQLite）。 */
@@ -59,6 +59,14 @@ export class TaskRunnerDO extends DurableObject<Env> {
   async start(uid: string, steps: TaskStep[], context: RunContext, now: number): Promise<RunState> {
     const existing = await this.load(uid)
     if (existing !== undefined && !existing.finished && existing.queue.length > 0) {
+      // 幂等续跑也要顺手清洗存量 context 里的明文令牌（见 alarm 里的说明），
+      // 不能等到下一步 alarm 才清 —— 队列可能排在很久之后。
+      const raw = await this.ctx.storage.get<unknown>('context')
+      const clean = sanitizeRunContext(raw)
+      if (clean !== undefined && raw !== null && typeof raw === 'object'
+        && 'accessToken' in (raw as Record<string, unknown>)) {
+        await this.ctx.storage.put('context', clean)
+      }
       return existing
     }
 
@@ -71,7 +79,10 @@ export class TaskRunnerDO extends DurableObject<Env> {
       startedAt: now,
       updatedAt: now,
     }
-    await this.ctx.storage.put('context', context)
+    // ⚠️ 落盘前清洗：上下文绝不含令牌（旧调用方若仍传 accessToken 在此丢弃）。
+    const clean = sanitizeRunContext(context)
+    if (clean === undefined) throw new Error('任务运行上下文不合法（缺 uid/realm）')
+    await this.ctx.storage.put('context', clean)
     await this.save(state)
 
     // 立即排一次 alarm；**真正的执行在 alarm handler 里**，不在本次调用里。
@@ -99,6 +110,25 @@ export class TaskRunnerDO extends DurableObject<Env> {
   }
 
   /**
+   * 彻底清理该账号的任务状态（删账号时调用）。
+   *
+   * 删：待执行队列/进度、运行上下文、currentUid 指针与已排的 alarm。
+   * ⚠️ DO 按 uid 命名（一账号一实例），故这里清的只会是该账号自己的状态；
+   * realm 不参与命名，删哪个分片的账号都调同一个实例。
+   * 残余竞态：若 alarm 恰在执行一步，purge 后那一步收尾仍可能回写进度 ——
+   * 账号与凭据已删，后续步取不到凭据只会 401 结束，不会复活账号。
+   */
+  async purge(uid: string): Promise<void> {
+    await this.ctx.storage.deleteAlarm()
+    deleteProgress(this.ctx.storage.sql, uid)
+    await this.ctx.storage.delete('context')
+    const currentUid = await this.ctx.storage.get<string>('currentUid')
+    if (currentUid === uid) await this.ctx.storage.delete('currentUid')
+    this.run = undefined
+    this.context = undefined
+  }
+
+  /**
    * alarm 处理器：**每次只执行一步**。
    *
    * ## 为什么严格只做一步
@@ -123,7 +153,8 @@ export class TaskRunnerDO extends DurableObject<Env> {
     if (step === undefined) return
 
     const now = Date.now()
-    const context = await this.ctx.storage.get<RunContext>('context')
+    const rawContext = await this.ctx.storage.get<unknown>('context')
+    const context = sanitizeRunContext(rawContext)
 
     if (context === undefined) {
       // 上下文缺失是**状态损坏**，不能静默跳过 —— 那会让任务永远卡在队列头部。
@@ -132,30 +163,26 @@ export class TaskRunnerDO extends DurableObject<Env> {
       await this.save(state)
       return
     }
+    // ⚠️ 存量兼容：PR2 之前持久化的 context 带明文 accessToken。
+    // 读到即清洗回写（旧令牌尽快从 storage 消失），任务本身不中断 ——
+    // 本步改从账号池现取凭据，效果与旧令牌等价且更新。
+    if (
+      rawContext !== null && typeof rawContext === 'object'
+      && 'accessToken' in (rawContext as Record<string, unknown>)
+    ) {
+      await this.ctx.storage.put('context', context)
+    }
 
     let result: ActionResult
     try {
-      // ⚠️ Cron 扇出时刻意**不读凭据**（`src/index.ts` 的 scheduled() 传
-      // `accessToken: ''`），因为 Cron 只有 10ms CPU（AGENTS.md §8.2.1），
-      // 在那里解密凭据会超预算。代价是 DO 侧拿到的令牌是空串 ——
-      // 而空串会让**所有**上游请求 401。
-      //
-      // 实测证据（2026-10-04，线上 `/admin/tasks/status`）：10:00 UTC+8 那次
-      // cron growth 运行的 `done[]` 里 `listTasks` / `first_buddy` 全是
-      // `upstream 401` —— 即**自动任务从未真正跑通**，自动签到自然也从未生效。
-      //
-      // 故在这里惰性补取：只有令牌为空时才问账号池要凭据（DO 间串行调用，
-      // 且只在必要时发生）。放在 try 内是为了让取凭据失败也如实落到该步的
-      // error 里，不静默。
-      let accessToken = effectiveAccessToken(context.accessToken, '')
-      if (needsCredentialFetch(context.accessToken)) {
-        const pool = this.env.ACCOUNT_POOL.get(this.env.ACCOUNT_POOL.idFromName(context.realm))
-        const credential = (await pool.getCredential(context.uid)) as { accessToken?: unknown } | undefined
-        accessToken = effectiveAccessToken(
-          context.accessToken,
-          typeof credential?.accessToken === 'string' ? credential.accessToken : '',
-        )
-      }
+      // ⚠️ **每步现取凭据**，上下文里不存令牌（明文 bearer 不落盘）。
+      // 长任务跨多次 alarm，期间凭据可能已被 cron/网关续期 ——
+      // 现取保证用的是当前令牌，而不是入队时那份可能已作废的。
+      // 取不到（账号已删/无凭据）保持空串，让上游如实回 401 并记进该步
+      // error，而不是编造令牌掩盖真实原因。
+      const pool = this.env.ACCOUNT_POOL.get(this.env.ACCOUNT_POOL.idFromName(context.realm))
+      const credential = (await pool.getCredential(context.uid)) as { accessToken?: unknown } | undefined
+      const accessToken = typeof credential?.accessToken === 'string' ? credential.accessToken : ''
 
       const actionContext: ActionContext = {
         uid: context.uid,

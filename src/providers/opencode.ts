@@ -65,6 +65,7 @@ import type {
   ProviderCredential,
   ProviderModel,
 } from './types.js'
+import { credentialFetch, guardedFetcher } from './outbound.js'
 
 // ─────────────────────────── 产品配置 ───────────────────────────
 
@@ -325,7 +326,7 @@ async function loadCapabilities(): Promise<readonly OpencodeModelCapability[]> {
 export function refreshCapabilities(): Promise<void> {
   refreshing ??= (async () => {
     try {
-      const res = await fetch(OPENCODE.modelsDevUrl, { signal: AbortSignal.timeout(20_000) })
+      const res = await credentialFetch(OPENCODE.modelsDevUrl, { signal: AbortSignal.timeout(20_000) })
       if (!res.ok) throw new Error(`http=${res.status}`)
       const entries = parseModelsDevPayload(await res.json())
       if (entries.length === 0) throw new Error('解析结果为空')
@@ -542,7 +543,7 @@ export async function verifyApiKey(
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
 ): Promise<void> {
-  const res = await fetcher(`${OPENCODE.baseUrl}/v1/models`, {
+  const res = await guardedFetcher(fetcher)(`${OPENCODE.baseUrl}/v1/models`, {
     method: 'GET',
     headers: {
       authorization: `Bearer ${apiKey}`,
@@ -916,7 +917,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   // ⚠️ 参考实现会在这里挂 undici 的 per-request `dispatcher`（`proxy`）。
   // Workers **没有 undici 的 Dispatcher**，`fetch` 也没有任何 per-request
   // 代理开关 ⇒ 这条能力整体丢弃。后果见文件头「必须丢掉的一件事」。
-  const res = await fetch(`${OPENCODE.baseUrl}${OPENCODE.chatPath}`, {
+  const res = await credentialFetch(`${OPENCODE.baseUrl}${OPENCODE.chatPath}`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),

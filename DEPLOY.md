@@ -167,7 +167,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/chat/api/status"           # 401
 | 配置项 | 缺省 | 说明 |
 |---|---|---|
 | `MAX_REQUEST_BYTES` | `8388608`（8 MiB） | 数据面请求体上限，**单位是字节**。`0` = 不限制。超限返回可读 413 |
-| `UPSTREAM_CHAT_BASE` / `UPSTREAM_BILLING_BASE` / `UPSTREAM_WEB_BASE` | 见 `wrangler.jsonc` | 上游域名（国内版）。国际版恒用官方域名，不走这里 |
+| `UPSTREAM_CHAT_BASE` / `UPSTREAM_BILLING_BASE` / `UPSTREAM_WEB_BASE` | 见 `wrangler.jsonc` | 上游域名（国内版），**必须 HTTPS**（本地 mock 可用 loopback HTTP，配置不合规会直接报错）。国际版恒用官方域名，不走这里 |
 
 ⚠️ `MAX_REQUEST_BYTES` 只接受**纯十进制整数**。`8MiB` / `1e9` 这类会被当作
 未设置而回落默认 —— 刻意不猜（`Number('0x10')` 是 16，那种「猜对了」反而危险）。

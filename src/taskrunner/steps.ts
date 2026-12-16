@@ -43,16 +43,44 @@ export interface RunState {
   updatedAt: number
 }
 
-/** 执行一步所需的账号上下文（由调用方在 `start` 时一并给出并持久化）。 */
+/**
+ * 执行一步所需的账号上下文（由调用方在 `start` 时一并给出并持久化）。
+ *
+ * ⚠️ **绝不含 accessToken**：令牌是明文 bearer，落 DO storage 等于明文存盘
+ *（PR2 收口）。每步执行时由 TaskRunnerDO 按 uid+realm 向账号池现取当前
+ * 凭据 —— 顺带保证长任务中途续期后用的是新令牌，而不是入队时的旧令牌。
+ */
 export interface RunContext {
-  /** 访问令牌（**不要在日志里打印**）。 */
-  accessToken: string
   /** 上游 uid。 */
   uid: string
   /** 昵称（事件里要用）。 */
   nickname: string
-  /** 日志分组用的 realm。 */
+  /** 账号池分片（取凭据必须回同一分片）。 */
   realm: string
+}
+
+/**
+ * 把任意形状的上下文收敛成 {@link RunContext}，**剥掉一切额外字段**。
+ *
+ * 用途有二：
+ * 1. `start` 入口防御：旧调用方若仍传 `accessToken`，在这里丢弃，
+ *    绝不让它进 storage；
+ * 2. 兼容存量状态：PR2 之前持久化的 context 带明文 `accessToken`，
+ *    alarm 读到时用本函数清洗并回写，进行中的任务不中断、旧令牌被清除。
+ *
+ * 必填字段缺失/类型不符返回 `undefined`（状态损坏，由调用方显式报错）。
+ */
+export function sanitizeRunContext(raw: unknown): RunContext | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  const { uid, nickname, realm } = record
+  if (typeof uid !== 'string' || uid === '') return undefined
+  if (typeof realm !== 'string' || realm === '') return undefined
+  return {
+    uid,
+    nickname: typeof nickname === 'string' ? nickname : '',
+    realm,
+  }
 }
 
 /**
@@ -72,35 +100,3 @@ export const GAP = {
   /** `mpChatEventGap`：mp 对话事件间隔（**必须**够长，否则服务端回滚进度）。 */
   mpChatEvent: 45_000,
 } as const
-
-/**
- * Cron 扇出会不会给出**空令牌**（即 DO 侧需要自己去账号池补取凭据）。
- *
- * ## ⚠️ 为什么这个判据必须存在（实测踩到的静默故障）
- *
- * `src/index.ts` 的 `scheduled()` 只做廉价扇出（Cron 只有 10ms CPU，
- * 见 AGENTS.md §8.2.1），因此**刻意传 `accessToken: ''`**。
- * 而 DO 若直接把空串当 Bearer 发出去，上游对**所有**请求都回 401。
- *
- * 实测证据（2026-10-04，线上 `/admin/tasks/status`）：10:00 UTC+8 那次 cron
- * 运行的 `done[]` 里 `listTasks` / `first_buddy` 的原因清一色是 `upstream 401`
- * —— 也就是说**自动任务从未真正执行过**，「自动签到」自然也从未生效。
- * 用户报的「每日任务/签到不工作」正对应这个状态。
- *
- * 抽成纯函数是为了能被单测钉住：判据只有「是否为空串」，
- * 不依赖网络、DO 或时间。
- */
-export function needsCredentialFetch(contextAccessToken: string): boolean {
-  return contextAccessToken === ''
-}
-
-/**
- * 取本次动作真正该用的令牌。
- *
- * 调用方在 `needsCredentialFetch` 为真时先去账号池取凭据，
- * 取到就用它，取不到（账号无凭据）**保持空串** —— 让上游如实回 401，
- * 而不是拿一个编造的令牌掩盖真实原因。
- */
-export function effectiveAccessToken(contextAccessToken: string, fetchedAccessToken: string): string {
-  return needsCredentialFetch(contextAccessToken) ? fetchedAccessToken : contextAccessToken
-}

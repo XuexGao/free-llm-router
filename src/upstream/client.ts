@@ -18,6 +18,7 @@
  */
 
 import type { HeaderMap } from './headers.js'
+import { credentialFetch } from '../providers/outbound.js'
 
 /** 上游业务信封（所有端点统一形态）。 */
 export interface Envelope<T = unknown> {
@@ -372,7 +373,7 @@ export async function callUpstream<T = unknown>(options: RequestOptions): Promis
 
   let response: Response
   try {
-    response = await fetch(options.url, {
+    response = await credentialFetch(options.url, {
       method: options.method,
       headers: options.headers,
       body: options.body,

@@ -34,18 +34,23 @@
  * 跨 isolate 无法共享锁 —— 那时两边各自持有凭据副本，靠 `putCredential`
  * 的「最后写入者胜」收敛。
  *
- * ⚠️ 这**不是完整解法**。参考实现的做法是在锁内**重读凭据**再判断
- *（`service.ts:363-370`：「加锁续期：拿到锁后重读凭据，只在他处还没续过
- * 的时候真的发请求」）。那需要一个「读最新凭据」的回调，本模块用
- * {@link RefreshGateOptions.readCurrent} 支持它，调用方应尽量提供。
+ * ⚠️ 闸门本身**不是完整解法**：跨 isolate 靠 `refresh-service.ts` 的
+ * DO 租约 + 锁内重读比对补齐。生产调用点应走
+ * `refreshAndPersist` 统一入口，不要直接用本闸门裸调 `provider.refresh`。
  */
 
-/** 闸门 key：`${providerId}\u0000${uid}`。 */
+/** 闸门 key：`${realm}\u0000${providerId}\u0000${uid}`（三维口径，全仓统一）。 */
 export type RefreshGateKey = string
 
-/** 造一个闸门 key（统一分隔符，避免 `a:b` 与 `a` + `b` 撞键）。 */
-export function refreshGateKey(providerId: string, uid: string): RefreshGateKey {
-  return `${providerId}\u0000${uid}`
+/**
+ * 造一个闸门 key（统一分隔符，避免 `a:b` 与 `a` + `b` 撞键）。
+ *
+ * ⚠️ realm 必须入 key：同一 uid 可能同时存在于 cn/global 两个分片
+ * （如国际版与国内版同名账号），只用 provider+uid 会让两个分片的
+ * 续期互相阻塞、甚至共享到对方的结果。
+ */
+export function refreshGateKey(realm: string, providerId: string, uid: string): RefreshGateKey {
+  return `${realm}\u0000${providerId}\u0000${uid}`
 }
 
 /** 一次在飞的续期。 */
@@ -111,16 +116,18 @@ const sharedGate = createRefreshGate<unknown>()
 /**
  * 在共享闸门里执行一次续期。
  *
- * @param providerId 供应商 id（与 uid 一起构成 key）
+ * @param realm 账号池分片（与 providerId、uid 一起构成 key）
+ * @param providerId 供应商 id
  * @param uid 账号 uid
  * @param task 真正的续期逻辑
  */
 export function withRefreshGate<T>(
+  realm: string,
   providerId: string,
   uid: string,
   task: () => Promise<T>,
 ): Promise<T> {
-  return sharedGate.run(refreshGateKey(providerId, uid), task) as Promise<T>
+  return sharedGate.run(refreshGateKey(realm, providerId, uid), task) as Promise<T>
 }
 
 /** 共享闸门当前在飞数量（诊断/测试用）。 */

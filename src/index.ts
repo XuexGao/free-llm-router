@@ -180,6 +180,7 @@ import {
   PROVIDERS,
 } from './providers/index.js'
 import { splitModelName, ProviderError, type ProviderCredential } from './providers/types.js'
+import { refreshAndPersist } from './providers/refresh-service.js'
 import {
   AGGREGATE_AUTO,
   AGGREGATE_PROVIDER_ID,
@@ -423,6 +424,7 @@ async function authorized(request: Request, env: Env): Promise<boolean> {
 async function withRefreshRetry<T>(
   env: Env,
   pool: DurableObjectStub<AccountPoolDO>,
+  realm: string,
   providerId: string,
   credential: ProviderCredential,
   call: (credential: ProviderCredential) => Promise<T>,
@@ -464,8 +466,12 @@ async function withRefreshRetry<T>(
     const provider = findProvider(providerId)
     if (provider?.refresh === undefined) throw error
 
-    const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
-    await pool.putCredential(credential.uid, fresh, Date.now())
+    // ⚠️ 走续期统一入口（单飞 + 重读比对 + DO 租约），不要裸调 refresh：
+    // 目录路径与网关/cron 并发时，同一把一次性 RT 会被消费多次。
+    const fresh = await refreshAndPersist({
+      pool, realm, providerId, credential,
+      refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+    })
     console.warn(`[refresh] ${providerId} 续期成功，已回写凭据`)
     return { credential: fresh, value: await call(fresh) }
   }
@@ -766,6 +772,34 @@ function sessionNumber(payload: Record<string, unknown>, key: string): number | 
 }
 
 /**
+ * 终态落盘前的**原子 claim**：消费掉登录会话（读出即删），防并发双轮询
+ * 重复落盘、回调材料被重放消费。返回 undefined 表示已被别的请求消费。
+ *
+ * ⚠️ claim 后落盘失败必须把载荷 save 回去（见 restoreLoginSession），
+ * 否则一次瞬时失败就让用户整轮登录作废 —— 原有「落盘成功才清会话」
+ * 的重试语义要保留，claim 只是把删除提前到落盘之前并原子化。
+ */
+async function claimLoginSession(
+  pool: DurableObjectStub<AccountPoolDO>,
+  state: string,
+  now: number,
+): Promise<Record<string, unknown> | undefined> {
+  const claimed = (await pool.consumeLoginSession(state, now)) as Record<string, unknown> | undefined
+  return claimed !== null && typeof claimed === 'object' ? claimed : undefined
+}
+
+/** claim 后落盘失败时把会话载荷恢复回去（保留原过期时刻）。 */
+async function restoreLoginSession(
+  pool: DurableObjectStub<AccountPoolDO>,
+  state: string,
+  payload: Record<string, unknown>,
+  now: number,
+): Promise<void> {
+  const expiresAt = sessionNumber(payload, 'expiresAt') ?? (now + 10 * 60 * 1000)
+  await pool.saveLoginSession(state, payload, expiresAt).catch(() => {})
+}
+
+/**
  * 渲染**浏览器回跳登录**的结果页（codearts 与 trae 共用）。
  *
  * ## 为什么是**纯静态 HTML**
@@ -1019,6 +1053,17 @@ async function handleCodeArtsCallback(
     })
   }
 
+  // ⚠️ 回调单次消费：已收到 secret/credential 时重复回跳（刷新、重放）
+  // 不得覆盖已有材料，更不能再触发一轮 ticket 换取。
+  if (sessionString(saved.payload, 'secret') !== '' || saved.payload['credential'] !== undefined) {
+    return loginCallbackPage({
+      status: 200,
+      ok: true,
+      title: '授权已收到，请回到面板',
+      detail: '本次登录的回调已经处理过了，无需重复操作。请切回管理面板查看结果。',
+    })
+  }
+
   const ticketId = sessionString(saved.payload, 'ticketId')
   if (ticketId === '') {
     return loginCallbackPage({
@@ -1224,6 +1269,16 @@ async function handleTraeCallback(
       ok: false,
       title: '登录会话不存在或已过期',
       detail: '会话有效期 10 分钟（浏览器耗时过久会过期）。请回到面板重新点「发起登录」。',
+    })
+  }
+
+  // ⚠️ 回调单次消费：已有 callback 材料时重复回跳不得覆盖（防重放）。
+  if (saved.payload['callback'] !== undefined) {
+    return loginCallbackPage({
+      status: 200,
+      ok: true,
+      title: '授权已收到，请回到面板',
+      detail: '本次登录的回调已经处理过了，无需重复操作。请切回管理面板查看结果。',
     })
   }
 
@@ -1920,6 +1975,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    // ⚠️ 连带 purge TaskRunner 状态：否则删号后任务队列/context 还在，
+    // alarm 会继续拿已删账号跑步（取不到凭据、401 收尾），且「删账号」
+    // 的预期（状态一并消失）不成立。TaskRunner 按 uid 命名，与 realm 无关。
+    // 先 purge 再删凭据/账号：purge 失败时账号还在，用户可重试删除。
+    await env.TASK_RUNNER.get(env.TASK_RUNNER.idFromName(body.uid)).purge(body.uid)
     await pool.removeCredential(body.uid)
     await pool.removeAccount(body.uid)
     return json({ ok: true, removed: body.uid, realm })
@@ -3053,9 +3113,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             message: '请在面板粘贴登录完成后的回调 URL',
           })
         }
-        const result = await persistProviderCredential(env, credential as ProviderCredential, now)
-        await saved.pool.removeLoginSession(state)
-        return json(result)
+        const claimed = await claimLoginSession(saved.pool, state, now)
+        if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+        try {
+          const result = await persistProviderCredential(
+            env, (claimed['credential'] ?? credential) as ProviderCredential, now,
+          )
+          return json(result)
+        } catch (error) {
+          await restoreLoginSession(saved.pool, state, claimed, now)
+          throw error
+        }
       }
       if (saved.payload['kind'] === 'buddy') {
         // ── 设备码登录（buddy 国内版 / workbuddy 国际版），与 `/admin/login/poll` 同口径 ──
@@ -3180,9 +3248,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // ⚠️ 授权码是**一次性**的：已换过就只落盘，不再打上游。
         const existing = saved.payload['credential']
         if (existing !== undefined) {
-          const result = await persistProviderCredential(env, existing as ProviderCredential, now)
-          await saved.pool.removeLoginSession(state)
-          return json(result)
+          // 原子 claim 后落盘：并发双轮询只有一个能消费这份材料。
+          const claimed = await claimLoginSession(saved.pool, state, now)
+          if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+          try {
+            const result = await persistProviderCredential(
+              env, (claimed['credential'] ?? existing) as ProviderCredential, now,
+            )
+            return json(result)
+          } catch (error) {
+            await restoreLoginSession(saved.pool, state, claimed, now)
+            throw error
+          }
         }
         const { exchangeRaccoonAuthorizationCode } = await import('./providers/raccoon.js')
         let credential: ProviderCredential
@@ -3373,9 +3450,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // ⚠️ 授权码是**一次性**的：已换过就只落盘，不再打上游。
         const existing = saved.payload['credential']
         if (existing !== undefined) {
-          const result = await persistProviderCredential(env, existing as ProviderCredential, now)
-          await saved.pool.removeLoginSession(state)
-          return json(result)
+          // 原子 claim 后落盘：并发双轮询只有一个能消费这份材料。
+          const claimed = await claimLoginSession(saved.pool, state, now)
+          if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+          try {
+            const result = await persistProviderCredential(
+              env, (claimed['credential'] ?? existing) as ProviderCredential, now,
+            )
+            return json(result)
+          } catch (error) {
+            await restoreLoginSession(saved.pool, state, claimed, now)
+            throw error
+          }
         }
         const { exchangeGeminiAuthCode } = await import('./providers/gemini.js')
         let credential: ProviderCredential
@@ -3419,9 +3505,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 已换过码：直接落盘（`authCode` 是一次性的，重复换码必然失败）
         const existing = saved.payload['credential']
         if (existing !== undefined) {
-          const result = await persistProviderCredential(env, existing as ProviderCredential, now)
-          await saved.pool.removeLoginSession(state)
-          return json(result)
+          // 原子 claim 后落盘：并发双轮询只有一个能消费这份材料。
+          const claimed = await claimLoginSession(saved.pool, state, now)
+          if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+          try {
+            const result = await persistProviderCredential(
+              env, (claimed['credential'] ?? existing) as ProviderCredential, now,
+            )
+            return json(result)
+          } catch (error) {
+            await restoreLoginSession(saved.pool, state, claimed, now)
+            throw error
+          }
         }
         const { exchangeLobsteraiAuthCode, resolveClientVersion } = await import('./providers/lobsterai.js')
         let credential: ProviderCredential
@@ -3591,7 +3686,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           uid: account.uid,
           nickname: account.nickname,
           realm: account.realm,
-          accessToken: credential.accessToken,
           plan: 'growth',
           // ⚠️ 关键：带上真实对话任务（它们才给积分）。
           // 漏了这个参数，用户点了按钮却拿不到那几个任务的积分。
@@ -3861,7 +3955,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     //
     // ⇒ 与 chat 对齐：**健康的账号优先，坏的跳过**。
     // 只有全部账号都失败时，才回报（并带上最后一个错误供排查）。
-    const candidates: Array<{ pool: DurableObjectStub<AccountPoolDO>; uid: string }> = []
+    const candidates: Array<{ pool: DurableObjectStub<AccountPoolDO>; realm: string; uid: string }> = []
     for (const realm of ['cn', 'global']) {
       const candidatePool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
       const accounts = await candidatePool.listAccounts(realm, Date.now())
@@ -3872,7 +3966,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 重试只会浪费一次请求）。判据与 `pick()` 的健康检查保持一致。
         if (a.disabled === true) continue
         if (a.until > Date.now() || a.breakerUntil > Date.now()) continue
-        candidates.push({ pool: candidatePool, uid: a.uid })
+        candidates.push({ pool: candidatePool, realm, uid: a.uid })
       }
     }
     if (candidates.length === 0) {
@@ -3888,7 +3982,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       if (credential === undefined) continue
       try {
         // ⚠️ 走续期重试：过期令牌不该让用户看到「凭据坏了」
-        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
+        const got = await withRefreshRetry(env, cand.pool, cand.realm, providerId, credential, (c) =>
           bound.listModels(c, AbortSignal.timeout(20_000)),
         )
         models = got.value
@@ -4438,7 +4532,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       uid: account.uid,
       nickname: account.nickname,
       realm: account.realm,
-      accessToken: credential.accessToken,
       plan: planName,
       ...(body.includeRealChat === undefined ? {} : { includeRealChat: body.includeRealChat }),
     })
@@ -4484,7 +4577,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       uid: body.uid,
       nickname: account.nickname,
       realm: account.realm,
-      accessToken: credential.accessToken,
       plan: body.plan ?? 'daily',
       ...(body.includeRealChat === undefined ? {} : { includeRealChat: body.includeRealChat }),
     })
@@ -4583,7 +4675,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 实测踩到：raccoon 的 access token 过期后，/v1/models 直接把它
         // 归到 errors 里，客户端看到的是「这家没有模型」——
         // 而它其实只需要续期一次就恢复。
-        const { value: models } = await withRefreshRetry(env, pool, providerId, credential, (c) =>
+        const { value: models } = await withRefreshRetry(env, pool, picked.realm, providerId, credential, (c) =>
           bound.listModels(c, AbortSignal.timeout(20_000)),
         )
         for (const m of models) {
@@ -4835,7 +4927,6 @@ async function startRun(
     uid: string
     nickname: string
     realm: string
-    accessToken: string
     plan: 'daily' | 'growth'
     /** ⚠️ 显式开启才会跑「需要真实对话」的任务（会消耗配额）。 */
     includeRealChat?: boolean
@@ -4844,19 +4935,15 @@ async function startRun(
   const steps: TaskStep[] = planByName(input.plan, {
     ...(input.includeRealChat === undefined ? {} : { includeRealChat: input.includeRealChat }),
   })
+  // ⚠️ 上下文不带令牌：TaskRunnerDO 每步向账号池现取（明文 bearer 不落盘）。
   const context: RunContext = {
     uid: input.uid,
     nickname: input.nickname,
     realm: input.realm,
-    accessToken: input.accessToken,
   }
   const stub = env.TASK_RUNNER.get(env.TASK_RUNNER.idFromName(input.uid))
   await stub.start(input.uid, steps, context, Date.now())
-  return {
-    ok: true,
-    queued: steps.length,
-    note: input.accessToken === '' ? '未提供 accessToken，需要凭据的动作会失败（凭据存储见第 4 步）' : undefined,
-  }
+  return { ok: true, queued: steps.length }
 }
 
 /**
@@ -5021,8 +5108,11 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
       if (!dueByExpiry && !dueByKeepAlive) continue
 
       try {
-        const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
-        await pool.putCredential(account.uid, fresh, now)
+        // ⚠️ 走续期统一入口：cron 与请求路径并发时不能重复消费一次性 RT。
+        await refreshAndPersist({
+          pool, realm, providerId, credential,
+          refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+        })
         console.log(
           `[cron] ${providerId} ${account.uid} 主动续期成功`
             + `（${dueByExpiry ? '临近过期' : '保活'}，原过期于 ${new Date(expiresAt).toISOString()}）`,
@@ -5095,7 +5185,6 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
         uid: account.uid,
         nickname: account.nickname,
         realm: account.realm,
-        accessToken: '',
         plan,
       })
     } catch (error) {

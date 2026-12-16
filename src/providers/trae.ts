@@ -64,6 +64,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { credentialFetch, guardedFetcher } from './outbound.js'
 
 // ── 端点与产品常量（逐个对应源实现，勿凭空改） ──
 
@@ -1099,7 +1100,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   let upstream: Response
   try {
-    upstream = await fetch(`${TRAE_AGENT_HOST}${TRAE_CHAT_PATH}`, {
+    upstream = await credentialFetch(`${TRAE_AGENT_HOST}${TRAE_CHAT_PATH}`, {
       method: 'POST',
       headers: await traeSOLOHeaders(credential, true),
       body: JSON.stringify(body),
@@ -1166,7 +1167,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
   let payload: unknown
   try {
-    const res = await fetch(`${TRAE_AGENT_HOST}${TRAE_BATCH_MODELS_PATH}`, {
+    const res = await credentialFetch(`${TRAE_AGENT_HOST}${TRAE_BATCH_MODELS_PATH}`, {
       method: 'POST',
       headers: await traeSOLOHeaders(credential, false),
       body: JSON.stringify({
@@ -1467,7 +1468,7 @@ async function postUgJson(
   signal: AbortSignal,
 ): Promise<TraePostResult> {
   try {
-    const res = await fetch(`${TRAE_UG_HOST}${path}`, {
+    const res = await credentialFetch(`${TRAE_UG_HOST}${path}`, {
       method: 'POST',
       headers: await traeCheckinHeaders(credential),
       body,
@@ -1738,7 +1739,7 @@ async function refresh(credential: ProviderCredential, signal: AbortSignal): Pro
 
   let res: Response
   try {
-    res = await fetch(`${TRAE_OAUTH_HOST}${TRAE_EXCHANGE_PATH}`, {
+    res = await credentialFetch(`${TRAE_OAUTH_HOST}${TRAE_EXCHANGE_PATH}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2466,7 +2467,7 @@ async function traePostJson(
 ): Promise<TraeJsonResult> {
   let res: Response
   try {
-    res = await fetcher(url, {
+    res = await guardedFetcher(fetcher)(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

@@ -41,7 +41,7 @@ import {
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
 import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
 // ⚠️ 续期单飞闸门（跨供应商）：同一账号并发续期会互相作废一次性 RT。
-import { withRefreshGate } from '../providers/refresh-gate.js'
+import { refreshAndPersist } from '../providers/refresh-service.js'
 import { bindBuddy } from '../providers/buddy.js'
 import {
   AGGREGATE_AUTO,
@@ -59,6 +59,7 @@ import { settleUsage, type SubkeyContext } from './authz.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import type { UsageRecord } from '../store/usage.js'
+import { credentialFetch } from '../providers/outbound.js'
 
 /**
  * **流空闲超时**：上游多久没有送出任何字节就判定为挂住。
@@ -88,7 +89,7 @@ export const STREAM_IDLE_TIMEOUT_MS = 120_000
  * ## 🔴 为什么必须有（真实缺陷，2026-12-13，后端审计 P1）
  *
  * `STREAM_IDLE_TIMEOUT_MS` 只包住**读体**循环（`readWithIdleTimeout`），
- * 而 `await fetch(...)` / `await provider.chat(...)` 这一行**完全没有上限**。
+ * 而 `await credentialFetch(...)` / `await provider.chat(...)` 这一行**完全没有上限**。
  *
  * 上游若「接受了 TCP/QUIC 连接但永不发响应头」（网关排队、节点半死、连接半开），
  * 那个 await 就一直挂着：Workers 对 HTTP 请求**没有硬墙钟**
@@ -940,7 +941,7 @@ export async function handleChatCompletions(
      */
     const headerWait = upstreamSignal(request)
     try {
-      upstream = await fetch(`${bases.chat}/v2/chat/completions`, {
+      upstream = await credentialFetch(`${bases.chat}/v2/chat/completions`, {
         method: 'POST',
         // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
         // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
@@ -1527,11 +1528,11 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(0, message) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
-          const fresh = await withRefreshGate(providerId, picked.uid, () =>
-            provider.refresh!(credential, AbortSignal.timeout(30_000)),
-          )
-          await pool.putCredential(picked.uid, fresh, Date.now())
+          // ⚠️ 走续期统一入口：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await refreshAndPersist({
+            pool, realm: activeRealm, providerId, credential,
+            refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+          })
           refreshedDuringRetry = true
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           headerWait = upstreamSignal(request)
@@ -1690,12 +1691,12 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(upstream.status, text) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
-          const fresh = await withRefreshGate(providerId, picked.uid, () =>
-            provider.refresh!(credential, AbortSignal.timeout(30_000)),
-          )
-          await pool.putCredential(picked.uid, fresh, Date.now())
-            refreshedDuringRetry = true
+          // ⚠️ 走续期统一入口：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await refreshAndPersist({
+            pool, realm: activeRealm, providerId, credential,
+            refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+          })
+          refreshedDuringRetry = true
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
           headerWait = upstreamSignal(request)

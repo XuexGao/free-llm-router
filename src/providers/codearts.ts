@@ -58,6 +58,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { credentialFetch, guardedFetcher } from './outbound.js'
 
 // ── 端点常量 ──
 
@@ -582,7 +583,7 @@ async function signedGet(
     for (const [key, value] of Object.entries(unsignedHeaders)) headers.set(key, value)
   }
   try {
-    const res = await fetch(url, { method: 'GET', headers, signal })
+    const res = await credentialFetch(url, { method: 'GET', headers, signal })
     if (!res.ok) return undefined
     return (await res.json()) as unknown
   } catch {
@@ -1219,7 +1220,7 @@ export async function fetchCodeArtsTicket(
 
   let response: Response
   try {
-    response = await fetcher(url, {
+    response = await guardedFetcher(fetcher)(url, {
       method: 'GET',
       headers: {
         'Content-Type': 'application/json;charset=UTF-8',
@@ -1494,7 +1495,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
     headers.set('Chat-Id', crypto.randomUUID().replaceAll('-', ''))
     headers.set('Session-Id', crypto.randomUUID().replaceAll('-', ''))
     headers.set('lang', 'en')
-    return await fetch(url, { method: 'POST', headers, body: payload, signal: request.signal })
+    return await credentialFetch(url, { method: 'POST', headers, body: payload, signal: request.signal })
   }
 
   let response: Response
@@ -1642,7 +1643,7 @@ async function signedSnapRequest(
     const headers = signedHeadersToHeaders(signed)
     for (const [key, value] of Object.entries(SNAP_UNSIGNED_HEADERS)) headers.set(key, value)
 
-    const res = await fetch(url, {
+    const res = await credentialFetch(url, {
       method,
       headers,
       ...(body === undefined ? {} : { body }),
@@ -2008,7 +2009,7 @@ async function refresh(credential: ProviderCredential, signal: AbortSignal): Pro
 
   let res: Response
   try {
-    res = await fetch(CODEARTS_STS_TOKEN_ENDPOINT, {
+    res = await credentialFetch(CODEARTS_STS_TOKEN_ENDPOINT, {
       method: 'POST',
       headers: {
         DPoP: dpop,
@@ -2275,7 +2276,7 @@ async function fetchCallerIdentity(
 ): Promise<{ id: string; name: string; domainId: string } | undefined> {
   const url = 'https://sts.cn-north-4.myhuaweicloud.com/v5/caller-identity'
   const signed = await signRequestHuawei(ak, sk, securityToken, 'GET', url, new Uint8Array())
-  const res = await fetcher(url, { method: 'GET', headers: signedHeadersToHeaders(signed), signal })
+  const res = await guardedFetcher(fetcher)(url, { method: 'GET', headers: signedHeadersToHeaders(signed), signal })
   if (!res.ok) return undefined
   const parsed = (await res.json()) as unknown
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
@@ -2353,7 +2354,7 @@ export async function exchangeCodeArtsAuthorizationCode(
 
   let res: Response
   try {
-    res = await fetcher(CODEARTS_STS_TOKEN_ENDPOINT, {
+    res = await guardedFetcher(fetcher)(CODEARTS_STS_TOKEN_ENDPOINT, {
       method: 'POST',
       headers: { DPoP: dpop, 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),

@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 
 import { startMinimaxLogin, pollMinimaxLoginOnce, minimaxSiteFor } from '../src/providers/minimax.ts'
 import { refreshMinimax } from '../src/providers/minimax.ts'
+import { refreshAndPersist } from '../src/providers/refresh-service.ts'
 
 /** 造一个可控的 fetch 桩。 */
 function stubFetch(handler: (url: string, init: RequestInit) => Response | Promise<Response>): typeof fetch {
@@ -235,11 +236,18 @@ test('🔴 MiniMax 续期：同一账号并发只发一次上游请求', async (
     accessToken: 'mmoat_old', refreshToken: 'mmort_old', expiresAt: Date.now(),
     extras: {},
   }
-  const [a, b, c] = await Promise.all([
-    refreshMinimax(credential, AbortSignal.timeout(5_000), fetcher, 'minimax'),
-    refreshMinimax(credential, AbortSignal.timeout(5_000), fetcher, 'minimax'),
-    refreshMinimax(credential, AbortSignal.timeout(5_000), fetcher, 'minimax'),
-  ])
+  // ⚠️ 单飞由统一入口 refreshAndPersist 负责（PR2 移除了 minimax 内层闸门，
+  // 避免内外同 key 自死锁）。这里经统一入口并发续期，验证只打一次上游且不死锁。
+  let stored: unknown = credential
+  const pool = {
+    getCredential: async () => stored,
+    putCredential: async (_uid: string, fresh: unknown) => { stored = fresh },
+  }
+  const refreshViaService = () => refreshAndPersist({
+    pool, realm: 'cn', providerId: 'minimax', credential,
+    refresh: (c) => refreshMinimax(c, AbortSignal.timeout(5_000), fetcher, 'minimax'),
+  })
+  const [a, b, c] = await Promise.all([refreshViaService(), refreshViaService(), refreshViaService()])
   assert.equal(calls, 1, `并发续期只应打一次上游，实际 ${calls} 次`)
   assert.equal(a.accessToken, 'mmoat_new')
   assert.equal(b.accessToken, 'mmoat_new')

@@ -81,7 +81,8 @@ test('⚠️ 失败后闸门必须释放（否则该账号再也续不了）', a
 test('⚠️ key 分隔符必须避免撞键', () => {
   // `providerId='a:b', uid='c'` 与 `providerId='a', uid='b:c'`
   // 用 ':' 拼会撞成同一个 key ⇒ 两个不同账号共享一把锁。
-  assert.notEqual(refreshGateKey('a:b', 'c'), refreshGateKey('a', 'b:c'))
+  assert.notEqual(refreshGateKey('cn', 'a:b', 'c'), refreshGateKey('cn', 'a', 'b:c'))
+  assert.notEqual(refreshGateKey('cn', 'p', 'u'), refreshGateKey('global', 'p', 'u'), 'realm 必须入 key')
 })
 
 test('🔴 跨供应商共享闸门：同 uid 不同供应商不得互相阻塞', async () => {
@@ -101,8 +102,8 @@ test('🔴 跨供应商共享闸门：同 uid 不同供应商不得互相阻塞'
     return 'b'
   }
   const [a, b] = await Promise.all([
-    withRefreshGate('minimax', 'same-uid', slowA),
-    withRefreshGate('raccoon', 'same-uid', fastB),
+    withRefreshGate('cn', 'minimax', 'same-uid', slowA),
+    withRefreshGate('cn', 'raccoon', 'same-uid', fastB),
   ])
   assert.equal(a, 'a')
   assert.equal(b, 'b')

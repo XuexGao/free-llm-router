@@ -30,7 +30,7 @@
  * - 模型 id 是裸的（无 `provider/` 前缀），与既有用户兼容。
  */
 
-import { type Env } from '../env.js'
+import { resolveUpstream, type Env } from '../env.js'
 import { cliChatHeaders, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { extractModels, type OpenAiModel } from '../gateway/models.js'
 import { prepareChatBody, sanitizeChatBody } from '../gateway/payload.js'
@@ -47,6 +47,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { credentialFetch } from './outbound.js'
 
 /** 变体标识。 */
 export type BuddyVariant = 'buddy' | 'workbuddy'
@@ -249,20 +250,18 @@ export function toProviderModels(models: OpenAiModel[]): ProviderModel[] {
 /** 构造一个变体的 Provider（绑定该变体的域名）。 */
 export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
   /** 国内版允许被 env 覆盖（本地调试指向 mock）；国际版恒用官方域名。 */
+  // ⚠️ env 覆盖必须走 resolveUpstream 的 HTTPS 校验（本地 mock 用 loopback），
+  // 不能裸读 env —— 否则把 UPSTREAM_*_BASE 写成 http:// 就能让凭据明文外发。
   const bases =
     config.id === BUDDY_CN.id && env !== undefined
-      ? {
-          chat: env.UPSTREAM_CHAT_BASE || config.chatBase,
-          billing: env.UPSTREAM_BILLING_BASE || config.billingBase,
-          web: env.UPSTREAM_WEB_BASE || config.webBase,
-        }
+      ? resolveUpstream(env)
       : { chat: config.chatBase, billing: config.billingBase, web: config.webBase }
 
   async function listModels(credential: ProviderCredential): Promise<ProviderModel[]> {
     const machineId = await deriveDeviceId(credential.uid, 'machine')
     const sessionId = await deriveDeviceId(credential.uid, 'session')
 
-    const res = await fetch(`${bases.chat}/v3/config`, {
+    const res = await credentialFetch(`${bases.chat}/v3/config`, {
       method: 'GET',
       headers: cliChatHeaders({
         uid: credential.uid,
@@ -312,7 +311,7 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
       })
     }
 
-    return await fetch(`${bases.chat}/v2/chat/completions`, {
+    return await credentialFetch(`${bases.chat}/v2/chat/completions`, {
       method: 'POST',
       // ⚠️ **chat 用参考实现口径的头**（11 个），不是 Go 侧那套。
       //
