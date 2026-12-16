@@ -862,11 +862,19 @@ const TOOLS: readonly ServerTool[] = [
       if (min > max) throw new Error('min 不能大于 max')
       const count = Math.round(optionalNumber(args, 'count', 1, 1, 20))
       const span = max - min + 1
+      // ⚠️ 采样源是 32 位无符号整数（共 2^32 个取值）：span 超过它时
+      // 拒绝采样上限会算成 0，循环条件恒真 ⇒ 确定性死循环打满 CPU。
+      // 明确拒绝并说清上限，而不是悄悄截断范围（那会改变分布语义）。
+      if (span > 2 ** 32) {
+        throw new Error('随机数范围过大：max - min + 1 不能超过 4294967296（2^32），请缩小范围')
+      }
       const out: number[] = []
       for (let i = 0; i < count; i += 1) {
-        // 拒绝采样消除取模偏置（span 很小时偏置不可忽略）
+        // 拒绝采样消除取模偏置（span 很小时偏置不可忽略）。
+        // ⚠️ 基数必须是 2^32（取值个数）而非 0xffffffff（最大值）：
+        // span 恰为 2^32 时后者会把上限算成 0，同样死循环。
         const buf = new Uint32Array(1)
-        const limit = Math.floor(0xffffffff / span) * span
+        const limit = Math.floor(2 ** 32 / span) * span
         let value = 0
         do {
           crypto.getRandomValues(buf)

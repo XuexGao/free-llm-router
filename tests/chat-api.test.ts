@@ -923,3 +923,47 @@ test('客户端自带非法 id 时改用服务端生成的（不拒绝，但也�
   assert.ok(/^c[0-9a-f]{24}$/.test(id), `应是合法 id，得到 ${id}`)
   for (const holder of env.__stores.values()) holder.db.close()
 })
+
+test('🔴 /chat 请求体超限必须流式拦截（无 content-length、按字节计、超限即停读）', async () => {
+  const { env, key } = await setup()
+  // 10 个 1 MiB chunk、无 content-length：旧实现 request.text() 全量读入后才查，
+  // 且按 UTF-16 长度预判。流式版应在第 5 个 chunk（累计 >4 MiB）后取消。
+  let pulled = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulled += 1
+      if (pulled > 10) {
+        controller.close()
+        return
+      }
+      controller.enqueue(new Uint8Array(1024 * 1024).fill(0x61))
+    },
+  })
+  const request = new Request('https://example.com/chat/api/conversations', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: stream,
+    // Node 的 fetch 要求流式 body 显式声明 duplex
+    duplex: 'half',
+  } as RequestInit)
+  const res = await handleChatApi(request, env, '/chat/api/conversations')
+  assert.equal(res?.status, 413, '超限请求体必须回 413')
+  const body = await readJson(res)
+  assert.equal((body.error as Record<string, unknown>).code, 'request_too_large')
+  assert.ok(pulled <= 6, `超限后应立即停止读取，实际拉取了 ${pulled} 个 chunk`)
+  for (const holder of env.__stores.values()) holder.db.close()
+})
+
+test('🔴 /chat 请求体按 UTF-8 字节计上限（中文不能绕过）', async () => {
+  const { env, key } = await setup()
+  // 150 万个汉字：UTF-16 长度 1.5M（< 4 MiB 上限的字符数），
+  // 但 UTF-8 字节约 4.5 MB（> 4 MiB）。旧实现按字符长度预判会放行。
+  const res = await handleChatApi(
+    req('/chat/api/conversations', {
+      method: 'POST', key, body: { title: '中'.repeat(1_500_000), model: 'm' },
+    }),
+    env, '/chat/api/conversations',
+  )
+  assert.equal(res?.status, 413, '字节数超限必须回 413')
+  for (const holder of env.__stores.values()) holder.db.close()
+})

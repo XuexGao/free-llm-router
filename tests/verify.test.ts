@@ -391,3 +391,25 @@ test('🔴 计划里必须有 acceptPending（上游只给「已接受」的任�
   assert.ok(registered.includes('acceptPending'),
     `⚠️ actions.ts 的 ACTIONS 表里必须有 acceptPending，实际有：${registered.join(', ')}`)
 })
+
+test('🔴 签到 inactive（无领取资格）不得报成功、不得记录签到日', async () => {
+  const { executeAction } = await import('../src/taskrunner/actions.ts')
+  const recorded: string[] = []
+  const env = makeCheckinEnv(recorded)
+  const original = globalThis.fetch
+  globalThis.fetch = (async () =>
+    new Response('{"code":41000,"msg":"活动未开始"}', {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })) as unknown as typeof fetch
+  try {
+    const r = await executeAction({ code: 'checkin', action: 'checkin', delayMs: 0 }, {
+      uid: 'u1', nickname: 'n', realm: 'cn', accessToken: 't', now: Date.now(),
+    }, env)
+    assert.equal(r.ok, false, 'inactive 不是签到成功')
+    assert.match(r.detail, /无领取资格/, `应说明无领取资格：${r.detail}`)
+    assert.equal(recorded.length, 0, 'inactive 不得记录签到日（否则面板误报已签）')
+  } finally {
+    globalThis.fetch = original
+  }
+})

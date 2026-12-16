@@ -387,6 +387,9 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
       return {
         alreadyDone: false,
         gained: 0,
+        // ⚠️ 必须带 inactive 标志：只靠 alreadyDone/gained 无法与
+        // 「签到成功但 0 积分」区分，调用方会误记签到日与成功数。
+        inactive: true,
         // ⚠️ 文案要说清「这不是故障」，否则用户会以为签到坏了
         detail: `当前无领取资格（活动未开始或已结束）：${r.inactiveReason ?? ''}`.trim(),
       }

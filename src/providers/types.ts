@@ -150,6 +150,12 @@ export interface CheckinResult {
   gained: number
   /** 可读说明。 */
   detail: string
+  /**
+   * 本次**无领取资格**（活动未开始/已结束等）—— 第三态：
+   * 既不是签到成功，也不是今日已签到。调用方不得据此记录签到日，
+   * 也不得把结果计入成功数。
+   */
+  inactive?: boolean
 }
 
 /**

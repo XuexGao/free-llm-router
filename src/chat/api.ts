@@ -23,7 +23,7 @@
 
 import type { Env } from '../env.js'
 import { authenticate, clientIpOf } from '../gateway/authz.js'
-import { jsonError } from '../gateway/http.js'
+import { jsonError, readBodyCapped } from '../gateway/http.js'
 import { hashApiKey } from '../store/apikeys.js'
 import type { ChatStoreDO } from './ChatStoreDO.js'
 import { chatPartitionName, isChatPartitionName } from './tenant.js'
@@ -141,9 +141,12 @@ function normalizeToolResults(raw: unknown): Array<{
 /**
  * 读请求体（带上限）。
  *
- * ⚠️ 自己实现而不复用 `readJsonCapped`：那个的上限来自 `MAX_REQUEST_BYTES`
- *（数据面配置，缺省 8 MiB），而聊天元数据的合理上限是 4 MiB —— 且**永远**
- * 不该接受 8 MiB 的标题/消息。两个不同语义的上限不该共用一个配置项。
+ * ⚠️ 上限用聊天自己的 `MAX_CHAT_BODY_BYTES`（4 MiB），不共用数据面的
+ * `MAX_REQUEST_BYTES`（缺省 8 MiB）—— 两个不同语义的上限不该共用配置项。
+ * 但**流式计数读取**复用网关的 `readBodyCapped`：原实现先
+ * `request.text()` 全量读入再查长度，无/谎报 content-length 时超大体
+ * 会先吃满内存才被判超限，等于没限。流式版逐块按字节累计、超限立即
+ * cancel，且中文按 UTF-8 字节计（旧版按 UTF-16 长度预判还会漏判）。
  */
 async function readBody(request: Request): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
   const declared = request.headers.get('content-length')
@@ -156,23 +159,17 @@ async function readBody(request: Request): Promise<{ ok: true; value: Record<str
       }
     }
   }
-  let text: string
-  try {
-    text = await request.text()
-  } catch {
-    return { ok: false, response: fail(400, '无法读取请求体（连接中断）', 'invalid_request_error') }
+  const capped = await readBodyCapped(request, MAX_CHAT_BODY_BYTES)
+  if (!capped.ok) {
+    // 错误形状保持聊天 API 既有口径（413 文案不提数据面的环境变量）
+    return capped.response.status === 413
+      ? {
+          ok: false,
+          response: fail(413, `请求体过大（上限 ${Math.round(MAX_CHAT_BODY_BYTES / 1024 / 1024)} MiB）`, 'request_too_large'),
+        }
+      : { ok: false, response: fail(400, '无法读取请求体（连接中断）', 'invalid_request_error') }
   }
-  // ⚠️ 用 UTF-16 长度做廉价预判（一个码元最多 3 字节），只有接近上限时才真编码。
-  // 这是 `readJsonCapped` 里同一取舍的复用 —— 不为量一个数而编码整个 body。
-  if (text.length > MAX_CHAT_BODY_BYTES) {
-    const bytes = new TextEncoder().encode(text).length
-    if (bytes > MAX_CHAT_BODY_BYTES) {
-      return {
-        ok: false,
-        response: fail(413, `请求体过大（上限 ${Math.round(MAX_CHAT_BODY_BYTES / 1024 / 1024)} MiB）`, 'request_too_large'),
-      }
-    }
-  }
+  const text = new TextDecoder('utf-8').decode(capped.value)
   if (text.trim() === '') return { ok: true, value: {} }
   try {
     const parsed = JSON.parse(text) as unknown

@@ -861,6 +861,9 @@ export async function handleMessages(
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(chatBody),
+    // ⚠️ 必须传客户端取消信号：不传则客户端断开后上游继续生成浪费额度，
+    // 且下游 enqueue 抛错可能误罚健康账号。
+    signal: request.signal,
   })
   const inner = await handleChatCompletions(chatRequest, env, realm, ctx, subkey)
 
