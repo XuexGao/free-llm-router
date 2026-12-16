@@ -532,7 +532,18 @@ function readDisplayMath(lines, i) {
   return undefined
 }
 
-export function renderMarkdown(text) {
+/**
+ * 引用嵌套深度上限。
+ *
+ * ⚠️ 引用是**递归**渲染的：`> > > …` 每多一层就多一层调用栈。
+ * 实测 3000 层（约 6000 字符，远低于消息上限）即 RangeError，
+ * 且调用方无错误边界时会让整个会话打不开、生成中回答丢失。
+ * 正常文档引用嵌套不超过个位数，32 层绰绰有余；超限后降级为
+ * 普通段落纯文本（内容不丢，只是不再套 blockquote）。
+ */
+const MAX_QUOTE_DEPTH = 32
+
+export function renderMarkdown(text, depth = 0) {
   const fragment = document.createDocumentFragment()
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
 
@@ -663,9 +674,16 @@ export function renderMarkdown(text) {
         quoted.push((lines[i] ?? '').replace(/^\s{0,3}>\s?/, ''))
         i += 1
       }
+      if (depth >= MAX_QUOTE_DEPTH) {
+        // 超限降级：按普通段落渲染剩余文本，不再递归（防栈溢出）
+        const p = el('p')
+        p.textContent = quoted.join('\n')
+        fragment.appendChild(p)
+        continue
+      }
       const quote = el('blockquote')
-      // 递归渲染引用内部（支持引用里再放列表/代码）
-      quote.appendChild(renderMarkdown(quoted.join('\n')))
+      // 递归渲染引用内部（支持引用里再放列表/代码），深度逐层递增
+      quote.appendChild(renderMarkdown(quoted.join('\n'), depth + 1))
       fragment.appendChild(quote)
       continue
     }

@@ -1125,3 +1125,30 @@ test('⚠️ 工具卡片必须展示参数与结果（用户要能验证回答�
   assert.ok(code.includes('调用参数'), '卡片要显示调用参数')
   assert.ok(code.includes('返回结果'), '卡片要显示返回结果')
 })
+
+test('🔴 Markdown 深层引用不得栈溢出（超限降级，内容不丢）', () => {
+  // 3000 层引用：原实现递归渲染直接 RangeError，整个会话打不开
+  const deep = `${'> '.repeat(3000)}深层内容`
+  const [result] = renderCases([deep])
+  assert.ok(result !== undefined)
+  assert.ok(
+    result.visibleText.includes('深层内容'),
+    `降级后内容必须保留：${result.visibleText.slice(0, 120)}`,
+  )
+  assert.ok(
+    (result.tags.BLOCKQUOTE ?? 0) <= 32,
+    `引用嵌套应被深度上限截断，实际 blockquote 数：${result.tags.BLOCKQUOTE}`,
+  )
+})
+
+test('🔴 聊天渲染必须有错误边界（渲染抛错降级纯文本，不阻断落库）', () => {
+  const code = stripComments(chatAsset('/chat/app.js')?.body ?? '')
+  assert.ok(code.includes('function appendMarkdown('), '必须有 appendMarkdown 错误边界')
+  assert.ok(
+    /function appendMarkdown\(parent, text\) \{[\s\S]{0,400}catch \{[\s\S]{0,300}textContent/.test(code),
+    'appendMarkdown 必须捕获渲染异常并降级为 textContent 纯文本',
+  )
+  // 两个渲染入口都必须走边界，不能再直调 renderMarkdown
+  assert.ok(!/bubble\.appendChild\(renderMarkdown\(/.test(code),
+    '渲染入口不得绕过错误边界直调 renderMarkdown')
+})

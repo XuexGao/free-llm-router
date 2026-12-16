@@ -186,6 +186,24 @@ function el(tag, className, text) {
   return node
 }
 
+/**
+ * 把 Markdown 安全地渲染进父节点（**错误边界**）。
+ *
+ * ⚠️ 渲染器对病态输入（深层嵌套等）可能抛错。没有边界时异常会穿透
+ * 到流式收尾/历史渲染，表现为会话打不开、回答在落库前丢失。
+ * ⇒ 捕获后降级为纯文本段落：内容不丢，且绝不阻断后续落库流程。
+ * 降级只追加一个新节点，不动父节点里已有的工具卡片等子节点。
+ */
+function appendMarkdown(parent, text) {
+  try {
+    parent.appendChild(renderMarkdown(text))
+  } catch {
+    const p = el('p')
+    p.textContent = String(text ?? '')
+    parent.appendChild(p)
+  }
+}
+
 /** 时间格式化（列表里的相对时间）。 */
 function relTime(ts) {
   if (ts <= 0) return ''
@@ -1469,7 +1487,7 @@ function buildMessageNode(message) {
     bubble.textContent = typeof message.display === 'string' ? message.display : message.content
     body.appendChild(bubble)
   } else if (hasContent) {
-    bubble.appendChild(renderMarkdown(message.content))
+    appendMarkdown(bubble, message.content)
     body.appendChild(bubble)
   }
 
@@ -1583,7 +1601,7 @@ function paintMarkdown(bubble, text, done) {
   if (live !== null) live.remove()
   clear(bubble)
   if (live !== null) bubble.appendChild(live)
-  bubble.appendChild(renderMarkdown(text))
+  appendMarkdown(bubble, text)
   if (!done) bubble.appendChild(el('span', 'caret'))
 }
 

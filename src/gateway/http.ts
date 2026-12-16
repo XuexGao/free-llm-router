@@ -133,7 +133,7 @@ export async function readJsonCapped(
  * 3. 拼接时按**总长度**一次分配，避免 `chunks.join()` 那种隐式字符串化
  *   （对二进制不安全，且会多一次完整拷贝）。
  */
-async function readBodyCapped(
+export async function readBodyCapped(
   request: Request,
   limit: number,
 ): Promise<{ ok: true; value: Uint8Array } | { ok: false; response: Response }> {

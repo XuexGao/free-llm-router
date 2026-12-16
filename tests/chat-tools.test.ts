@@ -670,3 +670,26 @@ test('🔴 工具实现里不得出现 eval / new Function（兜底防线）', (
   assert.equal(/\beval\s*\(/.test(stripped), false, '工具实现不得调用 eval')
   assert.equal(/new\s+Function\s*\(/.test(stripped), false, '工具实现不得用 new Function')
 })
+test('🔴 random_number 跨度超过 2^32 必须报错（不得死循环），恰为 2^32 必须可用', async () => {
+  // span = 2^32 + 1：拒绝采样上限会算成 0，原实现确定性死循环
+  const tooWide = await runTool(
+    'random_number',
+    JSON.stringify({ min: 0, max: 4294967296, count: 1 }),
+    OFFLINE,
+  )
+  assert.equal(tooWide.ok, false, '跨度超过 2^32 必须明确报错')
+  assert.match(tooWide.content, /范围过大/)
+
+  // span 恰为 2^32：32 位采样源正好覆盖全部取值，必须正常返回
+  const exact = await runTool(
+    'random_number',
+    JSON.stringify({ min: 0, max: 4294967295, count: 20 }),
+    OFFLINE,
+  )
+  assert.equal(exact.ok, true, '跨度恰为 2^32 时应可用')
+  const parsed = JSON.parse(exact.content) as { values: number[] }
+  assert.equal(parsed.values.length, 20)
+  for (const v of parsed.values) {
+    assert.ok(Number.isInteger(v) && v >= 0 && v <= 4294967295, `值应在区间内：${v}`)
+  }
+})

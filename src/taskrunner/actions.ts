@@ -122,6 +122,15 @@ const ACTIONS: Record<string, ActionHandler> = {
   async checkin(ctx, _step, env): Promise<ActionResult> {
     try {
       const result = await dailyCheckin({ uid: ctx.uid, accessToken: ctx.accessToken }, env)
+      // ⚠️ inactive 是第三态（无领取资格）：既不是成功也不是已签到。
+      // 必须在记签到日之前判掉 —— 否则面板会显示「今天已签」，
+      // 而实际什么都没领到（假成功比失败更糟）。
+      if (result.inactive === true) {
+        return {
+          ok: false,
+          detail: `当前无领取资格（活动未开始或已结束，非故障）：${result.inactiveReason ?? ''}`.trim(),
+        }
+      }
       // ⚠️ 记录签到日（面板「签到 YYYY-MM-DD」标签的数据源）。
       // 任务引擎这条路与 `/admin/checkin/all` 是**两条独立入口**，
       // 只在一处记录会让另一条路径下面板标签永远为空。

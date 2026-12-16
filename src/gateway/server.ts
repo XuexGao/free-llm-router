@@ -813,6 +813,25 @@ export async function handleChatCompletions(
     }
   }
 
+  // ⚠️ **用户停用的模型在直连路径同样必须拒绝**（停用 = 彻底关掉）。
+  // 此前只有聚合路径与 `/v1/models` 目录过滤停用列表，直连写
+  // `provider/model` 仍能调通 —— 「我关了它」变成一句空话。
+  // 判据直接复用聚合路径的 `filterDisabledCandidates`（同源停用列表、
+  // 双 realm 合并），避免两条路径口径分叉。
+  const enabled = await filterDisabledCandidates(env, realm, [
+    { provider: providerId, realId: model, realName: model, price: Number.POSITIVE_INFINITY, supportsImage: false },
+  ])
+  if (enabled.length === 0) {
+    return {
+      response: jsonError(
+        403,
+        `模型「${providerId}/${model}」已被你在面板中停用。`
+          + '如需使用，请在「供应商与账号」页重新启用对应模型。',
+        'model_disabled',
+      ),
+    }
+  }
+
   // 非 WorkBuddy 的供应商走独立的 Provider 接口（协议差异极大，
   // 不能把分支塞进下面这段 WorkBuddy 专用逻辑里）。
   //

@@ -316,6 +316,15 @@ function resolveRealm(url: URL, fallback: 'cn' | 'global' = 'cn'): 'cn' | 'globa
 }
 
 /**
+ * 日志用路径脱敏：登录回调把 `state` 嵌在路径段里
+ * （`/login/<provider>/callback/<state>`），state 本身是能力凭证，
+ * 原样进日志等于泄漏。只保留路径模板，state 段替换为 `<state>`。
+ */
+function redactedPathForLog(pathname: string): string {
+  return pathname.replace(/^(\/login\/[^/]+\/callback)\/[^/]+/, '$1/<state>')
+}
+
+/**
  * 读管理面的 JSON 请求体，**带体积上限**。
  *
  * ## 为什么必须有（安全缺陷，2026-12-13，安全审计 P3）
@@ -964,7 +973,7 @@ async function handleCodeArtsCallback(
   // ⚠️ 只记**参数名与长度**，不记 `secret` 的值 —— 它是换取凭据的能力凭证，
   // 写进日志等于泄漏（日志会进面板、也可能被导出）。
   console.log(
-    `[codearts-callback] 收到回跳：path=${path.slice(0, 60)} `
+    `[codearts-callback] 收到回跳：path=${redactedPathForLog(path)} `
     + `params=[${[...params.keys()].join(',')}] `
     + `secretLen=${secret.length} stateLen=${state.length}`,
   )
@@ -1180,7 +1189,7 @@ async function handleTraeCallback(
   // ⚠️ 只记**参数名与长度**，不记 `refreshToken` / `userJwt` 的值 ——
   // 它们是能换取凭据的秘密，写进日志等于泄漏（日志会进面板、也可能被导出）。
   console.log(
-    `[trae-callback] 收到回跳：path=${path.slice(0, 60)} `
+    `[trae-callback] 收到回跳：path=${redactedPathForLog(path)} `
     + `params=[${[...search.keys()].join(',')}] stateLen=${state.length}`,
   )
 
@@ -1374,7 +1383,8 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
      */
     const incidentId = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
     console.error(
-      `[unhandled] incident=${incidentId} ${request.method} ${url?.pathname ?? '(bad url)'} → ${message}\n${stack}`,
+      `[unhandled] incident=${incidentId} ${request.method} `
+      + `${url === undefined ? '(bad url)' : redactedPathForLog(url.pathname)} → ${message}\n${stack}`,
     )
     // 回给客户端**可读原因 + 关联 ID**（而不是 `error code: 1101`，也不泄漏内部细节）。
     const failure = new Response(
@@ -3509,9 +3519,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const bound = providerForCall(providerId, provider, () => bindBuddy(env))
       try {
         const r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+        // ⚠️ inactive 是第三态（无领取资格）：不计成功、不记签到日。
+        // 原判据 `alreadyDone || gained >= 0` 恒真（gained 从不为负），
+        // inactive 也会被记成「今天已签」—— 假成功比失败更糟。
+        const inactive = r.inactive === true
         results.push({
           uid: account.uid, provider: providerId, nickname: account.nickname,
-          ok: true, alreadyDone: r.alreadyDone, gained: r.gained, detail: r.detail,
+          ok: !inactive, ...(inactive ? { skipped: true, inactive: true } : {}),
+          alreadyDone: r.alreadyDone, gained: r.gained, detail: r.detail,
         })
         // ⚠️ 记录**签到日**（面板「签到 YYYY-MM-DD」标签的数据源）。
         //
@@ -3520,7 +3535,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // `/admin/accounts` 上两个 buddy 账号的 `lastCheckinDay` 都是 `""`）。
         // Go 侧对应的 `Pool.NoteCheckinDone`（`internal/panel/panel.go:494,499`）
         // 与清熔断是两个独立动作，故这里也分两次调用。
-        if (r.alreadyDone || r.gained >= 0) {
+        if (!inactive && (r.alreadyDone || r.gained >= 0)) {
           const at = Date.now()
           await pool.noteCheckinDone(account.uid, at).catch(() => {})
           await pool.noteSuccess(account.uid, at).catch(() => {})
@@ -5064,10 +5079,17 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
   const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
   const accounts = await stub.listAccounts(realm, now)
 
-  console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点 → plan=${plan}，扇出 ${accounts.length} 个账号`)
+  // ⚠️ **成长/签到计划是腾讯（buddy）独有协议**，判据与手动入口
+  // `/admin/tasks/daily-all` 逐字一致：只扇出 ENV_BOUND_PROVIDER 的账号。
+  // 不过滤会把 cline/trae/qoder 等别家凭据周期性送往腾讯端点（必然 401，
+  // 且属凭据外发），还会白跑注定失败的任务步。
+  const eligible = accounts.filter(
+    (account) => (account.provider ?? LEGACY_PROVIDER) === ENV_BOUND_PROVIDER && !account.disabled,
+  )
 
-  for (const account of accounts) {
-    if (account.disabled) continue
+  console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点 → plan=${plan}，扇出 ${eligible.length} 个账号`)
+
+  for (const account of eligible) {
     try {
       await startRun(env, {
         uid: account.uid,
