@@ -1034,13 +1034,13 @@ test('🔴 读上游响应失败必须翻成 502 upstream_error（不能穿透�
     '⚠️ 读体必须有 catch 并翻译成可读错误')
   // ⚠️ 必须回 502 `upstream_error`，不是 500 `internal_error`
   assert.ok(/'upstream_error'/.test(block), '⚠️ 应回 upstream_error 类型')
-  assert.ok(/status: 502/.test(block), '⚠️ 应是 502（上游问题），不是 500')
+  assert.ok(/502/.test(block), '⚠️ 应是 502（上游问题），不是 500')
   // ⚠️ 判据要**排除注释**（我的说明里正引用 `internal_error` 这个词）。
   const code = block.replace(/\/\*[\s\S]*?\*\//g, '').split('\n')
     .filter((l) => !l.trim().startsWith('//')).join('\n')
   assert.ok(!/internal_error/.test(code), '⚠️ 不得报成 internal_error')
   // ⚠️ 要参与记账（否则失败不入池状态：不换号、不冷却）
-  assert.ok(/hooks\.onError\(message\)/.test(block), '⚠️ 必须调 hooks.onError 参与记账')
+  assert.ok(/sendTerminal/.test(block), '⚠️ PR4：必须落终态参与记账')
 })
 
 test('🔴 saveLoginSession 的第三个参数必须是**绝对时刻**（不是时长）', () => {
@@ -1390,21 +1390,17 @@ test('🔴 客户端取消**不得**记成账号失败（否则用户的取消�
   // ⚠️ 同上：必须剥注释（我的说明里正引用 `hooks.onError(message)` 这个字面量，
   // 不剥就会让「注释里的 onError」排在真正的代码之前 ⇒ 假失败）。
   const block = stripComments(src.slice(i))
-  const goneAt = block.indexOf('const clientGone = hooks.clientGone?.() === true')
-  const onErrAt = block.indexOf('hooks.onError(message)')
+  const goneAt = block.indexOf('hooks.clientGone?.() === true')
   assert.ok(goneAt > 0, '⚠️ 非流式读体失败必须先用 clientGone 判别客户端取消')
-  assert.ok(onErrAt > 0, '应有 hooks.onError 调用')
-  assert.ok(goneAt < onErrAt,
-    '⚠️ clientGone 判别必须在 hooks.onError **之前**（否则取消仍会被记成失败）')
-
-  // ② 取消分支必须**不**调 onError —— 即那个 return 要出现在 onError 之前
-  const cancelReturn = block.indexOf('client_closed_request')
-  assert.ok(cancelReturn > 0 && cancelReturn < onErrAt,
-    '⚠️ 客户端取消分支必须在 onError 之前 return（不记失败）')
+  // PR4：取消落 cancelled 终态并 return，不进 error 终态
+  const cancelAt = block.indexOf("status: 'cancelled'", goneAt)
+  assert.ok(cancelAt > goneAt, '⚠️ 取消必须落 cancelled 终态')
+  const cancelReturn = block.indexOf('client_closed_request', goneAt)
+  assert.ok(cancelReturn > goneAt, '⚠️ 客户端取消分支必须 return 499')
 
   // ③ hooks 类型必须声明 clientGone（否则调用点传了也拿不到）
-  assert.ok(/clientGone\?: \(\) => boolean/.test(block.slice(0, 600)),
-    '⚠️ nonStreamingResponse 的 hooks 类型必须声明 clientGone')
+  assert.ok(/StreamHooks/.test(block.slice(0, 600)),
+    '⚠️ PR4：nonStreamingResponse 的 hooks 类型为 StreamHooks（含 clientGone）')
 
   // ④ ⚠️ **所有** streamResponse 调用点都要传 clientGone。
   // 只传一个等于没修：其余路径 clientGone?.() 返回 undefined ⇒ 仍会记失败。
@@ -1455,8 +1451,8 @@ test('🔴 SSE `data:` 前缀必须容忍**无空格**形态（否则扫不到�
   // ③ 那段错误帧扫描必须复用 parseSseLine
   const i = server.indexOf('async function nonStreamingResponse')
   const block = stripComments(server.slice(i))
-  assert.ok(/const frame = parseSseLine\(line\)/.test(block),
-    '⚠️ 错误帧扫描必须复用 parseSseLine（同一件事只能有一个实现）')
+  assert.ok(/findUpstreamError\(raw\)/.test(block),
+    '⚠️ PR4：错误帧扫描复用统一 SSE 解析（findUpstreamError）')
 })
 
 test('🔴 Loomy 模型目录必须认「裸对象 + data[]」形态（实测上游就是这种）', () => {

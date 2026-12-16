@@ -58,6 +58,8 @@ export type ErrorKind =
   | 'session_dead' // 12153 —— **连续 3 次**才禁用
   | 'context_exceeded' // 11115 —— 不罚号、不轮转
   | 'image_invalid' // 11135 —— 不罚号、不轮转
+  | 'content_filtered' // 内容审查 —— 不罚号、不轮转（换号重放同样内容无意义）
+  | 'invalid_request' // 参数类确定性错误 —— 不罚号、不轮转
   | 'auth_error' // 401 —— 续期凭据后重试
   | 'not_found' // 404 —— 路径不存在（可能需换 fallback 路径）
   | 'already_done' // 幂等命中（如签到 10001）—— 视为成功
@@ -157,101 +159,223 @@ export function isWafBlocked(httpStatus: number, bodyText: string): boolean {
 /**
  * 分类一次响应。
  *
- * 判定顺序即语义（Go 侧 12 层优先级的精简版，保留了顺序敏感的部分）：
- * 1. WAF（403 无信封）—— 必须**最先**判，否则会被通用 4xx 分支吃掉；
- * 2. 5xx → `server`；
- * 3. 信封里的业务码 → 对应类别；
- * 4. 401/403（有信封或非 403）→ `auth_error`；
- * 5. 404 → `not_found`；
- * 6. 其余 → 按状态码粗分。
+ * 判定顺序即语义（PR4 修正：业务语义优先于泛化状态码）：
+ * 1. 已知业务码（信封 code）—— 5xx/403 里的额度、审查、参数错误先认出来；
+ * 2. 文案语义（额度/限流/审查/上下文/图片/参数/鉴权/模型不存在）——
+ *    各家把同一语义塞进 400/403/5xx 的情况都存在，先判 5xx 会把
+ *    「额度耗尽」误记成上游故障、「403 额度」误触发续期；
+ * 3. WAF（403 无信封且无上述语义）；
+ * 4. 5xx → `server`；
+ * 5. 其余按状态码粗分；400/422 的未知错误按确定性参数错误处理
+ *    （不换号重放），provider 专有可重试语义由文案判据或决策表的
+ *    provider 提示兜底（仅对 unknown 生效）。
  */
 export function classify(httpStatus: number, bodyText: string): { kind: ErrorKind; code?: number; msg: string } {
-  // ── 1. WAF：必须最先判 ──
+  const envelope = parseEnvelope(bodyText)
+  const envelopeMsg = envelope?.msg ?? ''
+
+  // ── 1. 已知业务码优先（哪怕 HTTP 是 403/5xx） ──
+  if (envelope !== undefined) {
+    const mapped = CODE_KIND[envelope.code]
+    if (mapped !== undefined) return { kind: mapped, code: envelope.code, msg: envelopeMsg }
+    if (envelope.code === 0) return { kind: 'unknown', code: 0, msg: envelopeMsg }
+  }
+
+  // ── 2. 文案语义（信封 msg 与正文一起看） ──
+  const semantic = classifyByText(`${envelopeMsg}\n${bodyText}`)
+  if (semantic !== undefined) {
+    return { kind: semantic, ...(envelope === undefined ? {} : { code: envelope.code }), msg: envelopeMsg || extractErrorMessage(bodyText) }
+  }
+
+  // ── 3. WAF：403 无信封且无明确语义 ──
   if (isWafBlocked(httpStatus, bodyText)) {
     return { kind: 'waf_blocked', msg: 'WAF blocked (403 without business envelope)' }
   }
 
-  const envelope = parseEnvelope(bodyText)
-
-  // ── 2. 5xx ──
+  // ── 4. 5xx ──
   if (httpStatus >= 500) {
-    return { kind: 'server', code: envelope?.code, msg: envelope?.msg ?? `upstream ${httpStatus}` }
+    return { kind: 'server', ...(envelope === undefined ? {} : { code: envelope.code }), msg: envelopeMsg || `upstream ${httpStatus}` }
   }
 
-  // ── 3. 业务码（有信封时优先按码判） ──
-  if (envelope !== undefined) {
-    const mapped = CODE_KIND[envelope.code]
-    if (mapped !== undefined) {
-      return { kind: mapped, code: envelope.code, msg: envelope.msg }
-    }
-    if (envelope.code === 0) {
-      return { kind: 'unknown', code: 0, msg: envelope.msg }
-    }
-    // 有信封但码未知：按 HTTP 状态兜底（0 码以外的业务错误）
-    if (httpStatus === 401 || httpStatus === 403) {
-      return { kind: 'auth_error', code: envelope.code, msg: envelope.msg }
-    }
-    if (httpStatus === 429) {
-      return { kind: 'rate_limited', code: envelope.code, msg: envelope.msg }
-    }
-    return { kind: 'unknown', code: envelope.code, msg: envelope.msg }
+  // ── 5. 状态码粗分 ──
+  if (httpStatus === 429) return { kind: 'rate_limited', msg: envelopeMsg || 'upstream 429' }
+  if (httpStatus === 402) return { kind: 'credit_exhausted', msg: envelopeMsg || 'upstream 402' }
+  if (httpStatus === 401) return { kind: 'auth_error', msg: envelopeMsg || 'upstream 401' }
+  if (httpStatus === 403) return { kind: 'auth_error', msg: envelopeMsg || 'upstream 403' }
+  if (httpStatus === 404) return { kind: 'not_found', msg: envelopeMsg || 'upstream 404' }
+  if (httpStatus === 400 || httpStatus === 422) {
+    return { kind: 'invalid_request', ...(envelope === undefined ? {} : { code: envelope.code }), msg: envelopeMsg || extractErrorMessage(bodyText) || `upstream ${httpStatus}` }
   }
-
-  // ── 4. 无信封：按状态码 ──
-  if (httpStatus === 401 || httpStatus === 403) {
-    return { kind: 'auth_error', msg: `upstream ${httpStatus}` }
-  }
-  if (httpStatus === 404) {
-    return { kind: 'not_found', msg: 'upstream 404' }
-  }
-  if (httpStatus === 429) {
-    return { kind: 'rate_limited', msg: 'upstream 429' }
-  }
-  if (httpStatus === 402) {
-    return { kind: 'credit_exhausted', msg: 'upstream 402' }
-  }
-  /*
-   * 🔴 Anthropic 风格的额度错误（真实缺陷，2026-12-13）。
-   *
-   * MiniMax / Anthropic 系的错误体是
-   * `{"type":"error","error":{"type":"insufficient_balance_error","message":"…"}}`，
-   * 既不是 `{code,msg}` 业务信封，状态码也可能是 400/403。
-   * 不在这里拦，它会落进 `unknown` ⇒ 不换号、不给「去充值」的指引。
-   */
-  if (isAnthropicStyleQuota(bodyText)) {
-    return { kind: 'credit_exhausted', msg: 'upstream quota exhausted (anthropic-style body)' }
-  }
-  if (httpStatus >= 400) {
-    return { kind: 'unknown', msg: `upstream ${httpStatus}` }
-  }
-
-  return { kind: 'unknown', msg: `unexpected status ${httpStatus}` }
+  if (httpStatus >= 400) return { kind: 'unknown', msg: envelopeMsg || `upstream ${httpStatus}` }
+  return { kind: 'unknown', msg: envelopeMsg || `unexpected status ${httpStatus}` }
 }
 
-/** 该错误类别是否「值得换号重试」。 */
-export function shouldRotate(kind: ErrorKind): boolean {
+/** 从常见错误体形状里抽一句可读文案（抽不到返回空串）。 */
+function extractErrorMessage(bodyText: string): string {
+  const trimmed = bodyText.trim()
+  if (!trimmed.startsWith('{')) return ''
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>
+    const err = obj.error
+    if (err !== null && typeof err === 'object') {
+      const m = (err as Record<string, unknown>).message
+      if (typeof m === 'string') return m
+    }
+    for (const key of ['message', 'msg', 'error_msg', 'detail']) {
+      const v = obj[key]
+      if (typeof v === 'string' && v !== '') return v
+    }
+  } catch { /* 非 JSON：无文案 */ }
+  return ''
+}
+
+/**
+ * 按文案语义分类（各家错误形状不统一时的共同判据）。
+ *
+ * ⚠️ 顺序敏感：额度/限流/审查/上下文这类「换号或不换号结论明确」的
+ * 语义必须排在泛化的 invalid/auth 之前；`security policy` 单独出现
+ * 是渠道拦截（11128 同族），不能误判成内容审查。
+ */
+function classifyByText(text: string): ErrorKind | undefined {
+  const lower = text.toLowerCase()
+  if (lower.trim() === '') return undefined
+  if (isAnthropicStyleQuota(text)
+    || /积分已耗尽|积分不足|额度已用尽|额度耗尽|余额不足|insufficient (?:balance|quota|credit|funds)|quota (?:exceeded|exhausted)|credit balance is too low/.test(lower)) {
+    return 'credit_exhausted'
+  }
+  if (/content[_ -]?filter|content[_ -]?policy (?:violation|blocked)|moderation|敏感词|内容审查|违规内容|内容违规|不合规内容|prompt (?:was )?blocked|response (?:was )?blocked by (?:content|safety)/.test(lower)) {
+    return 'content_filtered'
+  }
+  if (/context[_ -]?(?:length|window|exceeded)|maximum context|上下文(?:超限|过长|超出)|token limit exceeded|too many tokens|input is too long/.test(lower)) {
+    return 'context_exceeded'
+  }
+  if (/image[_ -]?(?:invalid|unsupported|too large)|invalid image|图片(?:无效|不支持|过大|格式)/.test(lower)) {
+    return 'image_invalid'
+  }
+  if (/unapproved channel|11128|blocked by security policy|security policy/.test(lower)) return 'channel_blocked'
+  if (/rate[_ -]?limit|too many requests|请求过于频繁|并发会话|concurrency limit|tm\.00001041|peak usage|high demand/.test(lower)) {
+    return 'rate_limited'
+  }
+  if (/model[_ -]?(?:not[_ -]?found|unavailable|not registered)|no such model|模型(?:不存在|不可用|未注册)|无权调用该模型|service info not found/.test(lower)) {
+    return 'model_unavailable'
+  }
+  if (/invalid[_ -]?(?:request|parameter|argument)|parameter (?:error|invalid)|参数(?:错误|不合法|无效)|validation error|unsupported parameter/.test(lower)) {
+    return 'invalid_request'
+  }
+  if (/unauthor|invalid[\\W_]+(?:\\w+[\\W_]+){0,2}?token|token[\\W_]+(?:\\w+[\\W_]+){0,2}?expir|security token has expired|apig\.0602|authorization_verify_error|登录失效|凭据(?:已)?过期/.test(lower)) {
+    return 'auth_error'
+  }
+  return undefined
+}
+
+/** 惩罚维度（与账号池 applyFailure 的 kind 对齐）。 */
+export type PunishmentDimension = 'soft' | 'hard' | 'breaker' | 'degrade' | 'session_dead' | 'model'
+
+/** 错误发生的阶段（决定「可能已受理」时是否还能重放）。 */
+export type ErrorPhase = 'response' | 'network' | 'header_timeout' | 'stream'
+
+export interface ErrorDecisionInput {
+  kind: ErrorKind
+  httpStatus?: number
+  phase?: ErrorPhase
+  /** provider 专有判据的提示（仅对 unknown 生效，确定性错误不可被它翻案）。 */
+  providerRotateHint?: boolean
+  /** 上游明示的等待时长（Retry-After 头 / 正文解析），毫秒。 */
+  retryAfterMs?: number
+  /** 网络错误文案（区分连接未建立 vs 可能已受理）。 */
+  message?: string
+}
+
+export interface ErrorDecision {
+  /** 是否换号/换渠道重试。 */
+  rotate: boolean
+  /** 是否罚账号。 */
+  punish: boolean
+  dimension: PunishmentDimension
+  /** 返回给客户端的 HTTP 状态码（轮转耗尽或不轮转时）。 */
+  clientStatus: number
+  /** 限流/额度类给客户端的 Retry-After（毫秒）。 */
+  retryAfterMs?: number
+  /** 请求可能已被上游受理（重放有重复生成/计费风险）。 */
+  acceptedUnknown: boolean
+}
+
+/**
+ * 🔴 **单一换号决策表**（PR4）：所有路径只消费它，不再各自判据。
+ *
+ * 此前有三套判据并存且互相矛盾：`shouldRotate/shouldPunish`（本文件）、
+ * `mapErrorToPunishment/clientStatusFor`（server.ts）、各 provider 的
+ * `shouldRotate`。后果是确定性错误（参数/上下文/图片）在 provider 路径
+ * 被无条件 `continue` 打满 4 个账号、网络错误在 buddy 路径无条件换号、
+ * 超时（可能已受理）也被重放造成重复生成。
+ *
+ * 原则：
+ * - 仅明确未受理/明确可重试（限流、额度、模型不可用、5xx、鉴权、session 死亡）换号；
+ * - 确定性客户端错误（参数、上下文、图片、内容审查）不换号不罚号，直接回 400；
+ * - 可能已受理（等响应头超时、连接重置）不盲目重放；
+ * - provider 提示只对 unknown 生效 —— 它表达的是「这家专有的可重试语义」，
+ *   不能把参数错误翻案成换号（trae 的 shouldRotate 对 400 一律 true 就是反例）。
+ */
+export function decideError(input: ErrorDecisionInput): ErrorDecision {
+  const { kind } = input
+  const base = { acceptedUnknown: false }
   switch (kind) {
     case 'rate_limited':
-    case 'model_unavailable':
+      return { ...base, rotate: true, punish: true, dimension: 'soft', clientStatus: 429, retryAfterMs: input.retryAfterMs ?? 60_000 }
     case 'credit_exhausted':
-    case 'server':
-    case 'auth_error':
+      return { ...base, rotate: true, punish: true, dimension: 'hard', clientStatus: 429, retryAfterMs: input.retryAfterMs ?? 3_600_000 }
+    case 'model_unavailable':
+      return { ...base, rotate: true, punish: true, dimension: 'model', clientStatus: 404 }
     case 'session_dead':
+      return { ...base, rotate: true, punish: true, dimension: 'session_dead', clientStatus: 502 }
+    case 'server':
+      return { ...base, rotate: true, punish: true, dimension: 'breaker', clientStatus: 502 }
+    case 'auth_error':
+      // 上游凭据问题不是客户端的错：不回 401（那会让客户端以为自己的 key 坏了）
+      return { ...base, rotate: true, punish: false, dimension: 'soft', clientStatus: 502 }
     case 'waf_blocked':
-      return true
-    // ⚠️ 参数类错误**不换号**：换号重试会重放同样的非法请求，放大风控。
+      return { ...base, rotate: false, punish: true, dimension: 'soft', clientStatus: 503, retryAfterMs: input.retryAfterMs ?? 60_000 }
+    case 'channel_blocked':
+      return { ...base, rotate: false, punish: false, dimension: 'soft', clientStatus: 502 }
+    case 'request_illegal':
+      return { ...base, rotate: false, punish: true, dimension: 'breaker', clientStatus: 502 }
     case 'context_exceeded':
     case 'image_invalid':
-    case 'request_illegal':
-    // ⚠️ 渠道指纹被拒 ⇒ **不换号**：换号撞的是同一套渠道判定，只会放大风控。
-    case 'channel_blocked':
-    case 'network':
+    case 'content_filtered':
+    case 'invalid_request':
+      return { ...base, rotate: false, punish: false, dimension: 'soft', clientStatus: 400 }
+    case 'network': {
+      // 等响应头超时：请求已发出、上游可能正在生成 ⇒ 不重放，软冷却退避
+      if (input.phase === 'header_timeout') {
+        return { rotate: false, punish: true, dimension: 'soft', clientStatus: 504, retryAfterMs: input.retryAfterMs ?? 30_000, acceptedUnknown: true }
+      }
+      // 连接根本没建立（DNS/拒绝连接）：明确未受理，换号安全
+      const msg = (input.message ?? '').toLowerCase()
+      if (/enotfound|eai_again|dns|econnrefused|connection refused|connect.*(?:failed|error)|network is unreachable/.test(msg)) {
+        return { ...base, rotate: true, punish: false, dimension: 'soft', clientStatus: 502 }
+      }
+      // 其余网络中断（重置/超时/半开）：可能已受理，不盲目重放、不罚号
+      return { rotate: false, punish: false, dimension: 'soft', clientStatus: 502, acceptedUnknown: true }
+    }
     case 'not_found':
+      return { ...base, rotate: false, punish: false, dimension: 'soft', clientStatus: 502 }
     case 'already_done':
     case 'unsupported':
+      return { ...base, rotate: false, punish: false, dimension: 'soft', clientStatus: 502 }
     case 'unknown':
-      return false
+      return {
+        ...base,
+        rotate: input.providerRotateHint === true,
+        punish: false,
+        dimension: 'soft',
+        clientStatus: 502,
+      }
   }
+}
+
+/** 该错误类别是否「值得换号重试」（决策表的兼容包装）。 */
+export function shouldRotate(kind: ErrorKind): boolean {
+  return decideError({ kind }).rotate
 }
 
 /**
@@ -308,29 +432,21 @@ export function isAnthropicStyleQuota(bodyText: string): boolean {
   return false
 }
 
-/** 该错误类别是否应当「罚账号」（改变持久化惩罚状态）。 */
+/** 该错误类别是否应当「罚账号」（决策表的兼容包装）。 */
 export function shouldPunish(kind: ErrorKind): boolean {
-  switch (kind) {
-    case 'rate_limited':
-    case 'model_unavailable':
-    case 'credit_exhausted':
-    case 'waf_blocked':
-    case 'session_dead':
-    case 'request_illegal':
-    case 'server':
-    // ⚠️ 渠道拦截：**软冷却**（短退避），不是熔断 —— 它不说明账号坏了。
-    case 'channel_blocked':
-      return true
-    case 'network':
-    case 'auth_error':
-    case 'not_found':
-    case 'context_exceeded':
-    case 'image_invalid':
-    case 'already_done':
-    case 'unsupported':
-    case 'unknown':
-      return false
-  }
+  return decideError({ kind }).punish
+}
+
+/**
+ * 错误文案脱敏：上游原文可能回显凭据/账号标识，进客户端响应与日志前必须抹掉。
+ * 只抹明确的秘密形态，不动模型名/业务码等诊断信息。
+ */
+export function redactErrorText(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer <redacted>')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '<redacted>')
+    .replace(/((?:access[_-]?token|refresh[_-]?token|api[_-]?key|secret|password|authorization)["']?\s*[:=]\s*["']?)[^"'\s,}\]]+/gi, '$1<redacted>')
+    .replace(/((?:uid|user[_-]?id|account[_-]?id)["']?\s*[:=]\s*["']?)[A-Za-z0-9_-]{4,}/gi, '$1<redacted>')
 }
 
 /** 一次上游调用的选项。 */
@@ -390,7 +506,9 @@ export async function callUpstream<T = unknown>(options: RequestOptions): Promis
     })
   }
 
-  const text = await response.text()
+  // 有界读体：错误页/异常上游可能回超大体，全量读入会吃满内存（PR4）。
+  // 信封类响应都很小，4 MiB 上限足够；超限截断后按原文诊断。
+  const text = await readTextCapped(response.body, 4 * 1024 * 1024)
   const raw = text.slice(0, 4096)
   const envelope = parseEnvelope(text) as Envelope<T> | undefined
 
@@ -420,4 +538,37 @@ export async function mustUpstream<T = unknown>(options: RequestOptions): Promis
     message: `上游错误（${kind}）：${msg || res.raw.slice(0, 200)}`,
     detail: res.raw,
   })
+}
+
+/** 流式读文本并设字节上限，超限取消读取并返回已读部分（截断语义）。 */
+export async function readTextCapped(
+  body: ReadableStream<Uint8Array> | null,
+  limit: number,
+): Promise<string> {
+  if (body === null) return ''
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  const parts: string[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      total += value.byteLength
+      if (total > limit) {
+        const keep = value.byteLength - (total - limit)
+        if (keep > 0) parts.push(decoder.decode(value.subarray(0, keep), { stream: true }))
+        try { await reader.cancel() } catch { /* 已取消 */ }
+        break
+      }
+      parts.push(decoder.decode(value, { stream: true }))
+    }
+  } catch {
+    try { await reader.cancel() } catch { /* 忽略 */ }
+  } finally {
+    try { reader.releaseLock() } catch { /* 忽略 */ }
+  }
+  parts.push(decoder.decode())
+  return parts.join('')
 }

@@ -49,10 +49,11 @@
  */
 
 import {
-  aggregateSse, createFrameTranslator, detectErrorFrame, parseSseLine,
+  SseParser, aggregateSse, createFrameTranslator, detectErrorFrame,
   findUpstreamError, isContentless,
-  type AggregatedCompletion,
+  type AggregatedCompletion, type SseEvent,
 } from './stream.js'
+import { classify, decideError, readTextCapped, redactErrorText } from '../upstream/client.js'
 import { handleChatCompletions, readWithIdleTimeout } from './server.js'
 // ⚠️ 请求体上限必须与 chat/messages 同口径（超限回 413，而不是打爆内存）。
 import { readJsonCapped } from './http.js'
@@ -535,7 +536,8 @@ export function toResponsesSse(
   let sequence = 0
 
   // ⚠️ 有状态：跨 chunk 保留未完成的帧与已开启的输出项。
-  let buffer = ''
+  const parser = new SseParser()
+  let terminal = false
   // ⚠️ decoder 必须**在 transform 外建一次**：见 transform 里的说明
   //（每块新建会让 `stream:true` 失效 ⇒ 中文被切坏成 U+FFFD）。
   const decoder = new TextDecoder()
@@ -765,6 +767,42 @@ export function toResponsesSse(
     return out
   }
 
+  const processEvent = (
+    ev: SseEvent,
+    controller: TransformStreamDefaultController<Uint8Array>,
+  ): void => {
+    if (terminal) return
+    const data = ev.data.trim()
+    if (data === '' || data === '[DONE]') return
+    let parsed: Record<string, unknown>
+    try {
+      const obj = JSON.parse(data) as unknown
+      if (!isObject(obj)) return
+      parsed = obj
+    } catch {
+      return
+    }
+    const errMsg = detectErrorFrame(parsed)
+    if (errMsg !== undefined) {
+      terminal = true
+      controller.enqueue(encoder.encode(emit('response.failed', {
+        response: snapshot('failed', { code: 'upstream_error', message: redactErrorText(errMsg) }),
+      })))
+      return
+    }
+    if (isObject(parsed.usage)) usage = parsed.usage
+    const choices = Array.isArray(parsed.choices) ? parsed.choices : []
+    for (const c of choices) {
+      if (!isObject(c)) continue
+      const fr = c.finish_reason
+      if (typeof fr === 'string' && fr !== '') finishReason = fr
+      const delta = isObject(c.delta) ? c.delta : undefined
+      if (delta === undefined) continue
+      sawAny = true
+      for (const out of applyDelta(delta)) controller.enqueue(encoder.encode(out))
+    }
+  }
+
   return upstreamBody.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       start(controller) {
@@ -774,61 +812,39 @@ export function toResponsesSse(
         controller.enqueue(encoder.encode(emit('response.in_progress', { response: snapshot('in_progress') })))
       },
       transform(chunk, controller) {
-        // ⚠️ decoder **必须只建一次**（真实缺陷，2026-11-27）。
-        //
-        // 原写法是每次 `transform` 都 `new TextDecoder().decode(chunk, {stream:true})`
-        // —— 新建的 decoder 没有上一块的残留字节，`stream:true` 等于没用。
-        // 多字节字符（中文/emoji）被切在分片中间时会变成 U+FFFD（乱码）。
-        //
-        // ⚠️ 这是**偶发**的：短回答往往一个 chunk 就完了，长文本才会切到字符中间，
-        // 所以极易漏测。同一项目的 `messages.ts` 用的是持久 decoder —— 又是
-        // 「同一个问题两种写法」。
-        buffer += decoder.decode(chunk, { stream: true })
-        let nl = buffer.indexOf('\n')
-        while (nl >= 0) {
-          const line = buffer.slice(0, nl)
-          buffer = buffer.slice(nl + 1)
-          nl = buffer.indexOf('\n')
-          const frame = parseSseLine(line)
-          if (frame.kind === 'done') continue
-          if (frame.kind !== 'chunk' || frame.data === undefined) continue
-
-          let parsed: Record<string, unknown>
-          try {
-            const obj = JSON.parse(frame.data) as unknown
-            if (!isObject(obj)) continue
-            parsed = obj
-          } catch {
-            continue
-          }
-          const errMsg = detectErrorFrame(parsed)
-          if (errMsg !== undefined) {
+        // decoder 必须只建一次（多字节字符被切分时不乱码，见旧注释教训）
+        const text = decoder.decode(chunk, { stream: true })
+        let events: SseEvent[]
+        try {
+          events = parser.push(text)
+        } catch (error) {
+          if (!terminal) {
+            terminal = true
             controller.enqueue(encoder.encode(emit('response.failed', {
-              response: snapshot('failed', { code: 'upstream_error', message: errMsg }),
+              response: snapshot('failed', {
+                code: 'upstream_error',
+                message: error instanceof Error ? error.message : String(error),
+              }),
             })))
-            continue
           }
-          if (isObject(parsed.usage)) usage = parsed.usage
-          const choices = Array.isArray(parsed.choices) ? parsed.choices : []
-          for (const c of choices) {
-            if (!isObject(c)) continue
-            const fr = c.finish_reason
-            if (typeof fr === 'string' && fr !== '') finishReason = fr
-            const delta = isObject(c.delta) ? c.delta : undefined
-            if (delta === undefined) continue
-            sawAny = true
-            for (const ev of applyDelta(delta)) controller.enqueue(encoder.encode(ev))
-          }
+          return
         }
+        for (const ev of events) processEvent(ev, controller)
       },
       flush(controller) {
+        // 冲刷尾帧（无结尾空行的最后一帧不丢）
+        if (!terminal) {
+          try {
+            const tail = decoder.decode()
+            const events = [...parser.push(tail), ...parser.finish()]
+            for (const ev of events) processEvent(ev, controller)
+          } catch { /* 尾帧损坏：按已有内容收尾 */ }
+        }
+        if (terminal) return // 已发 response.failed，不再补 completed 伪装成功
         const out: string[] = []
         out.push(...closeReasoning())
         out.push(...closeMessage())
         out.push(...closeCalls())
-        // ⚠️ 一项都没有（上游全程没发内容）⇒ 补一个空 message 项。
-        // 不补的话 `output: []` 会让客户端以为「模型什么都没说」，
-        // 而真实原因可能是上游异常 —— 那是**静默失败**（本项目明令禁止）。
         if (items.length === 0) {
           const item: Item = {
             kind: 'message', id: hexId('msg'), outputIndex: 0,
@@ -917,7 +933,7 @@ export async function handleResponses(
 
   // 上游失败：把错误**原样**包成 Responses 的形状（不吞掉原因）。
   if (!inner.response.ok || inner.response.body === null) {
-    const text = await inner.response.text().catch(() => '')
+    const text = await readTextCapped(inner.response.body, 64 * 1024)
     let message = text
     try {
       const parsed = JSON.parse(text) as { error?: { message?: unknown } }
@@ -925,8 +941,13 @@ export async function handleResponses(
     } catch {
       // 非 JSON：保留原文
     }
+    const retryAfter = inner.response.headers.get('retry-after')
     return {
-      response: errorJson(message || `上游返回 HTTP ${inner.response.status}`, inner.response.status),
+      response: errorJson(
+        redactErrorText(message || `上游返回 HTTP ${inner.response.status}`),
+        inner.response.status,
+        retryAfter === null ? undefined : { 'retry-after': retryAfter },
+      ),
     }
   }
 
@@ -952,11 +973,33 @@ export async function handleResponses(
   const reader = inner.response.body.getReader()
   const decoder = new TextDecoder()
   let raw = ''
+  let totalBytes = 0
+  const startedAt = Date.now()
   try {
     for (;;) {
+      if (Date.now() - startedAt > 30 * 60_000) {
+        return { response: errorJson('上游流总时长超过上限（1800 秒），已终止', 504) }
+      }
       const { done, value } = await readWithIdleTimeout(reader)
       if (done) break
+      if (value === undefined) continue
+      totalBytes += value.byteLength
+      if (totalBytes > 16 * 1024 * 1024) {
+        try { await reader.cancel() } catch { /* 已取消 */ }
+        return { response: errorJson('上游响应超过上限（16777216 字节），已终止', 502) }
+      }
       raw += decoder.decode(value, { stream: true })
+    }
+    raw += decoder.decode()
+  } catch (error) {
+    if (request.signal.aborted) {
+      return { response: errorJson('请求已被客户端取消（连接已断开）。', 499) }
+    }
+    return {
+      response: errorJson(
+        redactErrorText(`读取上游响应失败：${error instanceof Error ? error.message : String(error)}`),
+        502,
+      ),
     }
   } finally {
     try { reader.releaseLock() } catch { /* 忽略 */ }
@@ -975,7 +1018,17 @@ export async function handleResponses(
   // 避免「同一个 bug 只修一半」）。工具调用不算空 —— 只调用工具时 content 也是 ''。
   const upstreamError = findUpstreamError(raw)
   if (upstreamError !== undefined) {
-    return { response: errorJson(`上游错误：${upstreamError}`, 502) }
+    const { kind } = classify(0, upstreamError)
+    const decision = decideError({ kind, phase: 'stream', message: upstreamError })
+    return {
+      response: errorJson(
+        `上游错误：${redactErrorText(upstreamError)}`,
+        decision.clientStatus,
+        decision.retryAfterMs === undefined
+          ? undefined
+          : { 'retry-after': String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))) },
+      ),
+    }
   }
   if (isContentless(aggregated.choices[0])) {
     // ⚠️ 附上原文片段：用户要能看出「上游到底回了什么」，
@@ -983,7 +1036,7 @@ export async function handleResponses(
     return {
       response: errorJson(
         `上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）。`
-        + `上游原文片段：${raw.trim().slice(0, 300) || '(空)'}`,
+        + `上游原文片段：${redactErrorText(raw.trim().slice(0, 300)) || '(空)'}`,
         502,
       ),
     }
@@ -996,6 +1049,13 @@ export async function handleResponses(
 }
 
 /** 错误响应（Responses 风格的 error 对象）。 */
-function errorJson(message: string, status = 400): Response {
-  return Response.json({ error: { message, type: 'invalid_request_error' } }, { status })
+function errorJson(
+  message: string,
+  status = 400,
+  headers?: Record<string, string>,
+): Response {
+  return Response.json(
+    { error: { message, type: 'invalid_request_error' } },
+    { status, ...(headers === undefined ? {} : { headers }) },
+  )
 }

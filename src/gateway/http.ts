@@ -14,10 +14,23 @@ export function json(value: unknown, status = 200): Response {
 }
 
 /** JSON 错误响应（OpenAI 兼容形状：`{error:{message,type,code}}`）。 */
-export function jsonError(status: number, message: string, code: string): Response {
+export function jsonError(
+  status: number,
+  message: string,
+  code: string,
+  options?: { retryAfterMs?: number },
+): Response {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  }
+  // 限流/额度类必须带 Retry-After：SDK 靠它退避，缺了会立刻重试撞墙
+  if (options?.retryAfterMs !== undefined && options.retryAfterMs > 0) {
+    headers['retry-after'] = String(Math.max(1, Math.ceil(options.retryAfterMs / 1000)))
+  }
   return new Response(JSON.stringify({ error: { message, type: code, code } }), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    headers,
   })
 }
 

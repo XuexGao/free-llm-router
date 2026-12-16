@@ -53,7 +53,8 @@
  *    且 parse 失败时**不能抛**（那会让整轮对话失败）。
  */
 
-import { aggregateSse, findUpstreamError, isContentless, sseHeaders, type AggregatedCompletion } from './stream.js'
+import { SseParser, aggregateSse, detectErrorFrame, findUpstreamError, isContentless, sseHeaders, type AggregatedCompletion, type SseEvent } from './stream.js'
+import { classify, decideError, readTextCapped, redactErrorText } from '../upstream/client.js'
 import { handleChatCompletions, readWithIdleTimeout } from './server.js'
 import { jsonError, readJsonCapped } from './http.js'
 import { resolveMaxRequestBytes, type Env } from '../env.js'
@@ -559,7 +560,8 @@ export function toAnthropicSse(
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
-  let buffer = ''
+  const parser = new SseParser()
+  let terminal = false
 
   let started = false
   /**
@@ -589,11 +591,11 @@ export function toAnthropicSse(
   let finishReason: string | undefined
   let sawToolUse = false
 
-  const emit = (controller: ReadableStreamDefaultController<Uint8Array>, event: string, data: unknown): void => {
+  const emit = (controller: TransformStreamDefaultController<Uint8Array>, event: string, data: unknown): void => {
     controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
   }
 
-  const ensureStart = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+  const ensureStart = (controller: TransformStreamDefaultController<Uint8Array>): void => {
     if (started) return
     started = true
     emit(controller, 'message_start', {
@@ -613,180 +615,150 @@ export function toAnthropicSse(
     })
   }
 
-  const closeText = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+  const closeText = (controller: TransformStreamDefaultController<Uint8Array>): void => {
     if (!textOpen) return
     textOpen = false
     emit(controller, 'content_block_stop', { type: 'content_block_stop', index: textIndex })
   }
 
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const reader = upstream.getReader()
-
-      const pump = (): void => {
-        // ⚠️ 这里同样要**带空闲超时**：这条是 Anthropic 流式帧的转换路径，
-        // 上游挂住时 `reader.read()` 会永远等下去，客户端一直转圈，
-        // 而日志里什么都没发生（见 `readWithIdleTimeout` 的说明）。
-        // 超时抛错会落到下面的 `.catch`，如实发一个 error 事件。
-        readWithIdleTimeout(reader).then(({ done, value }) => {
-          if (done) {
-            // 收尾：关块 → message_delta → message_stop
-            ensureStart(controller)
-            closeText(controller)
-            if (toolOpen) {
-              toolOpen = false
-              emit(controller, 'content_block_stop', { type: 'content_block_stop', index: toolIndex })
-            }
-            emit(controller, 'message_delta', {
-              type: 'message_delta',
-              delta: {
-                stop_reason: toAnthropicStopReason(finishReason, sawToolUse),
-                stop_sequence: null,
-              },
-              usage: finalUsage,
-            })
-            emit(controller, 'message_stop', { type: 'message_stop' })
-            controller.close()
-            return
-          }
-
-          buffer += decoder.decode(value, { stream: true })
-          // ⚠️ 按 `\n\n` 切帧（SSE 规范），**保留**最后一段不完整的在 buffer 里
-          const frames = buffer.split('\n\n')
-          buffer = frames.pop() ?? ''
-
-          for (const frame of frames) {
-            // ⚠️ 复用项目唯一的 SSE 行解析口径：`data:` 可能**没有空格**
-            //（实测上游确实这么发，见 AGENTS.md ②e）。不宽容就会漏掉每一帧。
-            for (const line of frame.split('\n')) {
-              const trimmed = line.trim()
-              if (!trimmed.startsWith('data:')) continue
-              const payload = trimmed.slice(5).trim()
-              if (payload === '' || payload === '[DONE]') continue
-
-              let chunk: Record<string, unknown>
-              try {
-                const parsed = JSON.parse(payload) as unknown
-                if (!isObject(parsed)) continue
-                chunk = parsed
-              } catch {
-                continue
-              }
-
-              ensureStart(controller)
-
-              // 上游错误帧：转成 Anthropic 的 error 事件（**不静默**）
-              if (chunk.error !== undefined) {
-                const err = isObject(chunk.error) ? chunk.error : {}
-                emit(controller, 'error', {
-                  type: 'error',
-                  error: {
-                    type: 'api_error',
-                    message:
-                      nonEmptyString(err.message) ?? '上游返回了错误，且未给出可读原因',
-                  },
-                })
-                controller.close()
-                return
-              }
-
-              const choices = Array.isArray(chunk.choices) ? chunk.choices : []
-              const choice = choices.length > 0 && isObject(choices[0]) ? choices[0] : undefined
-              const delta = isObject(choice?.delta) ? choice.delta : undefined
-
-              // 文本增量
-              const piece = delta !== undefined && typeof delta.content === 'string' ? delta.content : ''
-              if (piece !== '') {
-                if (!textOpen) {
-                  closeText(controller)
-                  textIndex = nextBlockIndex
-                  nextBlockIndex += 1
-                  textOpen = true
-                  emit(controller, 'content_block_start', {
-                    type: 'content_block_start',
-                    index: textIndex,
-                    content_block: { type: 'text', text: '' },
-                  })
-                }
-                emit(controller, 'content_block_delta', {
-                  type: 'content_block_delta',
-                  index: textIndex,
-                  delta: { type: 'text_delta', text: piece },
-                })
-              }
-
-              // 工具调用增量
-              const toolDeltas = delta !== undefined && Array.isArray(delta.tool_calls) ? delta.tool_calls : []
-              for (const td of toolDeltas) {
-                if (!isObject(td)) continue
-                const fn = isObject(td.function) ? td.function : undefined
-                const name = nonEmptyString(fn?.name)
-                const argsPiece = typeof fn?.arguments === 'string' ? fn.arguments : ''
-
-                // 新的工具调用（有 name 或 index 变化）⇒ 开一个新块
-                if (name !== undefined) {
-                  if (toolOpen) {
-                    toolOpen = false
-                    emit(controller, 'content_block_stop', { type: 'content_block_stop', index: toolIndex })
-                  }
-                  closeText(controller)
-                  // ⚠️ 取**下一个**序号，不从 textIndex 反推（见 nextBlockIndex 说明）
-                  toolIndex = nextBlockIndex
-                  nextBlockIndex += 1
-                  toolOpen = true
-                  sawToolUse = true
-                  toolCallIndex += 1
-                  emit(controller, 'content_block_start', {
-                    type: 'content_block_start',
-                    index: toolIndex,
-                    content_block: {
-                      type: 'tool_use',
-                      id: nonEmptyString(td.id) ?? `toolu_${toolCallIndex}`,
-                      name,
-                      input: {},
-                    },
-                  })
-                }
-
-                if (argsPiece !== '' && toolOpen) {
-                  emit(controller, 'content_block_delta', {
-                    type: 'content_block_delta',
-                    index: toolIndex,
-                    // ⚠️ Anthropic 用 `input_json_delta` 传**参数片段**
-                    //（正是累计的 JSON 字符串的一部分），不是完整对象。
-                    delta: { type: 'input_json_delta', partial_json: argsPiece },
-                  })
-                }
-              }
-
-              // usage 与 finish_reason
-              if (isObject(chunk.usage)) finalUsage = toAnthropicUsage(chunk.usage)
-              if (choice !== undefined && typeof choice.finish_reason === 'string') {
-                finishReason = choice.finish_reason
-              }
-            }
-          }
-
-          pump()
-        }).catch(() => {
-          // ⚠️ 读流出错：如实发一个 error 事件（不静默 close —— 那会让客户端
-          // 以为「正常结束但没内容」，与本项目反复记录的「空回复」同型）。
-          try {
-            ensureStart(controller)
-            emit(controller, 'error', {
-              type: 'error',
-              error: { type: 'api_error', message: '读取上游流失败（连接中断或空闲超时）' },
-            })
-            controller.close()
-          } catch {
-            // controller 可能已关闭 —— 忽略
-          }
+  const processEvent = (
+    ev: SseEvent,
+    controller: TransformStreamDefaultController<Uint8Array>,
+  ): void => {
+    if (terminal) return
+    const payload = ev.data.trim()
+    if (payload === '' || payload === '[DONE]') return
+    let chunk: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(payload) as unknown
+      if (!isObject(parsed)) return
+      chunk = parsed
+    } catch {
+      return
+    }
+    ensureStart(controller)
+    const errMsg = detectErrorFrame(chunk)
+    if (errMsg !== undefined) {
+      terminal = true
+      emit(controller, 'error', {
+        type: 'error',
+        error: { type: 'api_error', message: redactErrorText(errMsg) },
+      })
+      return
+    }
+    const choices = Array.isArray(chunk.choices) ? chunk.choices : []
+    const choice = choices.length > 0 && isObject(choices[0]) ? choices[0] : undefined
+    const delta = isObject(choice?.delta) ? choice.delta : undefined
+    const piece = delta !== undefined && typeof delta.content === 'string' ? delta.content : ''
+    if (piece !== '') {
+      if (!textOpen) {
+        closeText(controller)
+        textIndex = nextBlockIndex
+        nextBlockIndex += 1
+        textOpen = true
+        emit(controller, 'content_block_start', {
+          type: 'content_block_start',
+          index: textIndex,
+          content_block: { type: 'text', text: '' },
         })
       }
+      emit(controller, 'content_block_delta', {
+        type: 'content_block_delta',
+        index: textIndex,
+        delta: { type: 'text_delta', text: piece },
+      })
+    }
+    const toolDeltas = delta !== undefined && Array.isArray(delta.tool_calls) ? delta.tool_calls : []
+    for (const td of toolDeltas) {
+      if (!isObject(td)) continue
+      const fn = isObject(td.function) ? td.function : undefined
+      const name = nonEmptyString(fn?.name)
+      const argsPiece = typeof fn?.arguments === 'string' ? fn.arguments : ''
+      if (name !== undefined) {
+        if (toolOpen) {
+          toolOpen = false
+          emit(controller, 'content_block_stop', { type: 'content_block_stop', index: toolIndex })
+        }
+        closeText(controller)
+        toolIndex = nextBlockIndex
+        nextBlockIndex += 1
+        toolOpen = true
+        sawToolUse = true
+        toolCallIndex += 1
+        emit(controller, 'content_block_start', {
+          type: 'content_block_start',
+          index: toolIndex,
+          content_block: {
+            type: 'tool_use',
+            id: nonEmptyString(td.id) ?? `toolu_${toolCallIndex}`,
+            name,
+            input: {},
+          },
+        })
+      }
+      if (argsPiece !== '' && toolOpen) {
+        emit(controller, 'content_block_delta', {
+          type: 'content_block_delta',
+          index: toolIndex,
+          delta: { type: 'input_json_delta', partial_json: argsPiece },
+        })
+      }
+    }
+    if (isObject(chunk.usage)) finalUsage = toAnthropicUsage(chunk.usage)
+    if (choice !== undefined && typeof choice.finish_reason === 'string') {
+      finishReason = choice.finish_reason
+    }
+  }
 
-      pump()
+  const failStream = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    message: string,
+  ): void => {
+    if (terminal) return
+    terminal = true
+    ensureStart(controller)
+    emit(controller, 'error', {
+      type: 'error',
+      error: { type: 'api_error', message: redactErrorText(message) },
+    })
+  }
+
+  // TransformStream 提供背压；下游 cancel 经 pipeThrough 传播到上游 reader
+  return upstream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      try {
+        for (const ev of parser.push(decoder.decode(chunk, { stream: true }))) {
+          processEvent(ev, controller)
+        }
+      } catch (error) {
+        failStream(controller, error instanceof Error ? error.message : String(error))
+      }
     },
-  })
+    flush(controller) {
+      if (!terminal) {
+        try {
+          const events = [...parser.push(decoder.decode()), ...parser.finish()]
+          for (const ev of events) processEvent(ev, controller)
+        } catch { /* 尾帧损坏按已有内容收尾 */ }
+      }
+      if (terminal) return // 已发 error，不再补 message_stop 伪装成功
+      ensureStart(controller)
+      closeText(controller)
+      if (toolOpen) {
+        toolOpen = false
+        emit(controller, 'content_block_stop', { type: 'content_block_stop', index: toolIndex })
+      }
+      emit(controller, 'message_delta', {
+        type: 'message_delta',
+        delta: {
+          stop_reason: toAnthropicStopReason(finishReason, sawToolUse),
+          stop_sequence: null,
+        },
+        usage: finalUsage,
+      })
+      emit(controller, 'message_stop', { type: 'message_stop' })
+    },
+  }))
 }
 
 // ─────────────────────────── 入口 ───────────────────────────
@@ -796,10 +768,11 @@ export function anthropicErrorJson(
   message: string,
   status = 400,
   errorType = 'invalid_request_error',
+  extraHeaders?: Record<string, string>,
 ): Response {
   return Response.json(
     { type: 'error', error: { type: errorType, message } },
-    { status, headers: { 'cache-control': 'no-store' } },
+    { status, headers: { 'cache-control': 'no-store', ...(extraHeaders ?? {}) } },
   )
 }
 
@@ -818,7 +791,7 @@ export async function handleMessages(
   const parsed = await readJsonCapped(request, resolveMaxRequestBytes(env))
   if (!parsed.ok) {
     // ⚠️ 体过大/JSON 非法要翻成 **Anthropic 形状**（客户端只认这个）
-    const text = await parsed.response.text().catch(() => '')
+    const text = await readTextCapped(parsed.response.body, 64 * 1024)
     let message = '请求体不合法'
     try {
       const obj = JSON.parse(text) as { error?: { message?: unknown } }
@@ -868,7 +841,7 @@ export async function handleMessages(
   const inner = await handleChatCompletions(chatRequest, env, realm, ctx, subkey)
 
   if (!inner.response.ok || inner.response.body === null) {
-    const text = await inner.response.text().catch(() => '')
+    const text = await readTextCapped(inner.response.body, 64 * 1024)
     let message = text
     try {
       const obj = JSON.parse(text) as { error?: { message?: unknown } }
@@ -876,11 +849,13 @@ export async function handleMessages(
     } catch {
       // 非 JSON：保留原文
     }
+    const retryAfter = inner.response.headers.get('retry-after')
     return {
       response: anthropicErrorJson(
-        message || `上游返回 HTTP ${inner.response.status}`,
+        redactErrorText(message || `上游返回 HTTP ${inner.response.status}`),
         inner.response.status,
         'api_error',
+        retryAfter === null ? undefined : { 'retry-after': retryAfter },
       ),
     }
   }
@@ -898,11 +873,34 @@ export async function handleMessages(
   const reader = inner.response.body.getReader()
   const decoder = new TextDecoder()
   let raw = ''
+  let totalBytes = 0
+  const startedAt = Date.now()
   try {
     for (;;) {
+      if (Date.now() - startedAt > 30 * 60_000) {
+        return { response: anthropicErrorJson('上游流总时长超过上限（1800 秒），已终止', 504, 'api_error') }
+      }
       const { done, value } = await readWithIdleTimeout(reader)
       if (done) break
+      if (value === undefined) continue
+      totalBytes += value.byteLength
+      if (totalBytes > 16 * 1024 * 1024) {
+        try { await reader.cancel() } catch { /* 已取消 */ }
+        return { response: anthropicErrorJson('上游响应超过上限（16777216 字节），已终止', 502, 'api_error') }
+      }
       raw += decoder.decode(value, { stream: true })
+    }
+    raw += decoder.decode()
+  } catch (error) {
+    if (request.signal.aborted) {
+      return { response: anthropicErrorJson('请求已被客户端取消（连接已断开）。', 499, 'api_error') }
+    }
+    return {
+      response: anthropicErrorJson(
+        redactErrorText(`读取上游响应失败：${error instanceof Error ? error.message : String(error)}`),
+        502,
+        'api_error',
+      ),
     }
   } finally {
     try { reader.releaseLock() } catch { /* 忽略 */ }
@@ -920,13 +918,24 @@ export async function handleMessages(
   // 判据复用 `findUpstreamError` / `isContentless`（与 chat 路径同一份实现）。
   const upstreamError = findUpstreamError(raw)
   if (upstreamError !== undefined) {
-    return { response: anthropicErrorJson(`上游错误：${upstreamError}`, 502, 'api_error') }
+    const { kind } = classify(0, upstreamError)
+    const decision = decideError({ kind, phase: 'stream', message: upstreamError })
+    return {
+      response: anthropicErrorJson(
+        `上游错误：${redactErrorText(upstreamError)}`,
+        decision.clientStatus,
+        'api_error',
+        decision.retryAfterMs === undefined
+          ? undefined
+          : { 'retry-after': String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))) },
+      ),
+    }
   }
   if (isContentless(aggregated.choices[0])) {
     return {
       response: anthropicErrorJson(
         `上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）。`
-        + `上游原文片段：${raw.trim().slice(0, 300) || '(空)'}`,
+        + `上游原文片段：${redactErrorText(raw.trim().slice(0, 300)) || '(空)'}`,
         502,
         'api_error',
       ),

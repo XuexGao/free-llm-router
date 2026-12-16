@@ -120,11 +120,11 @@ function sliceFunction(source: string, marker: string): string {
 
   // catch 分支里必须把 `usage` 传下去（而不是硬编码 undefined）
   assert.ok(
-    /hooks\.onFinish\?\.\(usage\)/.test(block),
-    '🔴 catch 分支必须传 usage（否则成功的生成被记成 0 token ⇒ 子密钥配额失效）',
+    /usage === undefined \? \{\} : \{ usage \}/.test(block),
+    '🔴 PR4：终态必须携带已解析 usage（否则配额结算丢 token）',
   )
   assert.ok(
-    !/hooks\.onFinish\?\.\(undefined\)/.test(block),
+    !/onFinish\?\.\(undefined\)/.test(block),
     '🔴 不得在 catch 里硬编码 onFinish(undefined)',
   )
 })

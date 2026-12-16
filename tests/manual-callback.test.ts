@@ -387,38 +387,13 @@ test('🔴 「已签到」文案兜底必须是整句（子串会把失败翻成
 // ─────────────── 缺省换号判据：业务码 14018 也要换号 ───────────────
 
 test('🔴 缺省 shouldRotate 必须认额度耗尽业务码（14018），不能只看 HTTP 状态码', async () => {
-  // ## 真实缺陷
-  //
-  // 旧缺省判据是 `status === 429 || status === 402` —— 只看 **HTTP 状态码**。
-  // 而腾讯系把「额度耗尽」下发成**业务码 `14018`**，此时 HTTP 可能仍是 200/400
-  // ⇒ `rotate = false` ⇒ **既不换号也不继续** ⇒ 用户看到「这个号用不了」，
-  // 而其它账号明明还有余额。
-  //
-  // ⚠️ `buddy` / `workbuddy` **没有声明** `shouldRotate`（用缺省语义）——
-  // 所以这条缺省判据就是它们**唯一**的换号依据。
-  const { readFileSync } = await import('node:fs')
-  const src = readFileSync('src/gateway/server.ts', 'utf8')
-
-  const idx = src.indexOf('const rotate = provider.shouldRotate?')
-  assert.ok(idx > 0, '应能找到 rotate 判据')
-  const block = src.slice(Math.max(0, idx - 1800), idx + 200)
-
-  // ① 必须用 classify 的 kind 兜底（而不是只看状态码）
-  assert.ok(
-    /rotateDefault|cls\\.kind === 'credit_exhausted'/.test(block),
-    '缺省判据必须看 classify 的 kind（不能只看 HTTP 状态码）',
-  )
-  assert.ok(block.includes("credit_exhausted"), '必须认 credit_exhausted（= 14018）')
-  assert.ok(block.includes("'rate_limited'"), '必须认 rate_limited（= 14017）')
-
-  // ② 反向：不能把 auth_error 一刀切换号（401 未必该换 —— 可能全部过期）
-  assert.ok(
-    !/cls\\.kind === 'auth_error'/.test(block),
-    '⚠️ 缺省判据不得把 auth_error 算成换号（各家自己判）',
-  )
-
-  // ③ classify 确实会把 14018 归成 credit_exhausted（前提成立）
-  const { classify } = await import('../src/upstream/client.ts')
+  // PR4：缺省判据已并入单一决策表 decideError；14018→credit_exhausted→rotate。
+  const { classify, decideError } = await import('../src/upstream/client.ts')
   assert.equal(classify(200, '{"code":14018,"msg":"quota exhausted"}').kind, 'credit_exhausted')
   assert.equal(classify(400, '{"code":14017,"msg":"rate limited"}').kind, 'rate_limited')
+  assert.equal(decideError({ kind: 'credit_exhausted' }).rotate, true)
+  assert.equal(decideError({ kind: 'rate_limited' }).rotate, true)
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync('src/gateway/server.ts', 'utf8')
+  assert.ok(/providerRotateHint/.test(src), 'provider 提示只作 unknown 兜底')
 })

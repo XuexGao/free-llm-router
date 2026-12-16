@@ -61,6 +61,162 @@ export function parseSseLine(line: string): ParsedFrame {
   return { kind: 'chunk', data: payload }
 }
 
+
+/** 一个完整的 SSE 事件（多行 data 已按规范用 `\n` 拼接）。 */
+export interface SseEvent {
+  data: string
+  event?: string
+}
+
+/** 单帧上限：异常上游的超长无换行帧不得吃满内存（PR4）。 */
+export const MAX_SSE_FRAME_BYTES = 1024 * 1024
+
+/**
+ * 统一 SSE 解析器（PR4）：CRLF / CR / LF、多行 `data:`、尾帧不丢。
+ *
+ * 此前三条路径各写一套：Chat 按行切（多行 data 断裂）、Messages 按
+ * `\n\n` 切（CRLF 的 `\r\n\r\n` 切不开、尾帧丢弃）、Responses 按行切
+ * 且 flush 不处理残留 buffer。同一件事只能有一个实现。
+ *
+ * 实现要点：
+ * - 内部用 offset 游标而非反复 slice，避免二次方拷贝；
+ * - 未完成行/事件超过上限直接抛错（由调用方按错误终态处理）；
+ * - `finish()` 冲刷尾帧：流结束时没有结尾空行的最后一帧不丢。
+ */
+export class SseParser {
+  private buffer = ''
+  private offset = 0
+  private dataLines: string[] = []
+  private eventName: string | undefined
+  private eventBytes = 0
+  private pending: SseEvent[] = []
+  private readonly maxFrameBytes: number
+
+  constructor(maxFrameBytes: number = MAX_SSE_FRAME_BYTES) {
+    this.maxFrameBytes = maxFrameBytes
+  }
+
+  /** 喂入一段文本，返回其中已完整的事件。 */
+  push(text: string): SseEvent[] {
+    if (text !== '') {
+      // 游标走得太远时才压实一次，摊还 O(1)
+      if (this.offset > 65_536) {
+        this.buffer = this.buffer.slice(this.offset)
+        this.offset = 0
+      }
+      this.buffer += text
+    }
+    const events: SseEvent[] = []
+    for (;;) {
+      const line = this.takeLine()
+      if (line === undefined) break
+      const ev = this.consumeLine(line)
+      if (ev !== undefined) events.push(ev)
+      events.push(...this.pending.splice(0))
+    }
+    if (this.buffer.length - this.offset > this.maxFrameBytes) {
+      throw new Error(`上游 SSE 单帧超过上限（${this.maxFrameBytes} 字节）`)
+    }
+    return events
+  }
+
+  /** 流结束：冲刷残留行与未闭合事件（尾帧）。 */
+  finish(): SseEvent[] {
+    const events: SseEvent[] = []
+    const rest = this.buffer.slice(this.offset)
+    this.buffer = ''
+    this.offset = 0
+    if (rest !== '') {
+      // 残留可能含多行（最后一行没有换行符）
+      for (const line of rest.split(/\r\n|\r|\n/)) {
+        const ev = this.consumeLine(line)
+        if (ev !== undefined) events.push(ev)
+        events.push(...this.pending.splice(0))
+      }
+    }
+    const tail = this.flushEvent()
+    if (tail !== undefined) events.push(tail)
+    return events
+  }
+
+  /** 取一行（处理 CRLF/CR/LF）；没有完整行返回 undefined。 */
+  private takeLine(): string | undefined {
+    const buf = this.buffer
+    for (let i = this.offset; i < buf.length; i += 1) {
+      const ch = buf[i]
+      if (ch === '\n') {
+        const line = buf.slice(this.offset, i)
+        this.offset = i + 1
+        return line
+      }
+      if (ch === '\r') {
+        // 末尾的 \r 可能是被切开的 \r\n，先等下一块（finish 时走残留路径）
+        if (i === buf.length - 1) return undefined
+        const line = buf.slice(this.offset, i)
+        this.offset = buf[i + 1] === '\n' ? i + 2 : i + 1
+        return line
+      }
+    }
+    return undefined
+  }
+
+  private consumeLine(line: string): SseEvent | undefined {
+    if (line === '') return this.flushEvent()
+    if (line.startsWith(':')) return undefined // 注释/心跳
+    const colon = line.indexOf(':')
+    const field = colon === -1 ? line : line.slice(0, colon)
+    let value = colon === -1 ? '' : line.slice(colon + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+    if (field === 'data') {
+      // 兼容非规范上游：data 行只用单换行分隔（无空行）。
+      // 已累积内容本身是完整 JSON/[DONE] 时，先把它成帧再收新行；
+      // 真正的多行 data 片段拼起来才合法，不会被误切。
+      if (this.dataLines.length > 0) {
+        const acc = this.dataLines.join('\n').trim()
+        let complete = acc === '[DONE]'
+        if (!complete && (acc.startsWith('{') || acc.startsWith('['))) {
+          try { JSON.parse(acc); complete = true } catch { complete = false }
+        }
+        if (complete) {
+          const ev = this.flushEvent()
+          if (ev !== undefined) this.pending.push(ev)
+        }
+      }
+      this.dataLines.push(value)
+      this.eventBytes += value.length + 1
+      if (this.eventBytes > this.maxFrameBytes) {
+        throw new Error(`上游 SSE 单帧超过上限（${this.maxFrameBytes} 字节）`)
+      }
+    } else if (field === 'event') {
+      this.eventName = value
+    }
+    // id/retry 等字段本项目不需要，忽略
+    return undefined
+  }
+
+  private flushEvent(): SseEvent | undefined {
+    if (this.dataLines.length === 0) {
+      this.eventName = undefined
+      this.eventBytes = 0
+      return undefined
+    }
+    const ev: SseEvent = {
+      data: this.dataLines.join('\n'),
+      ...(this.eventName === undefined ? {} : { event: this.eventName }),
+    }
+    this.dataLines = []
+    this.eventName = undefined
+    this.eventBytes = 0
+    return ev
+  }
+}
+
+/** 把一整段 SSE 文本解析成事件（含尾帧），供非流式聚合复用同一解析器。 */
+export function parseSseText(raw: string): SseEvent[] {
+  const parser = new SseParser(Math.max(MAX_SSE_FRAME_BYTES, raw.length))
+  return [...parser.push(raw), ...parser.finish()]
+}
+
 /**
  * 判断一个已解析的 chunk 是否是**错误帧**。
  *
@@ -408,34 +564,39 @@ export function needsNormalize(rawData: string): boolean {
 const EMPTY_VALUE_PATTERN = /"(?:reasoning_content|refusal|finish_reason|name)":""|"(?:function_call|extra_fields)":null|"tool_calls":\[\]/
 
 /**
- * 这一帧**可能含错误**吗（廉价预检，命中才做 `JSON.parse`）。
+ * 这一帧**可能含错误**吗（全帧廉价预筛，命中才做 `JSON.parse`）。
  *
- * ## 🔴 为什么单独抽成「只在前几帧检查」的形态（实测的性能铁律）
+ * ## 🔴 为什么不能只查前 5 帧（PR4 修正）
  *
- * 8000 帧 / 10ms 配额 ⇒ **每帧只有 1.25 微秒**。实测 2 万帧下：
+ * 旧实现只查前 5 帧，理由是「上游拒绝必然在开头」。但**中途**错误真实
+ * 存在：额度在生成中途耗尽、内容审查在输出一段后触发、上游节点中途
+ * 故障 —— 这些帧被当正文转发/丢弃，流被伪装成正常结束，用量与账号
+ * 健康双双失真。
  *
- * | 判据 | CPU |
- * |---|---|
- * | 4 分支交替正则 | **9.6ms** |
- * | 单次 `includes('"error"')` | **9.2ms** |
- * | 单次 `includes('"code"')` | **20ms** |
+ * ## CPU 预算下怎么全帧查
  *
- * ⇒ **任何每帧全串扫描都超预算**。而错误帧的语义决定了它**不需要每帧查**：
- * 上游要拒绝请求，必然在**流的开头**就拒绝（首帧或前几帧），
- * 绝不可能先正常输出几万字再突然说「你的请求非法」。
+ * 每帧全串扫描超预算（见下方 usage 判据的实测）。关键观察：正常 chunk
+ * 的 `choices` 键出现在帧头附近（id/object/created/model 之后），而
+ * 错误帧**没有 choices**。故只看**帧头 512 字符**（有界扫描）：
+ * - 头部含 error/error_code/statusCodeValue/stackTrace/model_error ⇒ 解析确认；
+ * - 头部含 `"choices"` ⇒ 正常帧，跳过；
+ * - 两者都没有（choices 排得很靠后或无 choices）⇒ 解析确认（宁慢不丢，
+ *   这类帧在正常流里极少）。
  *
- * 故仅在**前 {@link ERROR_CHECK_FRAMES} 帧**做这个检查 —— 之后完全不查。
- * 这是「用语义换 CPU」：正确性不降，成本归零。
+ * 正文内容里出现 "error" 字样不会误触发：它在 choices 之后，
+ * 且头部判据先命中 choices 时直接放行（error 键在帧头才算）。
  */
-export const ERROR_HINT_PATTERN = /"error"|"statusCodeValue"|"stackTrace"|"code"/
+export function mayBeErrorFrame(data: string): boolean {
+  const head = data.length <= 512 ? data : data.slice(0, 512)
+  if (/"error"|"error_code"|"statusCodeValue"|"stackTrace"|"model_error"/.test(head)) return true
+  if (head.includes('"choices"')) return false
+  return true
+}
 
-/**
- * 只在前多少帧做**错误帧**检查（见 `ERROR_HINT_PATTERN` 的说明）。
- *
- * 5 帧足够：上游拒绝必然发生在开头。放宽到 5 而不是 1，
- * 是为了容忍「首帧是 role 帧、错误在第 2 帧」这种形态。
- */
-export const ERROR_CHECK_FRAMES = 5
+/** 心跳注释帧：保活中间层连接，客户端解析器按规范忽略。 */
+export function heartbeatFrame(): string {
+  return ': heartbeat\n\n'
+}
 
 /**
  * 这一帧**真的带 usage 数据**吗（O(1) 尾判，不做全串扫描）。
@@ -671,15 +832,13 @@ export function aggregateSse(
   //
   // 教训：同一件事只能有一个实现。两条路径共用 `parseSseLine` 后，
   // 「带不带空格」「`[DONE]` 怎么判」「非 JSON 帧怎么办」都不会再分叉。
-  for (const line of rawSse.split('\n')) {
-    const parsed = parseSseLine(line)
-    if (parsed.kind !== 'chunk' || parsed.data === undefined) continue
-
+  for (const ev of parseSseText(rawSse)) {
+    if (ev.data === '[DONE]') continue
     let frame: Record<string, unknown>
     try {
-      frame = JSON.parse(parsed.data) as Record<string, unknown>
+      frame = JSON.parse(ev.data) as Record<string, unknown>
     } catch {
-      continue // parseSseLine 已校验过是 `{` 开头，走到这里说明 JSON 本身坏了
+      continue // 非 JSON 帧不参与聚合（错误识别走 findUpstreamError）
     }
 
     // 顶层 id / usage 取最后一次出现的值
@@ -774,13 +933,14 @@ export function findUpstreamError(raw: string): string | undefined {
     }
   }
 
-  // ② 逐行扫 SSE 帧
-  for (const line of raw.split('\n')) {
-    const frame = parseSseLine(line)
-    if (frame.kind === 'error' && typeof frame.error === 'string') return frame.error
-    if (frame.kind !== 'chunk' || typeof frame.data !== 'string') continue
+  // ② 逐事件扫 SSE 帧（统一解析器：CRLF/多行 data/尾帧都不漏）
+  for (const ev of parseSseText(raw)) {
+    if (ev.data === '[DONE]') continue
+    if (!ev.data.trimStart().startsWith('{')) {
+      return `非预期的 SSE 数据帧（不是 JSON 对象）：${ev.data.slice(0, 160)}`
+    }
     try {
-      const parsed = JSON.parse(frame.data) as Record<string, unknown>
+      const parsed = JSON.parse(ev.data) as Record<string, unknown>
       const err = detectErrorFrame(parsed)
       if (err !== undefined) return err
     } catch {
