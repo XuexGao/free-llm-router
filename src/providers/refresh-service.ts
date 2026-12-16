@@ -34,7 +34,7 @@ import type { ProviderCredential } from './types.js'
 /** 账号池的最小面（DO stub 或测试替身都满足）。 */
 export interface RefreshPool {
   getCredential(uid: string): Promise<unknown | undefined>
-  putCredential(uid: string, credential: unknown, now: number): Promise<void>
+  putCredential(uid: string, credential: unknown, now: number, expectedCredential?: unknown): Promise<boolean | void>
   tryAcquireRefreshLease?(uid: string, owner: string, ttlMs: number, now: number): Promise<boolean>
   releaseRefreshLease?(uid: string, owner: string): Promise<void>
 }
@@ -122,8 +122,16 @@ export async function refreshAndPersist(options: RefreshAndPersistOptions): Prom
       const latest = await readCurrent()
       if (alreadyRefreshed(latest, credential)) return latest
 
-      const fresh = await refresh(latest ?? credential)
-      await pool.putCredential(uid, fresh, now())
+      const base = latest ?? credential
+      const fresh = await refresh(base)
+      // PR6 CAS：以续期所依据的凭据为期望旧值落盘。若期间重登写入了
+      // 更新凭据，拒绝用续期结果覆盖它，改用现存凭据返回。
+      const written = await pool.putCredential(uid, fresh, now(), base)
+      if (written === false) {
+        const current = await readCurrent()
+        if (current !== undefined) return current
+        throw new Error(`账号 ${uid} 凭据已被更新者写入，续期结果未落盘`)
+      }
       return fresh
     } finally {
       if (leased && pool.releaseRefreshLease !== undefined) {

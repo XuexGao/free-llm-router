@@ -93,6 +93,12 @@ export interface AccountState {
   realm: string
   /** 是否被禁用（终态，需人工或余额恢复解冻）。 */
   disabled: boolean
+  /**
+   * 禁用来源（PR6）：`auto` = 系统自动禁用（session 死亡阈值等），
+   * 重登成功可清除；`manual` = 人工禁用，重登不得擅自清除。
+   * 存量记录无此字段时按原因推断（见 normalize）。
+   */
+  disabledOrigin: '' | 'auto' | 'manual'
   /** 禁用原因。 */
   reason: string
 
@@ -159,6 +165,7 @@ export function createAccountState(input: {
     nickname: input.nickname,
     realm: input.realm,
     disabled: false,
+    disabledOrigin: '',
     reason: '',
     until: 0,
     coolKind: '',
@@ -201,44 +208,97 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
   const uid = typeof o.uid === 'string' ? o.uid : ''
   if (uid === '') return undefined
 
+  const rawProvider = typeof o.provider === 'string' ? o.provider.trim().toLowerCase() : ''
+  const provider = /^[a-z][a-z0-9_-]*$/.test(rawProvider) ? rawProvider : 'workbuddy'
+  const realm = o.realm === 'global' ? 'global' : 'cn'
   const base = createAccountState({
     uid,
     nickname: typeof o.nickname === 'string' ? o.nickname : '',
-    realm: typeof o.realm === 'string' ? o.realm : 'cn',
+    realm,
     // ⚠️ 升级前存的账号只可能是 WorkBuddy，故缺省值就是它
-    provider: typeof o.provider === 'string' && o.provider !== '' ? o.provider : 'workbuddy',
+    provider,
   })
 
-  // 逐字段合并（只认类型正确的值，其余保留默认）
-  const num = (k: string, d: number): number => (typeof o[k] === 'number' && Number.isFinite(o[k]) ? (o[k] as number) : d)
+  // PR6 深校验：所有数值钳制为有限非负，计数取整，嵌套对象逐项归一化。
+  // 旧实现浅校验会让嵌套 null/NaN/负数活到选号与面板计算里。
+  const num = (k: string, d: number): number => {
+    const v = o[k]
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : d
+  }
+  const count = (k: string, d: number): number => Math.floor(num(k, d))
   const str = (k: string, d: string): string => (typeof o[k] === 'string' ? (o[k] as string) : d)
   const bool = (k: string, d: boolean): boolean => (typeof o[k] === 'boolean' ? (o[k] as boolean) : d)
-  const obj = <T>(k: string, d: T): T =>
-    o[k] !== null && typeof o[k] === 'object' && !Array.isArray(o[k]) ? (o[k] as T) : d
+  const record = (v: unknown): Record<string, unknown> =>
+    v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const nestedNum = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0
+
+  const modelCooldowns: Record<string, ModelCooldown> = {}
+  for (const [model, rawInfo] of Object.entries(record(o.modelCooldowns))) {
+    if (model === '') continue
+    const info = record(rawInfo)
+    const until = nestedNum(info.until)
+    const resetAt = nestedNum(info.resetAt)
+    // 无截止时刻且无重置时刻的条目没有语义，丢弃而不是留毒丸。
+    if (until === 0 && resetAt === 0) continue
+    modelCooldowns[model] = {
+      until,
+      resetAt,
+      reason: typeof info.reason === 'string' ? info.reason : '',
+      hits: Math.floor(nestedNum(info.hits)),
+      auditOnly: info.auditOnly === true,
+    }
+  }
+  const tokenUsageRaw = record(o.tokenUsage)
+  const modelCosts: Record<string, ModelCost> = {}
+  for (const [model, rawCost] of Object.entries(record(o.modelCosts))) {
+    if (model === '') continue
+    const cost = record(rawCost)
+    const per1k = nestedNum(cost.per1k)
+    const lastSeen = nestedNum(cost.lastSeen)
+    if (per1k === 0 && lastSeen === 0) continue
+    modelCosts[model] = { per1k, lastSeen }
+  }
+  const disabled = bool('disabled', base.disabled)
+  const reason = str('reason', base.reason)
+  // 存量推断：session 死亡自动禁用有固定原因前缀；其余已禁用记录保守
+  // 视为人工禁用，避免重登擅自解开人工决定。
+  const disabledOrigin: AccountState['disabledOrigin'] = !disabled
+    ? ''
+    : o.disabledOrigin === 'auto' || o.disabledOrigin === 'manual'
+      ? o.disabledOrigin
+      : /^(session_dead|session dead)/.test(reason) || reason.includes('11140') ? 'auto' : 'manual'
+  const coolKindRaw = str('coolKind', base.coolKind)
+  const coolKind: CoolKind = coolKindRaw === 'soft' || coolKindRaw === 'hard' ? coolKindRaw : ''
+  const lastCheckinDayRaw = str('lastCheckinDay', base.lastCheckinDay)
 
   return {
     ...base,
-    disabled: bool('disabled', base.disabled),
-    reason: str('reason', base.reason),
+    disabled,
+    disabledOrigin,
+    reason,
     until: num('until', base.until),
-    coolKind: str('coolKind', base.coolKind) as AccountState['coolKind'],
-    softStreak: num('softStreak', base.softStreak),
-    modelCooldowns: obj('modelCooldowns', base.modelCooldowns),
+    coolKind,
+    softStreak: count('softStreak', base.softStreak),
+    modelCooldowns,
     breakerUntil: num('breakerUntil', base.breakerUntil),
-    retryCount: num('retryCount', base.retryCount),
-    fails: num('fails', base.fails),
+    retryCount: count('retryCount', base.retryCount),
+    fails: count('fails', base.fails),
     degradeUntil: num('degradeUntil', base.degradeUntil),
-    consecutiveFails: num('consecutiveFails', base.consecutiveFails),
-    sessionDeadFails: num('sessionDeadFails', base.sessionDeadFails),
-    successCount: num('successCount', base.successCount),
-    errTotal: num('errTotal', base.errTotal),
+    consecutiveFails: count('consecutiveFails', base.consecutiveFails),
+    sessionDeadFails: count('sessionDeadFails', base.sessionDeadFails),
+    successCount: count('successCount', base.successCount),
+    errTotal: count('errTotal', base.errTotal),
     lastSuccess: num('lastSuccess', base.lastSuccess),
     lastErr: num('lastErr', base.lastErr),
-    lastCheckinDay: str('lastCheckinDay', base.lastCheckinDay),
-    tokenUsage: obj('tokenUsage', base.tokenUsage),
-    modelCosts: obj('modelCosts', base.modelCosts),
+    lastCheckinDay: /^\d{4}-\d{2}-\d{2}$/.test(lastCheckinDayRaw) ? lastCheckinDayRaw : '',
+    tokenUsage: {
+      input: Math.floor(nestedNum(tokenUsageRaw.input)),
+      output: Math.floor(nestedNum(tokenUsageRaw.output)),
+    },
+    modelCosts,
     credits: num('credits', base.credits),
-    creditsExpiring: num('creditsExpiring', base.creditsExpiring),
+    creditsExpiring: Math.min(num('credits', base.credits), num('creditsExpiring', base.creditsExpiring)),
     creditsEarliestExpiry: num('creditsEarliestExpiry', base.creditsEarliestExpiry),
   }
 }
@@ -319,6 +379,23 @@ export function pruneExpired(state: AccountState, now: number, costTtlMs: number
   }
 
   return changed
+}
+
+/** resetAt 上限：上游给出的重置时刻最多采信 30 天，防止坏值把账号冻到天荒地老。 */
+export const MAX_RESET_AHEAD_MS = 30 * 24 * 60 * 60 * 1000
+
+/** 钳制上游 resetAt：非有限/已过期返回 0，远期值钳到 now+30 天。 */
+export function clampResetAt(resetAt: number | undefined, now: number): number {
+  if (resetAt === undefined || !Number.isFinite(resetAt) || resetAt <= now) return 0
+  return Math.min(resetAt, now + MAX_RESET_AHEAD_MS)
+}
+
+/**
+ * hard 冷却是否已到期自动解冻（PR6 显式判据）。
+ * healthy() 本就按 until 判定；面板/选号共用此函数避免口径漂移。
+ */
+export function hardCooldownExpired(state: AccountState, now: number): boolean {
+  return state.coolKind === 'hard' && !isActive(state.until, now)
 }
 
 /**

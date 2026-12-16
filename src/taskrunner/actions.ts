@@ -21,7 +21,7 @@
  */
 
 import { resolveUpstream, type Env } from '../env.js'
-import { billingHeaders, desktopHeaders, mpHeaders, webHeaders, deriveDeviceId, MP_MACHINE_ID } from '../upstream/headers.js'
+import { billingHeaders, desktopHeaders, mpHeaders, webHeaders, deriveDeviceId, deriveMpMachineId } from '../upstream/headers.js'
 import { callUpstream, UpstreamError } from '../upstream/client.js'
 import { dailyCheckin, fetchBalance } from '../upstream/checkin.js'
 import { acceptTasks, isMpTask, listTasks, mergeTaskLists } from '../upstream/tasks.js'
@@ -60,7 +60,7 @@ import {
   NIGHT_CHAT_GAP_MS,
   inNightWindow,
 } from '../upstream/realtime.js'
-import { verifyAndClaim } from './verify.js'
+import { isClaimOutcomeOk, verifyAndClaim } from './verify.js'
 import type { TaskStep } from './steps.js'
 
 /** 执行一步所需的账号上下文。 */
@@ -785,9 +785,9 @@ const ACTIONS: Record<string, ActionHandler> = {
         env,
         step.code,
       )
-      // 领奖成功但进度仍显示未领取时，不作为失败（可能上游状态滞后）
-      const claimOk = outcome.claim === undefined || outcome.claim.claimed || outcome.verify.done
-      return { ok: claimOk, detail: outcome.detail }
+      // PR6：只有已领取/领奖确认/幂等已领取才算成功；进度达标但领奖
+      // 失败、或进度未达标，都如实报失败并进入有限重试判据。
+      return { ok: isClaimOutcomeOk(outcome), detail: outcome.detail }
     } catch (error) {
       return { ok: false, detail: describeError(error, `${step.code} 领奖`) }
     }
@@ -896,7 +896,9 @@ export const headerBuilders = {
   mp: (uid: string, token: string) => mpHeaders({ uid, accessToken: token }),
 }
 
-/** 供单测核对 mp machineId 常量。 */
-export const MP_MACHINE_ID_FOR_TEST = MP_MACHINE_ID
+/** mp machineId 按账号稳定派生（PR6；不再全账号共用硬编码值）。 */
+export async function mpMachineIdForAccount(uid: string): Promise<string> {
+  return await deriveMpMachineId(uid)
+}
 /** 供单测核对事件类型。 */
 export type { Event }

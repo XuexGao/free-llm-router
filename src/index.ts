@@ -183,6 +183,7 @@ import {
   PROVIDERS,
 } from './providers/index.js'
 import { splitModelName, ProviderError, type ProviderCredential } from './providers/types.js'
+import { runBatchedWithBudget } from './cron-batch.js'
 import { refreshAndPersist } from './providers/refresh-service.js'
 import {
   AGGREGATE_AUTO,
@@ -664,7 +665,7 @@ async function persistProviderCredential(
     { uid: storageUid, nickname: finalCredential.nickname, realm, provider: providerId },
     now,
   )
-  await pool.revive(storageUid, now)
+  await pool.revive(storageUid, now, undefined, true)
   await pool.putCredential(storageUid, finalCredential, now)
   return { done: true, provider: providerId, uid: storageUid, nickname: finalCredential.nickname, realm }
 }
@@ -4158,6 +4159,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 而 `getCredential` 的返回类型被标注成 LoginCredential（历史原因）。
         // 边界处断言一次，符合本项目「跨存储边界断言一次」的纪律。
         const b = await balanceFn(credential as unknown as ProviderCredential, AbortSignal.timeout(30_000))
+        // PR6 credits 接线：余额快照写回账号状态供选号加权。
+        await pool.noteCredits(a.uid, b.total, b.expiring, b.earliestExpiry, Date.now()).catch(() => {})
         out.push({
           uid: a.uid,
           // ⚠️ 必须回传 provider：面板按供应商卡片汇总积分，
@@ -4328,7 +4331,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           { uid: storageUid, nickname: credential.nickname, realm: realmOf, provider: providerId },
           now,
         )
-        await pool.revive(storageUid, now)
+        await pool.revive(storageUid, now, undefined, true)
         await pool.putCredential(storageUid, credential, now)
       } catch (error) {
         // 典型：未配置 CREDENTIAL_KEY → 明确报错而不是静默明文落盘
@@ -4525,7 +4528,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ? a.reason
           : '',
         credits: a.credits,
-        coolKind: a.coolKind,
+        // PR6：hard/soft 冷却到期即自动解冻，面板不再显示过期冷却种类。
+        coolKind: isActive(a.until, Date.now()) ? a.coolKind : '',
         until: a.until,
         lastCheckinDay: a.lastCheckinDay,
         // ⚠️ 这几个字段是**验证记账是否发生**的唯一观测口。
@@ -5121,17 +5125,28 @@ function credentialIssuedAtMs(accessToken: string): number {
  * 留待请求路径的 401 兜底。
  */
 async function refreshExpiringCredentials(env: Env, now: number): Promise<void> {
+  // PR6：先收集全部到期候选并按过期时刻排序（最紧急优先），再分批
+  // 有限并发处理。旧实现逐账号串行无预算，账号一多就长时间阻塞 cron
+  // 并串行拖住任务扇出。超预算/超批次的剩余下轮继续，并如实记日志。
+  interface Candidate {
+    realm: string
+    pool: ReturnType<Env['ACCOUNT_POOL']['get']>
+    account: { uid: string }
+    providerId: string
+    provider: NonNullable<ReturnType<typeof findProvider>>
+    credential: ProviderCredential
+    expiresAt: number
+    dueByExpiry: boolean
+  }
+  const candidates: Candidate[] = []
   for (const realm of ['cn', 'global']) {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, now)
     for (const account of accounts) {
-      // ⚠️ 停用的账号不动它 —— 用户明确说不用了，续期是多余的上游请求。
       if (account.disabled) continue
       const providerId = account.provider ?? LEGACY_PROVIDER
       const provider = findProvider(providerId)
-      // ⚠️ 没有 `refresh` 的家直接跳过（见函数注释的说明）。
       if (provider?.refresh === undefined) continue
-
       let credential: ProviderCredential | undefined
       try {
         credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
@@ -5139,32 +5154,27 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
         continue
       }
       if (credential === undefined) continue
-
       const expiresAt = credential.expiresAt
-      // ⚠️ `0` = **未知**，不是「已过期」（见函数注释）。
       if (!Number.isFinite(expiresAt) || expiresAt <= 0) continue
-
-      // ── 续期判据：**两条腿取或** ──
-      //
-      // ① 到期腿：距过期不足 1 小时（所有家适用）；
-      // ② **保活腿**：距上次续期满 7 天（**只有 TTL 以天计的家**，见
-      //    `KEEPALIVE_PROVIDERS`）。
-      //
-      // ⚠️ ②**不能**推广到所有家：gemini / codearts 这类 TTL≈1h 且
-      // refresh_token **一次性**的，每轮都续会把令牌烧光（本项目丢过账号）。
       const dueByExpiry = expiresAt - now <= REFRESH_LEAD_MS
       const dueByKeepAlive = KEEPALIVE_PROVIDERS.has(providerId)
         && (() => {
           const issuedAt = credentialIssuedAtMs(credential.accessToken)
-          // ⚠️ 解不出 `iat` ⇒ **退化成旧行为**（不保活），而不是「立刻续」——
-          // 后者会把所有解不出 JWT 的凭据每轮白刷一遍。
           if (issuedAt <= 0) return false
           return now - issuedAt >= KEEPALIVE_MAX_IDLE_MS
         })()
       if (!dueByExpiry && !dueByKeepAlive) continue
-
+      candidates.push({ realm, pool, account, providerId, provider, credential, expiresAt, dueByExpiry })
+    }
+  }
+  candidates.sort((a, b) => a.expiresAt - b.expiresAt)
+  const result = await runBatchedWithBudget(
+    candidates,
+    // 并发 3（同时出站连接上限 6，留余量）；单轮最多 50 个、预算 50 秒。
+    { concurrency: 3, maxItems: 50, deadlineAt: now + 50_000 },
+    async (candidate) => {
+      const { realm, pool, account, providerId, provider, credential, expiresAt, dueByExpiry } = candidate
       try {
-        // ⚠️ 走续期统一入口：cron 与请求路径并发时不能重复消费一次性 RT。
         await refreshAndPersist({
           pool, realm, providerId, credential,
           refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
@@ -5174,79 +5184,53 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
             + `（${dueByExpiry ? '临近过期' : '保活'}，原过期于 ${new Date(expiresAt).toISOString()}）`,
         )
       } catch (error) {
-        // ⚠️ 如实记原因。**不惩罚账号** —— 续期失败可能是网络抖动，
-        // 而请求路径的 401 兜底仍会兜住真正失效的凭据。
         console.error(
           `[cron] ${providerId} ${account.uid} 主动续期失败：`,
           error instanceof Error ? error.message : String(error),
         )
       }
-    }
+    },
+  )
+  if (result.deferred > 0) {
+    console.warn(`[cron] 续期预算已满，本轮处理 ${result.processed} 个，剩余 ${result.deferred} 个下轮继续`)
   }
 }
 
 async function scheduled(event: ScheduledController, env: Env): Promise<void> {
   const now = Date.now()
+  const hour = hourUtc8(now)
+  const plan = SCHEDULE_UTC8[hour]
 
-  // ⚠️ **主动续期扫一遍（每个整点都做，与是否有任务时点无关）。**
-  //
-  // ## 🔴 为什么必须主动续期（用户报「其它账号的稳定性能不能提升一下，
-  //    动不动就掉登录」）
-  //
-  // 在此之前，本项目的续期**只有一条路径**：网关收到 401/403 时**才**续期。
-  // 那意味着**每一次凭据过期，都必然先失败一批请求** —— 用户看到的就是
-  // 「动不动就掉登录」，而且掉的时候是**硬失败**（要等客户端重试才恢复）。
-  //
-  // ⚠️ 参考实现为此专门有 `refresh-scheduler.ts`，并在 `refresh.ts:1` 写明：
-  // > 在凭据过期前**提前 1 小时**触发刷新（对齐真实插件的 `36e5`）。
-  //
-  // 本服务的 cron 恰好是**每小时一条**，天然就是这个「提前量」的载体 ——
-  // 故在这里扫一遍：**快过期的就提前换掉**，让 401 不再发生。
-  //
-  // ⚠️ 扫到失败**不抛**：一条 cron 不能因为某个账号续期失败就整体不跑
-  //（那会让任务分发也一起停掉）。逐账号 try，如实记日志。
+  // PR6：任务扇出先行，续期扫描不再串行阻塞扇出。任务步每步现取凭据，
+  // 扇出后立刻续期不影响任务拿到新令牌；续期本身有批次/预算上限。
+  if (plan !== undefined) {
+    const realm = 'cn'
+    const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const accounts = await stub.listAccounts(realm, now)
+    const eligible = accounts.filter(
+      (account) => (account.provider ?? LEGACY_PROVIDER) === ENV_BOUND_PROVIDER && !account.disabled,
+    )
+    console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点 → plan=${plan}，扇出 ${eligible.length} 个账号`)
+    for (const account of eligible) {
+      try {
+        await startRun(env, {
+          uid: account.uid,
+          nickname: account.nickname,
+          realm: account.realm,
+          plan,
+        })
+      } catch (error) {
+        console.error(`[cron] 账号 ${account.uid} 入队失败：`, error instanceof Error ? error.message : String(error))
+      }
+    }
+  } else {
+    console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点无任务，只做续期扫描`)
+  }
+
   try {
     await refreshExpiringCredentials(env, now)
   } catch (error) {
     console.error('[cron] 主动续期整体失败：', error instanceof Error ? error.message : String(error))
-  }
-
-  const hour = hourUtc8(now)
-  const plan = SCHEDULE_UTC8[hour]
-
-  // 非任务时点：**续期已经做过了**，这里再返回。
-  // ⚠️ 注意：续期在 return **之前** —— 这正是「非任务时点也保持登录态」的关键。
-  if (plan === undefined) {
-    console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点无任务，已做完续期扫描`)
-    return
-  }
-
-  const realm = 'cn'
-  const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-  const accounts = await stub.listAccounts(realm, now)
-
-  // ⚠️ **成长/签到计划是腾讯（buddy）独有协议**，判据与手动入口
-  // `/admin/tasks/daily-all` 逐字一致：只扇出 ENV_BOUND_PROVIDER 的账号。
-  // 不过滤会把 cline/trae/qoder 等别家凭据周期性送往腾讯端点（必然 401，
-  // 且属凭据外发），还会白跑注定失败的任务步。
-  const eligible = accounts.filter(
-    (account) => (account.provider ?? LEGACY_PROVIDER) === ENV_BOUND_PROVIDER && !account.disabled,
-  )
-
-  console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点 → plan=${plan}，扇出 ${eligible.length} 个账号`)
-
-  for (const account of eligible) {
-    try {
-      await startRun(env, {
-        uid: account.uid,
-        nickname: account.nickname,
-        realm: account.realm,
-        plan,
-      })
-    } catch (error) {
-      // 单个账号失败不影响其他账号；如实记录原因（不静默）
-      console.error(`[cron] 账号 ${account.uid} 入队失败：`, error instanceof Error ? error.message : String(error))
-    }
   }
 }
 

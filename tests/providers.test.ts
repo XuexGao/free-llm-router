@@ -1176,15 +1176,15 @@ test('🔴 cron 必须做**主动续期**（否则每次凭据过期都先失败
     '提前量必须是 1 小时（对齐参考实现 REFRESH_LEAD_MS）')
   assert.ok(/async function refreshExpiringCredentials/.test(src), '必须有主动续期函数')
 
-  // ② ⚠️ **必须在 cron 的「非任务时点 return」之前调用** ——
-  // 否则非任务时点就不会续期，而那正是「保持登录态」的关键。
+  // ② ⚠️ **每个时点都必须续期**（PR6 后结构：任务扇出先行、续期恒跑，
+  // 不再有「非任务时点 return」分支；扇出先行保证续期不阻塞任务）。
   const sched = src.slice(src.indexOf('async function scheduled('))
   const callAt = sched.indexOf('await refreshExpiringCredentials(')
-  const returnAt = sched.indexOf('if (plan === undefined)')
   assert.ok(callAt > 0, 'cron 里必须调用主动续期')
-  assert.ok(returnAt > 0, 'cron 里应有「非任务时点直接返回」的分支')
-  assert.ok(callAt < returnAt,
-    '⚠️ 主动续期必须在「非任务时点 return」**之前** —— 否则非任务时点永远不续期')
+  assert.ok(!/if \(plan === undefined\) \{[\s\S]{0,200}return/.test(sched),
+    '⚠️ 非任务时点不得提前 return 跳过续期')
+  assert.ok(sched.indexOf('startRun') < callAt,
+    'PR6：任务扇出先于续期扫描，续期不阻塞扇出')
 
   // ③ ⚠️ 只对**有 refresh 能力**的家动手（否则是「不实承诺」+ 白打上游）
   const fn = src.slice(src.indexOf('async function refreshExpiringCredentials'))

@@ -168,6 +168,35 @@ export function writeCredential(sql: SqlStorage, uid: string, ciphertext: string
   )
 }
 
+/**
+ * 凭据 CAS 写（PR6）：仅当现存密文仍等于 `expectedCiphertext` 时才覆盖。
+ *
+ * `expectedCiphertext === undefined` 表示期望「尚无凭据行」。
+ * 加密是异步的，await 期间另一写者（重登/续期）可能已写入更新凭据；
+ * 无条件 upsert 会让旧值覆盖新值。CAS 冲突返回 false，由调用方决定
+ * 拒绝覆盖还是重读合并。同步 SQL 段内完成比对与写入，DO 单线程下原子。
+ */
+export function writeCredentialCas(
+  sql: SqlStorage,
+  uid: string,
+  ciphertext: string,
+  now: number,
+  expectedCiphertext: string | undefined,
+): boolean {
+  if (expectedCiphertext === undefined) {
+    const r = sql.exec(
+      'INSERT OR IGNORE INTO credentials (uid, ciphertext, updated_at) VALUES (?, ?, ?)',
+      uid, ciphertext, now,
+    )
+    return r.rowsWritten > 0
+  }
+  const r = sql.exec(
+    'UPDATE credentials SET ciphertext = ?, updated_at = ? WHERE uid = ? AND ciphertext = ?',
+    ciphertext, now, uid, expectedCiphertext,
+  )
+  return r.rowsWritten > 0
+}
+
 /** 删凭据。 */
 export function deleteCredential(sql: SqlStorage, uid: string): void {
   sql.exec('DELETE FROM credentials WHERE uid = ?', uid)
@@ -309,6 +338,17 @@ export function readSession(sql: SqlStorage, key: string, now: number): string |
   if (row === undefined) return undefined
   if (row.expires_at <= now) return undefined
   return row.uid
+}
+
+/** 读会话行（含到期时刻，供续绑节流判断是否值得重写）。 */
+export function readSessionRow(sql: SqlStorage, key: string): { uid: string; expiresAt: number } | undefined {
+  const row = firstRow(
+    sql.exec<{ uid: string; expires_at: number }>(
+      'SELECT uid, expires_at FROM sessions WHERE key = ?',
+      key,
+    ),
+  )
+  return row === undefined ? undefined : { uid: row.uid, expiresAt: row.expires_at }
 }
 
 /** 写会话绑定（含 TTL）。 */

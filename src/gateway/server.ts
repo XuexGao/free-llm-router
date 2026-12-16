@@ -875,7 +875,7 @@ export async function handleChatCompletions(
   // ⚠️ IP 级 WAF 拦截的**前置检查**：激活期内直接失败，**连一个号都不试**。
   // 理由：轮转会把一次客户端请求放大成 N 次撞同一堵墙，反而加重风控
   // （Go 侧实测：3 个账号 1 秒内全部 403）。判据与窗口见 AccountPoolDO 的常量注释。
-  if (await pool.wafGateActive(Date.now())) {
+  if (await pool.wafGateActive(Date.now(), providerId)) {
     return {
       response: jsonError(
         503,
@@ -1029,7 +1029,7 @@ export async function handleChatCompletions(
       // ② **IP 级判定**（noteWaf）—— 若短窗内多个不同号都命中，说明是出口 IP 被拦，
       //    此时继续轮转毫无意义（撞的是同一堵墙），必须 fail-fast。
       if (kind === 'waf_blocked') {
-        const ipBlocked = await pool.noteWaf(candidate.uid, Date.now()).catch(() => false)
+        const ipBlocked = await pool.noteWaf(candidate.uid, Date.now(), providerId).catch(() => false)
         if (ipBlocked) {
           lastError = {
             status: 503,
@@ -2768,6 +2768,8 @@ async function probeExpiries(
           credential,
           AbortSignal.any([signal, AbortSignal.timeout(Math.min(5_000, remaining))]),
         )
+        // PR6 credits 接线：真实余额写回积分快照，选号加权不再恒等权。
+        await pool.noteCredits(picked.uid, balance.total, balance.expiring, balance.earliestExpiry, Date.now()).catch(() => {})
         const expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
         if (expiry !== EXPIRY_UNUSABLE) {
           aggregateBalanceCache.set(cacheKey, {

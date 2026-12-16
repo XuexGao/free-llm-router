@@ -68,6 +68,13 @@ export const USAGE_RING_SIZE = 500
  */
 export const USAGE_DAYS_KEPT = 90
 
+/** 单日 byModel 键上限（PR6）：超限的新模型聚合进 other，不再无限膨胀单值。 */
+export const MAX_USAGE_MODELS_PER_DAY = 100
+/** 单日 byAccount 键上限（PR6）。 */
+export const MAX_USAGE_ACCOUNTS_PER_DAY = 200
+/** 维度溢出聚合键。总量守恒，只是失去尾部明细。 */
+export const USAGE_OTHER_KEY = '__other__'
+
 /** 维度小计（按模型 / 按账号共用形状）。 */
 export interface UsageDim {
   count: number
@@ -125,6 +132,8 @@ export interface UsageState {
   ring: UsageRecord[]
   /** 按天聚合，键是 UTC+8 的 `YYYY-MM-DD`。 */
   days: Record<string, UsageDay>
+  /** 累计被聚合进 other 的维度键数（降级可见，不静默停记）。 */
+  degradedKeys?: number
 }
 
 /** 空状态。 */
@@ -167,14 +176,62 @@ function dayOf(state: UsageState, day: string): UsageDay {
   return fresh
 }
 
-/** 累加一个维度小计（就地改）。 */
-function addDim(map: Record<string, UsageDim>, key: string, r: UsageRecord): void {
-  const d = map[key] ?? { count: 0, input: 0, output: 0, failed: 0 }
+/** 累加一个维度小计（就地改）；新键超上限时聚合进 other 并返回 true。 */
+function addDim(map: Record<string, UsageDim>, key: string, r: UsageRecord, cap: number): boolean {
+  let effectiveKey = key === '' ? USAGE_OTHER_KEY : key
+  let degraded = false
+  if (map[effectiveKey] === undefined && effectiveKey !== USAGE_OTHER_KEY
+    && Object.keys(map).length >= cap) {
+    effectiveKey = USAGE_OTHER_KEY
+    degraded = true
+  }
+  const d = map[effectiveKey] ?? { count: 0, input: 0, output: 0, failed: 0 }
   d.count += 1
   d.input += r.input
   d.output += r.output
   if (!r.ok) d.failed += 1
+  map[effectiveKey] = d
+  return degraded
+}
+
+function mergeDimInto(map: Record<string, UsageDim>, key: string, dim: UsageDim): void {
+  const d = map[key] ?? { count: 0, input: 0, output: 0, failed: 0 }
+  d.count += dim.count
+  d.input += dim.input
+  d.output += dim.output
+  d.failed += dim.failed
   map[key] = d
+}
+
+function compactDimMap(map: Record<string, UsageDim>, cap: number): number {
+  const keys = Object.keys(map).filter((k) => k !== USAGE_OTHER_KEY)
+  if (keys.length <= cap) return 0
+  // 保留量最大的 cap 个键，其余并入 other；总量守恒。
+  const sorted = keys.sort((a, b) => (map[b]?.count ?? 0) - (map[a]?.count ?? 0))
+  let merged = 0
+  for (const key of sorted.slice(cap)) {
+    const dim = map[key]
+    if (dim !== undefined) mergeDimInto(map, USAGE_OTHER_KEY, dim)
+    delete map[key]
+    merged += 1
+  }
+  return merged
+}
+
+/**
+ * 压缩已膨胀的存量 usage（PR6）：逐日把超限维度键并入 other。
+ * 返回本次合并的键数；调用方据此记录降级，而不是静默停记。
+ */
+export function compactUsageState(state: UsageState): number {
+  let merged = 0
+  for (const day of Object.values(state.days)) {
+    if (day.byModel === null || typeof day.byModel !== 'object') day.byModel = {}
+    if (day.byAccount === null || typeof day.byAccount !== 'object') day.byAccount = {}
+    merged += compactDimMap(day.byModel, MAX_USAGE_MODELS_PER_DAY)
+    merged += compactDimMap(day.byAccount, MAX_USAGE_ACCOUNTS_PER_DAY)
+  }
+  if (merged > 0) state.degradedKeys = (state.degradedKeys ?? 0) + merged
+  return merged
 }
 
 /** 淘汰过老的日键（就地改）。返回删掉的个数。 */
@@ -216,8 +273,12 @@ export function recordUsageInto(state: UsageState, r: UsageRecord, now: number =
   day.input += r.input
   day.output += r.output
   day.msSum += r.ms
-  addDim(day.byModel, r.model, r)
-  addDim(day.byAccount, r.uid, r)
+  if (addDim(day.byModel, r.model, r, MAX_USAGE_MODELS_PER_DAY)) {
+    state.degradedKeys = (state.degradedKeys ?? 0) + 1
+  }
+  if (addDim(day.byAccount, r.uid, r, MAX_USAGE_ACCOUNTS_PER_DAY)) {
+    state.degradedKeys = (state.degradedKeys ?? 0) + 1
+  }
   const hk = hourKeyUtc8(r.at)
   // ⚠️ 缺字段的旧数据按 0 起步（不然 `+=` 会得到 NaN，整列变成 null）
   const prev = day.byHour[hk]
@@ -280,6 +341,8 @@ export interface UsageSummary {
   detailCount: number
   /** 明细环是否已满（满了就说明更早的**明细**已不可见，但聚合仍在）。 */
   detailCapped: boolean
+  /** 累计聚合进 other 的维度键数（>0 表示发生过体积降级，总量仍守恒）。 */
+  degradedKeys: number
 }
 
 /** 降序排序（按 count）。 */
@@ -412,6 +475,7 @@ export function summarizeUsageState(
     since,
     detailCount: state.ring.length,
     detailCapped: state.ring.length >= USAGE_RING_SIZE,
+    degradedKeys: state.degradedKeys ?? 0,
   }
 }
 

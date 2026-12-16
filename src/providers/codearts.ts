@@ -402,12 +402,11 @@ function readRecord(source: Record<string, unknown>, key: string): Record<string
  * 两个模型（`glm-5.3-flash` / `deepseek-v4.1-flash`）正是最常用的免费模型，
  * 故这个窗口期不会影响主要用法。
  */
-let remoteBenefitIds: string[] | undefined
+const remoteBenefitIdsByUid = new Map<string, string[]>()
 
 /** 模型目录的 isolate 内存缓存。 */
-let cachedModels: ProviderModel[] | undefined
-let cachedModelsAt = 0
-/** 目录缓存有效期（2 小时，与源实现 `models.ts:58` 的刷新间隔同口径）。 */
+const cachedModelsByUid = new Map<string, { models: ProviderModel[]; at: number }>()
+/** 目录缓存有效期（2 小时；仅远端成功结果入缓存，兜底不缓存，PR6）。 */
 const MODEL_CACHE_TTL_MS = 2 * 3_600_000
 
 /**
@@ -445,8 +444,9 @@ const MODEL_CACHE_TTL_MS = 2 * 3_600_000
  *
  * 没有证据就**不带头** —— 宁可少一个头，也不要打坏一个本来能用的模型。
  */
-export function isCodeArtsBenefitModel(model: string): boolean {
-  if (remoteBenefitIds !== undefined && remoteBenefitIds.includes(model)) return true
+export function isCodeArtsBenefitModel(model: string, uid = ''): boolean {
+  const remote = remoteBenefitIdsByUid.get(uid)
+  if (remote !== undefined && remote.includes(model)) return true
   return codeArtsBenefitLearned.has(model)
 }
 
@@ -569,6 +569,7 @@ async function signedGet(
   credential: ProviderCredential,
   signal: AbortSignal,
   unsignedHeaders?: Readonly<Record<string, string>>,
+  throwOnAuth = false,
 ): Promise<unknown | undefined> {
   const signed = await signRequestHuawei(
     credential.extras.ak ?? '',
@@ -584,9 +585,21 @@ async function signedGet(
   }
   try {
     const res = await credentialFetch(url, { method: 'GET', headers, signal })
-    if (!res.ok) return undefined
+    if (!res.ok) {
+      // PR6：目录路径的 401/403 如实暴露，不被兜底表掩盖。
+      if (throwOnAuth && (res.status === 401 || res.status === 403)) {
+        throw new ProviderError({
+          provider: 'codearts',
+          httpStatus: res.status,
+          message: `CodeArts 凭据已失效（HTTP ${res.status}），请重新登录。`,
+          retryable: true,
+        })
+      }
+      return undefined
+    }
     return (await res.json()) as unknown
-  } catch {
+  } catch (error) {
+    if (error instanceof ProviderError) throw error
     return undefined
   }
 }
@@ -1331,13 +1344,14 @@ export function codeArtsTicketCredentialToProvider(material: CodeArtsTicketMater
  */
 async function listModels(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderModel[]> {
   const now = Date.now()
-  if (cachedModels !== undefined && now - cachedModelsAt < MODEL_CACHE_TTL_MS) return cachedModels
+  const cached = cachedModelsByUid.get(credential.uid)
+  if (cached !== undefined && now - cached.at < MODEL_CACHE_TTL_MS) return cached.models
 
   const seen = new Set<string>()
   const entries: Array<{ id: string; name: string; priceFactor: number | undefined }> = []
   const benefitIds: string[] = []
 
-  const gateway = await signedGet(CODEARTS_GATEWAY_CONFIG_URL, credential, signal)
+  const gateway = await signedGet(CODEARTS_GATEWAY_CONFIG_URL, credential, signal, undefined, true)
   const gatewayModels = gateway === undefined ? undefined : extractArray(gateway, ['result', 'models'])
   if (gatewayModels !== undefined) {
     for (const item of gatewayModels) {
@@ -1351,7 +1365,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
     }
   }
 
-  const builtin = await signedGet(CODEARTS_BUILTIN_MODELS_URL, credential, signal, SNAP_UNSIGNED_HEADERS)
+  const builtin = await signedGet(CODEARTS_BUILTIN_MODELS_URL, credential, signal, SNAP_UNSIGNED_HEADERS, true)
   const builtinModels = builtin === undefined ? undefined : extractArray(builtin, ['builtinModels'])
   if (builtinModels !== undefined) {
     for (const item of builtinModels) {
@@ -1363,7 +1377,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
   // 只在确实拿到 benefit 清单时才覆盖缓存，避免一次空响应把可用集合清空
   // （`models.ts:219-224` 同款取舍）。
-  if (benefitIds.length > 0) remoteBenefitIds = benefitIds
+  if (benefitIds.length > 0) remoteBenefitIdsByUid.set(credential.uid, benefitIds)
 
   // ⚠️ 兜底条目**没有倍率**（ = 未知，不是免费），
   // 与「网络失败时回落到兜底表」的语义一致。
@@ -1391,8 +1405,11 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
     isFree: entry.priceFactor === 0,
   }))
 
-  cachedModels = models
-  cachedModelsAt = now
+  // PR6：只有远端真实目录入缓存；兜底结果不缓存 2 小时，下次重试远端。
+  if (entries.length > 0) {
+    if (cachedModelsByUid.size >= 32) cachedModelsByUid.clear()
+    cachedModelsByUid.set(credential.uid, { models, at: now })
+  }
   return models
 }
 
@@ -1470,7 +1487,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   const payload = new TextEncoder().encode(JSON.stringify(body))
   const url = `${CODEARTS_CHAT_BASE}/chat/completions`
 
-  const isBenefit = isCodeArtsBenefitModel(resolved.model)
+  const isBenefit = isCodeArtsBenefitModel(resolved.model, credential.uid)
 
   /**
    * 发一次请求；`benefit` 为真时带上 `maas_type`（且该头参与签名）。

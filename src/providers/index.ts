@@ -321,3 +321,75 @@ export function providerCatalog(): Array<{
 }> {
   return PROVIDERS.map((p) => ({ id: p.id, name: p.name, capabilities: p.capabilities }))
 }
+
+
+/**
+ * 登录接线登记表（PR6 契约）：每个声明 `login: true` 的供应商必须在此
+ * 登记其登录入口形态，`src/index.ts` 的分支与此表由契约测试核对。
+ * 新增供应商漏接登录时，契约测试会直接失败，而不是运行时才发现。
+ */
+export const LOGIN_WIRING: Record<string, string> = {
+  buddy: 'legacy-device',
+  workbuddy: 'device',
+  cline: 'device',
+  minimax: 'device',
+  minimaxintl: 'device',
+  codearts: 'oauth-callback',
+  lobsterai: 'device',
+  trae: 'callback',
+  qoder: 'device',
+  qodercn: 'device',
+  opencode: 'api-key',
+  raccoon: 'callback',
+  zcode: 'device',
+  loomy: 'sms-or-wechat',
+  gemini: 'oauth-callback',
+}
+
+/**
+ * 供应商注册契约校验（PR6）：能力声明 vs 可选方法 vs 登录接线一致性。
+ * 返回问题列表（空 = 通过），供契约测试与启动自检使用。
+ */
+export function validateProviderContracts(
+  providers: readonly Provider[] = PROVIDERS,
+  loginWiring: Record<string, string> = LOGIN_WIRING,
+): string[] {
+  const problems: string[] = []
+  const seen = new Set<string>()
+  for (const provider of providers) {
+    if (!/^[a-z][a-z0-9_-]*$/.test(provider.id)) problems.push(`${provider.id}: id 形态不合法`)
+    if (seen.has(provider.id)) problems.push(`${provider.id}: id 重复注册`)
+    seen.add(provider.id)
+    const cap = provider.capabilities
+    if (cap.balance !== (provider.balance !== undefined)) {
+      problems.push(`${provider.id}: capabilities.balance 与 balance 方法不一致`)
+    }
+    if (cap.checkin !== (provider.checkin !== undefined)) {
+      problems.push(`${provider.id}: capabilities.checkin 与 checkin 方法不一致`)
+    }
+    if (!cap.login && (cap.loginBlockedReason === undefined || cap.loginBlockedReason === '')) {
+      problems.push(`${provider.id}: login=false 必须给出 loginBlockedReason`)
+    }
+    if (!cap.checkin && (cap.checkinBlockedReason === undefined || cap.checkinBlockedReason === '')) {
+      problems.push(`${provider.id}: checkin=false 必须给出 checkinBlockedReason`)
+    }
+    if (cap.login && loginWiring[provider.id] === undefined) {
+      problems.push(`${provider.id}: login=true 但未登记登录接线`)
+    }
+    if (cap.loginKind === 'api-key' && !cap.login) {
+      problems.push(`${provider.id}: loginKind=api-key 但 login=false`)
+    }
+    if (typeof provider.parseCredential !== 'function'
+      || typeof provider.listModels !== 'function'
+      || typeof provider.chat !== 'function') {
+      problems.push(`${provider.id}: 必需方法缺失`)
+    }
+  }
+  for (const id of Object.keys(loginWiring)) {
+    if (!seen.has(id)) problems.push(`${id}: 登录接线登记了未注册供应商`)
+  }
+  for (const id of [DEFAULT_PROVIDER, ENV_BOUND_PROVIDER, LEGACY_PROVIDER]) {
+    if (!seen.has(id)) problems.push(`${id}: 关键供应商 id 未注册`)
+  }
+  return problems
+}

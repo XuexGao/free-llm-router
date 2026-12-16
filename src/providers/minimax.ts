@@ -1076,6 +1076,16 @@ async function listModels(
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     }, { allowedHosts: minimaxAllowedHosts(site) })
     if (!res.ok) {
+      // PR6：401/403 是鉴权失败，必须如实暴露，不能用兜底目录掩盖成
+      // 「账号正常只是目录来自兜底」——那会让失效凭据一直被当健康号。
+      if (res.status === 401 || res.status === 403) {
+        throw new ProviderError({
+          provider: ID,
+          httpStatus: res.status,
+          message: `MiniMax 凭据已失效（HTTP ${res.status}），请重新登录。`,
+          retryable: true,
+        })
+      }
       console.warn(`[minimax] 模型目录请求失败（http=${res.status}），已回退内嵌兜底表`)
     } else {
       remote = parseRemoteModels(await res.json())
@@ -1084,6 +1094,7 @@ async function listModels(
       }
     }
   } catch (error) {
+    if (error instanceof ProviderError) throw error
     console.warn(
       `[minimax] 模型目录获取异常，已回退内嵌兜底表：${error instanceof Error ? error.message : String(error)}`,
     )
