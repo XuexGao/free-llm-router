@@ -91,10 +91,13 @@ import { handleChatCompletions, isAuthLikeFailure } from './gateway/server.js'
 import {
   type AuthResult,
   type SubkeyContext,
+  authFailureGate,
   authenticate,
+  clearAuthFailuresFor,
   clientIpOf,
   clientKeyOf,
-  countUse,
+  noteAuthFailure,
+  reserveQuota,
 } from './gateway/authz.js'
 import { modelAllowed } from './store/apikeys.js'
 import {
@@ -377,10 +380,12 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
 }
 
 /** 校验 Bearer 密钥。未配置 `API_KEY` 时**拒绝一切**（fail-closed，不 fail-open）。 */
-async function authorized(request: Request, env: Env): Promise<boolean> {
+type AuthorizedResult = { ok: true } | { ok: false; retryAfterMs?: number }
+
+async function authorized(request: Request, env: Env): Promise<AuthorizedResult> {
   const expected = env.API_KEY
   // ⚠️ fail-closed：没配密钥就是配置错误，不能静默放行。
-  if (expected === undefined || expected === '') return false
+  if (expected === undefined || expected === '') return { ok: false }
 
   // ## ⚠️ 必须同时接受 `x-api-key`（黑盒排查实测，2026-11-27）
   //
@@ -393,10 +398,26 @@ async function authorized(request: Request, env: Env): Promise<boolean> {
   // 支持 `x-api-key`。改成与 `clientKeyOf` 同口径：优先 Authorization，
   // 没有才用 x-api-key；两个都给且不同则拒绝（不允许「任选一个能过」）。
   const { key, conflict } = clientKeyOf(request)
-  if (conflict) return false
+  const ip = clientIpOf(request)
+  if (conflict) {
+    await noteAuthFailure(env, ip)
+    return { ok: false }
+  }
   const provided = key
   // 即使 provided 为空也执行比较，保持耗时形状
-  return await constantTimeEqual(provided, expected)
+  if (await constantTimeEqual(provided, expected)) {
+    // 主密钥命中不受失败限速拖累（持有者不被同 IP 攻击者锁在门外），
+    // 并清掉该 IP 的失败计数。
+    if (ip !== '') await clearAuthFailuresFor(env, ip)
+    return { ok: true }
+  }
+  if (provided === '') return { ok: false }
+  // 失败限速（PR3）：已限速回 429 且不再记录（窗口自然排空）；
+  // 未限速记录本次失败后回 401。
+  const gate = await authFailureGate(env, ip)
+  if (gate.limited) return { ok: false, retryAfterMs: gate.retryAfterMs }
+  await noteAuthFailure(env, ip)
+  return { ok: false }
 }
 
 /** 路由处理。 */
@@ -1587,18 +1608,24 @@ async function guardV1(
     }
   }
   if (auth.kind === 'admin') return {}
+  if (auth.kind === 'rate-limited') {
+    const seconds = Math.max(1, Math.ceil(auth.retryAfterMs / 1000))
+    const denied = json(
+      { error: { message: `鉴权失败次数过多，请 ${seconds} 秒后再试`, type: 'rate_limit_exceeded' } },
+      429,
+    )
+    denied.headers.set('retry-after', String(seconds))
+    return { denied }
+  }
   if (auth.kind === 'subkey-denied') {
     // ⚠️ 被拒也要记一笔（`rejected`）—— 用户排查「为何调用不了」时
     // 在面板上能看到「有 N 次被拒」，而不是只看到「没用过」。
     // 但**不**计入 requests（配额不该因为被拒而消耗）。
     try {
-      await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyUse({
+      await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyRejected({
         id: auth.record.id,
         ip: clientIpOf(request),
         model,
-        input: 0,
-        output: 0,
-        rejected: true,
       })
     } catch {
       // 记账失败不影响拒绝结果
@@ -1617,8 +1644,9 @@ async function guardV1(
     }
   }
 
-  // 占名额（不 await —— 不拖慢首字节；失败会打日志，不静默）
-  void countUse(env, auth.record, request, model)
+  // ⚠️ 这里**不再占名额**（PR3）：占额移到 handleChatCompletions 解析完
+  // 请求体之后原子预留（能按真实 body 估算 token，且判定与占用同段完成）。
+  // count_tokens 不占额（纯本地估算，既有语义保持）。
   // ⚠️ IP 在**这里**读（拿的是原始 request），随上下文传下去 ——
   // `/v1/responses` 会新造 Request，届时 CF-Connecting-IP 已经不在头里了。
   return { key: { record: auth.record, ip: clientIpOf(request) } }
@@ -1791,13 +1819,21 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       if (auth.kind === 'none') {
         return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
       }
+      if (auth.kind === 'rate-limited') {
+        const seconds = Math.max(1, Math.ceil(auth.retryAfterMs / 1000))
+        const denied = json(
+          { error: { message: `鉴权失败次数过多，请 ${seconds} 秒后再试`, type: 'rate_limit_exceeded' } },
+          429,
+        )
+        denied.headers.set('retry-after', String(seconds))
+        return denied
+      }
       if (auth.kind === 'subkey-denied') {
         // ⚠️ 被拒也要记一笔（`rejected`）—— 否则面板上「用量全 0、却调不通」
         // 看不出发生了什么。与 `guardV1` 的处理保持一致。
         try {
-          await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyUse({
+          await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyRejected({
             id: auth.record.id, ip: clientIpOf(request), model: '',
-            input: 0, output: 0, rejected: true,
           })
         } catch { /* 记账失败不影响拒绝结果 */ }
         return json({ error: { message: auth.reason, type: 'permission_error' } }, auth.status)
@@ -1812,7 +1848,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // 为什么不把「列模型」当免费操作：既然它走同一个网关、同一个鉴权、
       // 消耗同一份上游连接预算，把它排除在外只会让「用量」这个数字
       // 与实际发生的调用对不上 —— 而一个对不上的配额表比没有配额表更糟。
-      if (auth.kind === 'subkey') void countUse(env, auth.record, request, '')
+      if (auth.kind === 'subkey') {
+        // 原子占请求数名额（PR3；列模型不预留 token）
+        const reserved = await reserveQuota(
+          env, { record: auth.record, ip: clientIpOf(request) }, '', 0,
+        )
+        if (!reserved.ok) {
+          return json({ error: { message: reserved.message, type: 'rate_limit_exceeded' } }, reserved.status)
+        }
+      }
     }
     // 其余 `/v1/*` 不在鉴权（`v1Auth` 仍是 `undefined`）——见各分支。
   } else if (isV1Api) {
@@ -1831,8 +1875,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
      * ⇒ 别名路径在这里**不拦**（交给下面各自的 `guardV1`），
      * 与 `/v1/*` 保持同一条判据。CORS 预检也已经在上面按 `isV1Api` 处理过。
      */
-  } else if (!(await authorized(request, env))) {
-    return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
+  } else {
+    const authz = await authorized(request, env)
+    if (!authz.ok) {
+      if (authz.retryAfterMs !== undefined) {
+        const seconds = Math.max(1, Math.ceil(authz.retryAfterMs / 1000))
+        const response = json(
+          { error: { message: `鉴权失败次数过多，请 ${seconds} 秒后再试`, type: 'rate_limit_exceeded' } },
+          429,
+        )
+        response.headers.set('retry-after', String(seconds))
+        return response
+      }
+      return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
+    }
   }
 
   // ── 登录：发起（返回授权 URL 给前端/用户） ──

@@ -55,7 +55,7 @@ import {
 import { splitModelName, type ProviderCredential } from '../providers/types.js'
 // ⚠️ 模型白名单的**权威校验**在 handleChatCompletions 里（peek 只读前 64 KiB，可被绕过）。
 import { modelAllowed } from '../store/apikeys.js'
-import { settleUsage, type SubkeyContext } from './authz.js'
+import { estimateRequestTokens, releaseQuota, reserveQuota, settleUsage, type SubkeyContext } from './authz.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import type { UsageRecord } from '../store/usage.js'
@@ -707,6 +707,20 @@ export async function handleChatCompletions(
     }
   }
 
+  /*
+   * 🔴 **配额原子预留**（PR3）：请求体已完整解析、模型白名单已权威校验，
+   * 这时才能按真实 body 估算 token 并占额。判定与占用在 DO 内同段完成，
+   * 并发请求打不穿 maxRequests/maxTokens；失败/取消路径 releaseQuota，
+   * 成功路径 onFinish settleUsage（退预留、加实际）。
+   * Responses/Messages 经本函数复用，同一上下文只预留一次。
+   */
+  if (subkey !== undefined) {
+    const reserved = await reserveQuota(env, subkey, parsedModel, estimateRequestTokens(rawBody))
+    if (!reserved.ok) {
+      return { response: jsonError(reserved.status, reserved.message, 'rate_limit_exceeded') }
+    }
+  }
+
   // 会话粘性 key（空串 = 无法判定会话，此时不做粘性）。
   // ⚠️ 在这里算一次、两条路径共用 —— 不各算一份（会分叉）。
   const sessionKey = await deriveSessionKey(rawBody)
@@ -747,16 +761,9 @@ export async function handleChatCompletions(
   const bareAlias = rawModel.includes('/')
     ? undefined
     : aggregateAliasForBareModel(rawModel)
-  if (bareAlias !== undefined) {
-    return await handleAggregateChat({
-      model: bareAlias,
-      wantsStream: (rawBody as Record<string, unknown>).stream === true,
-      rawBody, request, env, realm, ctx, sessionKey, subkey,
-    })
-  }
-  if (rawModel === AGGREGATE_PROVIDER_ID || rawModel.startsWith(AGG_PREFIX)) {
-    return await handleAggregateChat({
-      model: rawModel.slice(AGG_PREFIX.length),
+  if (bareAlias !== undefined || rawModel === AGGREGATE_PROVIDER_ID || rawModel.startsWith(AGG_PREFIX)) {
+    const aggregateResult = await handleAggregateChat({
+      model: bareAlias ?? rawModel.slice(AGG_PREFIX.length),
       // ⚠️ 就地算 `wantsStream`（不用外层那个 `const`）——
       // 本分支在它**之前**执行（必须早于 `splitModelName`），
       // 引用未初始化的 `const` 会抛 TDZ 错误。判据与外层**逐字一致**：
@@ -764,6 +771,9 @@ export async function handleChatCompletions(
       wantsStream: (rawBody as Record<string, unknown>).stream === true,
       rawBody, request, env, realm, ctx, sessionKey, subkey,
     })
+    // 聚合全部候选失败：退 token 预留（请求数保留，与旧口径一致）
+    if (aggregateResult.response.status >= 400 && subkey !== undefined) releaseQuota(env, subkey, ctx)
+    return aggregateResult
   }
 
   // ⚠️ 多供应商路由：`provider/model` 前缀决定去哪家。
@@ -805,6 +815,7 @@ export async function handleChatCompletions(
   // 后者只在面板生效，API 照样能调。
   const closedByUser = await isProviderClosedByUser(env, providerId)
   if (closedByUser) {
+    if (subkey !== undefined) releaseQuota(env, subkey, ctx)
     return {
       response: jsonError(
         403,
@@ -823,6 +834,7 @@ export async function handleChatCompletions(
     { provider: providerId, realId: model, realName: model, price: Number.POSITIVE_INFINITY, supportsImage: false },
   ])
   if (enabled.length === 0) {
+    if (subkey !== undefined) releaseQuota(env, subkey, ctx)
     return {
       response: jsonError(
         403,
@@ -846,7 +858,9 @@ export async function handleChatCompletions(
   //
   // ⇒ 判据改为「buddy / workbuddy 两个变体」，与默认供应商彻底解耦。
   if (providerId !== 'buddy' && providerId !== 'workbuddy') {
-    return await handleProviderChat({ providerId, model, wantsStream, rawBody, request, env, realm, ctx, tried: [], sessionKey, subkey })
+    const providerResult = await handleProviderChat({ providerId, model, wantsStream, rawBody, request, env, realm, ctx, tried: [], sessionKey, subkey })
+    if (providerResult.response.status >= 400 && subkey !== undefined) releaseQuota(env, subkey, ctx)
+    return providerResult
   }
 
   // ⚠️ **必须把请求体里的 model 改写成去前缀的裸名**（实测踩到的真实缺陷，
@@ -870,6 +884,7 @@ export async function handleChatCompletions(
   try {
     prepared = sanitizeChatBody(prepareChatBody(upstreamBody).body)
   } catch (error) {
+    if (subkey !== undefined) releaseQuota(env, subkey, ctx)
     return {
       response: jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error'),
     }
@@ -1131,7 +1146,7 @@ export async function handleChatCompletions(
 
           // 子密钥：把真实 token 补录进它的用量（请求数已在放行时占过名额）
           if (subkey !== undefined) {
-            const t = settleUsage(env, subkey.record, record.input, record.output, model, subkey.ip)
+            const t = settleUsage(env, subkey, record.input, record.output, model)
             if (ctx !== undefined) ctx.waitUntil(t)
             else void t
           }
@@ -1157,7 +1172,8 @@ export async function handleChatCompletions(
     }
   }
 
-  // 所有轮转都失败
+  // 所有轮转都失败：退 token 预留（请求数保留，与旧口径一致）
+  if (subkey !== undefined) releaseQuota(env, subkey, ctx)
   //
   // ⚠️ **失败也要记用量**（见 `recordFailedRequest` 的说明）：
   // 否则面板的「失败数 / 失败率」恒为 0，用户看到的是「零失败」而请求一直在失败。
@@ -1924,7 +1940,7 @@ async function handleProviderChat(input: {
 
           // 子密钥：同 chat 路径，补录真实 token
           if (subkey !== undefined) {
-            const st = settleUsage(env, subkey.record, record.input, record.output, `${providerId}/${model}`, subkey.ip)
+            const st = settleUsage(env, subkey, record.input, record.output, `${providerId}/${model}`)
             if (ctx !== undefined) ctx.waitUntil(st)
             else void st
           }

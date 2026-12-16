@@ -48,6 +48,8 @@ function trapEnv(): { env: Env, touched: () => string[] } {
         // 账号池桩：让「授权通过」的用例能继续往下走，走到「没有可用账号」为止
         if (prop === 'listAccounts') return []
         if (prop === 'wafGateActive') return false
+        // PR3 配额预留：授权用例应能继续走到选号（无账号为止）
+        if (prop === 'reserveApiKeyQuota') return { ok: true, reservationId: 'test-reservation' }
         return undefined
       }
     },

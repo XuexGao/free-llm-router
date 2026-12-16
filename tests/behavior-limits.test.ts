@@ -163,8 +163,29 @@ test('🔴 行为：工具限速**直接调用生产实现** takeToolQuotaRow（
   for (let i = 0; i < 3; i += 1) {
     takeToolQuotaRow(sql, NOW + WINDOW + 2, LIMIT, WINDOW)
   }
-  const row = sql.exec<{ count: number }>('SELECT count FROM tool_quota WHERE id = 1')[0]
-  assert.ok((row?.count ?? 0) <= LIMIT + 1, `拒绝不应累加计数，实际 count=${row?.count}`)
+  const row = sql.exec<{ n: number }>(
+    'SELECT COUNT(*) AS n FROM tool_quota_events WHERE bucket = ? AND ts > ?',
+    'all', NOW + 2,
+  )[0]
+  assert.ok((row?.n ?? 0) <= LIMIT + 1, `拒绝不应累加计数，实际事件数=${row?.n}`)
+})
+
+test('🔴 行为：滑动窗口挡住固定窗口的边界双倍突发（PR3）', () => {
+  const sql = freshDb()
+  const NOW = 1_800_000_000_000
+  const LIMIT = 5
+  const WINDOW = 120_000
+  // 窗口末尾打满
+  for (let i = 0; i < LIMIT; i += 1) {
+    assert.equal(takeToolQuotaRow(sql, NOW + WINDOW - LIMIT + i, LIMIT, WINDOW).allowed, true)
+  }
+  // 刚跨过原固定窗口边界：固定窗口会整表重置再放 5 次，滑动窗口必须仍拒绝
+  assert.equal(takeToolQuotaRow(sql, NOW + WINDOW + 1, LIMIT, WINDOW).allowed, false,
+    '🔴 边界双倍突发必须被挡住')
+  // 最旧事件过期后逐个放行（不是整表重置）
+  assert.equal(takeToolQuotaRow(sql, NOW + 2 * WINDOW - LIMIT, LIMIT, WINDOW).allowed, true)
+  assert.equal(takeToolQuotaRow(sql, NOW + 2 * WINDOW - LIMIT, LIMIT, WINDOW).allowed, false,
+    '只过期 1 个事件时只放行 1 次')
 })
 
 test('🔴 行为：不同分区（不同 DO）的配额互相隔离', () => {

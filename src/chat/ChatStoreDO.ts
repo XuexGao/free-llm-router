@@ -35,7 +35,11 @@ import {
   appendMessage as sqlAppendMessage,
   countLiveConversations,
   purgeSoftDeleted,
+  acquireToolLease,
+  releaseToolLease,
   takeToolQuotaRow,
+  takeToolQuotas,
+  type ToolQuotaBucket,
   totalMessageBytes,
   insertConversation,
   listConversations as sqlListConversations,
@@ -211,6 +215,24 @@ export class ChatStoreDO extends DurableObject<Env> {
     windowMs: number,
   ): Promise<{ allowed: true } | { allowed: false, retryAfterMs: number }> {
     return takeToolQuotaRow(this.sql, now, limit, windowMs)
+  }
+
+  /** 多桶滑动窗口限速（总量桶 + 高成本桶原子一起扣）。 */
+  async takeToolQuotas(
+    now: number,
+    buckets: ToolQuotaBucket[],
+  ): Promise<{ allowed: true } | { allowed: false, retryAfterMs: number }> {
+    return takeToolQuotas(this.sql, now, buckets)
+  }
+
+  /** 高成本工具并发租约（限速挡不住同一瞬间的并发洪泛）。 */
+  async acquireToolLease(bucket: string, limit: number, ttlMs: number): Promise<string | undefined> {
+    return acquireToolLease(this.sql, bucket, limit, Date.now(), ttlMs)
+  }
+
+  /** 释放工具并发租约。 */
+  async releaseToolLease(id: string): Promise<void> {
+    releaseToolLease(this.sql, id)
   }
 
   // ─────────────────────────── 会话 ───────────────────────────

@@ -42,6 +42,7 @@ import { handleChatApi } from '../src/chat/api.ts'
 import { chatPartitionName, isChatPartitionName } from '../src/chat/tenant.ts'
 import { nodeSqlAdapter } from '../src/chat/sql-adapter.ts'
 import {
+  acquireToolLease,
   appendMessage,
   countLiveConversations,
   insertConversation,
@@ -49,7 +50,9 @@ import {
   listMessages,
   migrateChat,
   readConversation,
+  releaseToolLease,
   softDeleteConversation,
+  takeToolQuotas,
   truncateFromMessage,
   updateConversation,
 } from '../src/chat/sql.ts'
@@ -173,6 +176,14 @@ function makeStoreStub() {
         }
         return truncateFromMessage(sql, conversationId, messageId, now)
       },
+      // 工具限速/租约同样路由到真实 SQL 实现（PR3 滑动窗口）
+      async takeToolQuotas(now: number, buckets: Parameters<typeof takeToolQuotas>[2]) {
+        return takeToolQuotas(sql, now, buckets)
+      },
+      async acquireToolLease(bucket: string, limit: number, ttlMs: number) {
+        return acquireToolLease(sql, bucket, limit, Date.now(), ttlMs)
+      },
+      async releaseToolLease(id: string) { releaseToolLease(sql, id) },
     },
   }
 }
@@ -220,6 +231,11 @@ function makeEnv(options: { apiKey?: string; credentialKey?: string; subkeys?: R
           rejected: 0, lastAt: 0, lastIp: '', lastModel: '',
         }),
         recordApiKeyUse: async () => undefined,
+        // PR3：鉴权失败限速 + http_get 配额预留（本文件用例不限额，直接放行）
+        checkAuthFailureRate: async () => ({ limited: false, count: 0, retryAfterMs: 0 }),
+        recordAuthFailure: async () => undefined,
+        clearAuthFailures: async () => undefined,
+        reserveApiKeyQuota: async () => ({ ok: true, reservationId: 'test-reservation' }),
       }),
     },
     CHAT_STORE: {

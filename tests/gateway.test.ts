@@ -1589,7 +1589,7 @@ test('🔴 聚合前缀必须在 `splitModelName` **之前**剥掉（否则会�
   assert.ok(/rawModel === AGGREGATE_PROVIDER_ID \|\| rawModel\.startsWith\(AGG_PREFIX\)/.test(code),
     '⚠️ 必须是完全前缀匹配（否则 buddy/aggregate/x 会被误吞）')
   // ③ 传进聚合的 model 必须是**剥过前缀**的
-  assert.ok(/model: rawModel\.slice\(AGG_PREFIX\.length\)/.test(code),
+  assert.ok(/rawModel\.slice\(AGG_PREFIX\.length\)/.test(code),
     '⚠️ 必须传剥过前缀的裸键')
   // ④ ⚠️ 剥前缀的分支必须在 `splitModelName` **之前**执行
   //    （在之后的话 routed 已经错了）

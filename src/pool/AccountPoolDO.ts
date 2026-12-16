@@ -53,6 +53,20 @@ import {
   writeCredential,
   writeSession,
   deleteCredential,
+  adjustApiKeyTokensRow,
+  checkAuthFailureRate,
+  clearAuthFailures,
+  deleteApiKeyUsageRows,
+  listApiKeyUsageRows,
+  readApiKeyUsageRow,
+  recordApiKeyRejected,
+  recordAuthFailure,
+  releaseApiKeyReservation,
+  reserveApiKeyQuota,
+  seedApiKeyUsageRow,
+  settleApiKeyReservation,
+  type AuthFailureVerdict,
+  type ReserveQuotaResult,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
 import {
@@ -67,11 +81,9 @@ import {
   type ApiKeyUsage,
   defaultApiKeyLimits,
   emptyApiKeyUsage,
-  isWindowExpired,
   newApiKeyId,
   normalizeApiKeyLimits,
   normalizeApiKeyRecord,
-  resetUsageWindow,
 } from '../store/apikeys.js'
 import { cstDay } from '../upstream/travel.js'
 import {
@@ -122,6 +134,7 @@ function normalizeApiKeyUsage(raw: unknown): ApiKeyUsage | undefined {
     requests: num(o.requests),
     inputTokens: num(o.inputTokens),
     outputTokens: num(o.outputTokens),
+    reservedTokens: num(o.reservedTokens),
     rejected: num(o.rejected),
     lastAt: num(o.lastAt),
     lastIp: typeof o.lastIp === 'string' ? o.lastIp : '',
@@ -1364,19 +1377,25 @@ export class AccountPoolDO extends DurableObject<Env> {
     return next
   }
 
-  /** 删除一把子密钥（连带清掉它的用量计数）。 */
+  /** 删除一把子密钥（连带清掉它的用量计数与未结算预留）。 */
   async removeApiKey(id: string): Promise<boolean> {
     const records = await this.listApiKeys()
     const next = records.filter((r) => r.id !== id)
     if (next.length === records.length) return false
     await this.saveApiKeys(next)
-    const usages = await this.loadApiKeyUsages()
+    deleteApiKeyUsageRows(this.ctx.storage.sql, id)
+    const usages = await this.loadLegacyApiKeyUsages()
     if (usages[id] !== undefined) { delete usages[id]; await this.ctx.storage.put(API_KEY_USAGE_KEY, usages) }
     return true
   }
 
-  /** 读全部用量计数（按 id 索引）。 */
-  private async loadApiKeyUsages(): Promise<Record<string, ApiKeyUsage>> {
+  /**
+   * 读存量 KV 用量（PR3 之前的整表形态）。
+   *
+   * ⚠️ 只用于**一次性迁移**：SQL 行一旦建立就以 SQL 为准，
+   * KV 里的旧值永不再读（否则会把已更新的计数打回去）。
+   */
+  private async loadLegacyApiKeyUsages(): Promise<Record<string, ApiKeyUsage>> {
     const raw = await this.ctx.storage.get<Record<string, unknown>>(API_KEY_USAGE_KEY)
     const out: Record<string, ApiKeyUsage> = {}
     if (raw === null || typeof raw !== 'object') return out
@@ -1387,27 +1406,104 @@ export class AccountPoolDO extends DurableObject<Env> {
     return out
   }
 
-  /** 读一把子密钥的用量计数（不存在时返回空）。 */
-  async getApiKeyUsage(id: string): Promise<ApiKeyUsage> {
-    const usages = await this.loadApiKeyUsages()
-    return usages[id] ?? emptyApiKeyUsage()
+  /**
+   * 确保某把钥匙的用量已从存量 KV 种入 SQL（无 SQL 行时才读 KV）。
+   *
+   * ⚠️ 种入用 INSERT OR IGNORE：并发首访时只有一份生效，
+   * 旧计数不会被清零、也不会被重复计算。
+   */
+  private async ensureApiKeyUsageSeeded(id: string): Promise<void> {
+    if (readApiKeyUsageRow(this.ctx.storage.sql, id) !== undefined) return
+    const legacy = (await this.loadLegacyApiKeyUsages())[id]
+    if (legacy !== undefined) seedApiKeyUsageRow(this.ctx.storage.sql, id, legacy)
   }
 
-  /** 读全部用量（面板一次拉完，避免 N 次往返）。 */
+  /** 读一把子密钥的用量计数（不存在时返回空）。 */
+  async getApiKeyUsage(id: string): Promise<ApiKeyUsage> {
+    const row = readApiKeyUsageRow(this.ctx.storage.sql, id)
+    if (row !== undefined) return row
+    return (await this.loadLegacyApiKeyUsages())[id] ?? emptyApiKeyUsage()
+  }
+
+  /** 读全部用量（面板一次拉完，避免 N 次往返）。SQL 行优先于存量 KV。 */
   async listApiKeyUsages(): Promise<Record<string, ApiKeyUsage>> {
-    return await this.loadApiKeyUsages()
+    const legacy = await this.loadLegacyApiKeyUsages()
+    return { ...legacy, ...listApiKeyUsageRows(this.ctx.storage.sql) }
   }
 
   /**
-   * 记一次子密钥用量（**在 `/v1/*` 的关键路径上**）。
+   * 原子预留一次请求配额（PR3：请求数 + token 估算占用）。
    *
-   * ## ⚠️ 为什么把「重置窗口 + 计数」放在**同一个方法**里
+   * 判定与占用在 db 层的同步段完成（见 `reserveApiKeyQuota`），
+   * 这里只负责：读权威 limits（防鉴权后被停用/改限额）、种入存量计数、
+   * 节流更新 `lastUsedAt`。钥匙不存在/已停用时拒绝预留。
+   */
+  async reserveApiKeyQuota(input: {
+    id: string
+    ip: string
+    model: string
+    estimatedTokens: number
+  }): Promise<ReserveQuotaResult | { ok: false; reason: 'missing' | 'disabled'; message: string }> {
+    const records = await this.listApiKeys()
+    const rec = records.find((r) => r.id === input.id)
+    if (rec === undefined) return { ok: false, reason: 'missing', message: 'API Key 不存在' }
+    if (!rec.enabled) return { ok: false, reason: 'disabled', message: '这把 API Key 已被停用' }
+    await this.ensureApiKeyUsageSeeded(input.id)
+    const now = Date.now()
+    const result = reserveApiKeyQuota(this.ctx.storage.sql, {
+      id: input.id,
+      limits: rec.limits,
+      ip: input.ip,
+      model: input.model,
+      estimatedTokens: input.estimatedTokens,
+      reservationId: crypto.randomUUID(),
+      now,
+      // 预留存活上限：长流式回答也够用；超时未结算由下次预留时回收
+      ttlMs: 30 * 60 * 1000,
+    })
+    // lastUsedAt 节流更新（面板展示用，不值得每请求重写整个记录表）
+    if (result.ok && now - rec.lastUsedAt > 60_000) {
+      const idx = records.findIndex((r) => r.id === input.id)
+      if (idx >= 0) {
+        records[idx] = { ...records[idx]!, lastUsedAt: now }
+        await this.saveApiKeys(records).catch(() => {})
+      }
+    }
+    return result
+  }
+
+  /** 结算一次预留（退预留、加实际 token；幂等，绝不双记）。 */
+  async settleApiKeyReservation(input: {
+    reservationId: string
+    input: number
+    output: number
+    ip: string
+    model: string
+  }): Promise<boolean> {
+    return settleApiKeyReservation(this.ctx.storage.sql, { ...input, now: Date.now() })
+  }
+
+  /** 释放一次预留（失败/取消时退 token 占用；幂等）。 */
+  async releaseApiKeyReservation(reservationId: string): Promise<boolean> {
+    return releaseApiKeyReservation(this.ctx.storage.sql, { reservationId, now: Date.now() })
+  }
+
+  /** 记一次被拒（rejected+1；不消耗请求/token 配额）。 */
+  async recordApiKeyRejected(input: { id: string; ip: string; model: string }): Promise<void> {
+    const records = await this.listApiKeys()
+    const rec = records.find((r) => r.id === input.id)
+    if (rec === undefined) return
+    await this.ensureApiKeyUsageSeeded(input.id)
+    recordApiKeyRejected(this.ctx.storage.sql, {
+      id: input.id, limits: rec.limits, ip: input.ip, model: input.model, now: Date.now(),
+    })
+  }
+
+  /**
+   * 记一次子密钥用量（兼容旧调用方；新路径走预留/结算）。
    *
-   * 分成「先读、判断、再写」三步会有一个真实的竞态：同一把 Key 的两个
-   * 并发请求都读到旧计数、都判定「没超」，然后都放行 —— 配额被突破。
-   * DO 的串行保证让这个方法内部成为原子操作，把窗口重置与累加收口在一处，
-   * 就只剩「鉴权时的读」与「记账时的写」之间那一小段
-   *（那一段的偏差最多多放行并发中的几个请求，可接受且无法完全避免）。
+   * rejected 只记拒绝数；正常用量走「预留（不限额口径）+ 立即结算」，
+   * 保证与新路径同一套 SQL 计数，不再整表读-改-写。
    */
   async recordApiKeyUse(input: {
     id: string
@@ -1417,47 +1513,39 @@ export class AccountPoolDO extends DurableObject<Env> {
     output: number
     rejected?: boolean
   }): Promise<void> {
+    if (input.rejected === true) {
+      await this.recordApiKeyRejected({ id: input.id, ip: input.ip, model: input.model })
+      return
+    }
     const records = await this.listApiKeys()
     const rec = records.find((r) => r.id === input.id)
     if (rec === undefined) return
-
-    const usages = await this.loadApiKeyUsages()
+    await this.ensureApiKeyUsageSeeded(input.id)
     const now = Date.now()
-    let usage = usages[input.id] ?? emptyApiKeyUsage()
-    // ⚠️ 窗口过期时**先在本地重置再累加**，且必须把新起点写回去 ——
-    // 只清零不写起点会让下一次判定又认为「窗口没过期」而永久失效。
-    if (isWindowExpired(usage, rec.limits, now)) usage = resetUsageWindow(usage, now)
-    if (usage.windowStart === 0) usage = { ...usage, windowStart: now }
-
-    if (input.rejected === true) {
-      usage.rejected += 1
-    } else {
-      usage.requests += 1
-      usage.inputTokens += input.input
-      usage.outputTokens += input.output
-    }
-    usage.lastAt = now
-    usage.lastIp = input.ip
-    usage.lastModel = input.model
-    usages[input.id] = usage
-
-    await this.ctx.storage.put(API_KEY_USAGE_KEY, usages)
-    // 记录上的 `lastUsedAt` 也要更新（面板列表直接展示它，不必再读用量表）
-    const idx = records.findIndex((r) => r.id === input.id)
-    if (idx >= 0) {
-      records[idx] = { ...records[idx]!, lastUsedAt: now }
-      await this.saveApiKeys(records)
+    const reserved = reserveApiKeyQuota(this.ctx.storage.sql, {
+      id: input.id,
+      // 兼容路径的语义是「已经放行、如实记账」，不再二次判定上限
+      limits: { ...rec.limits, maxRequests: 0, maxTokens: 0 },
+      ip: input.ip,
+      model: input.model,
+      estimatedTokens: input.input + input.output,
+      reservationId: crypto.randomUUID(),
+      now,
+      ttlMs: 30 * 60 * 1000,
+    })
+    if (reserved.ok) {
+      settleApiKeyReservation(this.ctx.storage.sql, {
+        reservationId: reserved.reservationId,
+        input: input.input,
+        output: input.output,
+        ip: input.ip,
+        model: input.model,
+        now,
+      })
     }
   }
 
-  /**
-   * 只补录 token（**不动请求数**）。
-   *
-   * ⚠️ 与 `recordApiKeyUse` 分开是必要的：请求结束补 token 时若复用
-   * `recordApiKeyUse`，`requests` 会被**再加一次**（放行时已加过），
-   * 于是「请求数」直接翻倍 —— 面板上会看到「用了 100 次」而实际只有 50 次。
-   * 配额判定也会因此提前触发。
-   */
+  /** 只补录 token（不动请求数；无预留时的兜底路径）。 */
   async adjustApiKeyTokens(input: {
     id: string
     ip: string
@@ -1468,18 +1556,28 @@ export class AccountPoolDO extends DurableObject<Env> {
     const records = await this.listApiKeys()
     const rec = records.find((r) => r.id === input.id)
     if (rec === undefined) return
-    const usages = await this.loadApiKeyUsages()
-    let usage = usages[input.id] ?? emptyApiKeyUsage()
-    const now = Date.now()
-    if (isWindowExpired(usage, rec.limits, now)) usage = resetUsageWindow(usage, now)
-    if (usage.windowStart === 0) usage = { ...usage, windowStart: now }
-    usage.inputTokens += input.input
-    usage.outputTokens += input.output
-    usage.lastAt = now
-    if (input.ip !== '') usage.lastIp = input.ip
-    if (input.model !== '') usage.lastModel = input.model
-    usages[input.id] = usage
-    await this.ctx.storage.put(API_KEY_USAGE_KEY, usages)
+    await this.ensureApiKeyUsageSeeded(input.id)
+    adjustApiKeyTokensRow(this.ctx.storage.sql, {
+      id: input.id, limits: rec.limits, ip: input.ip, model: input.model,
+      input: input.input, output: input.output, now: Date.now(),
+    })
+  }
+
+  // ─────────────────────── 鉴权失败限速（PR3） ───────────────────────
+
+  /** 查某 IP 是否已被鉴权失败限速。 */
+  async checkAuthFailureRate(ip: string, windowMs: number, limit: number): Promise<AuthFailureVerdict> {
+    return checkAuthFailureRate(this.ctx.storage.sql, ip, Date.now(), windowMs, limit)
+  }
+
+  /** 记录一次鉴权失败（滑动窗口）并返回判定。 */
+  async recordAuthFailure(ip: string, windowMs: number, limit: number): Promise<AuthFailureVerdict> {
+    return recordAuthFailure(this.ctx.storage.sql, ip, Date.now(), windowMs, limit)
+  }
+
+  /** 鉴权成功后清掉该 IP 的失败计数。 */
+  async clearAuthFailures(ip: string): Promise<void> {
+    clearAuthFailures(this.ctx.storage.sql, ip)
   }
 
   /**
@@ -1505,13 +1603,14 @@ export class AccountPoolDO extends DurableObject<Env> {
    * ⚠️ 返回值语义是「密钥存在与否」，**不是**「用量条目存在与否」：
    * 一把从未用过的密钥没有用量条目，但重置它**完全合理**（用户就想把它
    * 归零），返回 404 会让面板报「找不到 API Key」—— 而它明明就在列表里。
+   * 未结算预留一并清掉，否则重置后旧预留结算会把 token 加回来。
    */
   async resetApiKeyUsage(id: string): Promise<boolean> {
     const records = await this.listApiKeys()
     if (!records.some((r) => r.id === id)) return false
-    const usages = await this.loadApiKeyUsages()
-    usages[id] = emptyApiKeyUsage()
-    await this.ctx.storage.put(API_KEY_USAGE_KEY, usages)
+    deleteApiKeyUsageRows(this.ctx.storage.sql, id)
+    const usages = await this.loadLegacyApiKeyUsages()
+    if (usages[id] !== undefined) { delete usages[id]; await this.ctx.storage.put(API_KEY_USAGE_KEY, usages) }
     return true
   }
 }

@@ -545,7 +545,7 @@ test('⚠️ trae 的回调路由必须**在鉴权检查之前**（浏览器带�
   const src = readFileSync('src/index.ts', 'utf8')
   const routeIndex = src.indexOf('path === TRAE_LOGIN_CALLBACK_PATH')
   assert.ok(routeIndex > 0, 'index.ts 必须有 trae 回调路由')
-  const authIndex = src.indexOf('if (!(await authorized(request, env)))')
+  const authIndex = src.indexOf('const authz = await authorized(request, env)')
   assert.ok(authIndex > 0, 'index.ts 必须有鉴权检查')
   assert.ok(routeIndex < authIndex, '回调路由必须排在鉴权检查之前，否则浏览器永远收不到结果页')
 })

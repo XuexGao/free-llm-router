@@ -530,6 +530,7 @@ export function truncateFromMessage(sql: SqlLike, conversationId: string, messag
  *   没有 `await` ⇒ 读改写在事件循环层面**不可能被打断**，天然原子。
  */
 export function ensureToolQuotaTable(sql: SqlLike): void {
+  // 旧固定窗口表保留建表（存量库兼容），新判定走事件表滑动窗口
   sql.exec(
     `CREATE TABLE IF NOT EXISTS tool_quota (
        id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -537,12 +538,81 @@ export function ensureToolQuotaTable(sql: SqlLike): void {
        count INTEGER NOT NULL
      )`,
   )
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS tool_quota_events (
+       bucket TEXT NOT NULL,
+       ts INTEGER NOT NULL,
+       cost INTEGER NOT NULL DEFAULT 1
+     )`,
+  )
+  sql.exec('CREATE INDEX IF NOT EXISTS idx_tool_quota_events ON tool_quota_events(bucket, ts)')
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS tool_leases (
+       id TEXT PRIMARY KEY,
+       bucket TEXT NOT NULL,
+       expires_at INTEGER NOT NULL
+     )`,
+  )
+  sql.exec('CREATE INDEX IF NOT EXISTS idx_tool_leases ON tool_leases(bucket, expires_at)')
+}
+
+/** 一个限速桶的扣减请求（cost 为本次占用单位数）。 */
+export interface ToolQuotaBucket {
+  bucket: string
+  limit: number
+  windowMs: number
+  cost: number
 }
 
 /**
- * 取一次工具调用配额。**同步**读改写，无 await。
+ * 滑动窗口取配额（多桶原子：全部够才一起扣，任一不够一个都不扣）。
  *
- * @returns `{ allowed: true }` 或 `{ allowed: false, retryAfterMs }`
+ * ## 🔴 为什么从固定窗口改滑动窗口（PR3）
+ *
+ * 固定窗口在窗口边界可双倍突发：59 秒打满 40 次、61 秒再打 40 次，
+ * 2 秒内 80 次全部放行。事件表逐条过期，任意时刻窗口内总量恒 ≤ limit。
+ * cost 让高成本工具（python/http_get/正则）按权重扣减。
+ * 整段同步 SQL、无 await ⇒ 原子（理由见上方文件头说明）。
+ */
+export function takeToolQuotas(
+  sql: SqlLike,
+  now: number,
+  buckets: readonly ToolQuotaBucket[],
+): { allowed: true } | { allowed: false, retryAfterMs: number } {
+  const active = buckets.filter((b) => b.limit > 0 && b.cost > 0)
+  if (active.length === 0) return { allowed: true }
+  // 先清理各桶过期事件，再逐桶判定（判定与扣减同段完成）
+  let retryAfterMs = 0
+  for (const b of active) {
+    sql.exec('DELETE FROM tool_quota_events WHERE bucket = ? AND ts <= ?', b.bucket, now - b.windowMs)
+    const rows = sql.exec<{ ts: number; cost: number }>(
+      'SELECT ts, cost FROM tool_quota_events WHERE bucket = ? ORDER BY ts ASC',
+      b.bucket,
+    )
+    const used = rows.reduce((sum, r) => sum + r.cost, 0)
+    if (used + b.cost > b.limit) {
+      // 等到足够多的旧事件过期：从最旧开始累计释放量
+      let freed = 0
+      let wait = b.windowMs
+      for (const r of rows) {
+        freed += r.cost
+        if (used - freed + b.cost <= b.limit) {
+          wait = Math.max(0, r.ts + b.windowMs - now)
+          break
+        }
+      }
+      retryAfterMs = Math.max(retryAfterMs, wait)
+    }
+  }
+  if (retryAfterMs > 0) return { allowed: false, retryAfterMs }
+  for (const b of active) {
+    sql.exec('INSERT INTO tool_quota_events (bucket, ts, cost) VALUES (?, ?, ?)', b.bucket, now, b.cost)
+  }
+  return { allowed: true }
+}
+
+/**
+ * 取一次工具调用配额（单桶兼容入口）。**同步**读改写，无 await。
  */
 export function takeToolQuotaRow(
   sql: SqlLike,
@@ -550,23 +620,35 @@ export function takeToolQuotaRow(
   limit: number,
   windowMs: number,
 ): { allowed: true } | { allowed: false, retryAfterMs: number } {
-  if (limit <= 0) return { allowed: true }
-  type Row = { window_start: number, count: number }
-  const row = sql.exec<Row>('SELECT window_start, count FROM tool_quota WHERE id = 1')[0]
-  if (row === undefined || now - row.window_start >= windowMs) {
-    sql.exec(
-      `INSERT INTO tool_quota (id, window_start, count) VALUES (1, ?, 1)
-       ON CONFLICT(id) DO UPDATE SET window_start = excluded.window_start, count = 1`,
-      now,
-    )
-    return { allowed: true }
-  }
-  if (row.count >= limit) {
-    return { allowed: false, retryAfterMs: Math.max(0, windowMs - (now - row.window_start)) }
-  }
-  sql.exec('UPDATE tool_quota SET count = count + 1 WHERE id = 1')
-  return { allowed: true }
+  return takeToolQuotas(sql, now, [{ bucket: 'all', limit, windowMs, cost: 1 }])
 }
+
+/**
+ * 工具并发租约：同一租户同时最多 N 个高成本工具在跑。
+ *
+ * 限速挡不住并发（40 次可以同一瞬间全打进来），租约挡并发；
+ * 带过期，持有者崩溃/被回收后自动释放，不会永久锁死。
+ */
+export function acquireToolLease(
+  sql: SqlLike,
+  bucket: string,
+  limit: number,
+  now: number,
+  ttlMs: number,
+): string | undefined {
+  sql.exec('DELETE FROM tool_leases WHERE bucket = ? AND expires_at <= ?', bucket, now)
+  const rows = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM tool_leases WHERE bucket = ?', bucket)
+  if ((rows[0]?.n ?? 0) >= limit) return undefined
+  const id = crypto.randomUUID()
+  sql.exec('INSERT INTO tool_leases (id, bucket, expires_at) VALUES (?, ?, ?)', id, bucket, now + ttlMs)
+  return id
+}
+
+/** 释放工具并发租约（只删自己那把）。 */
+export function releaseToolLease(sql: SqlLike, id: string): void {
+  sql.exec('DELETE FROM tool_leases WHERE id = ?', id)
+}
+
 export function countLiveConversations(sql: SqlLike): number {
   const row = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM conversations WHERE deleted_at = 0')[0]
   return row?.n ?? 0

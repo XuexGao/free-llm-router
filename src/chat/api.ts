@@ -22,13 +22,13 @@
  */
 
 import type { Env } from '../env.js'
-import { authenticate, clientIpOf } from '../gateway/authz.js'
+import { authenticate, clientIpOf, reserveQuota, type SubkeyContext } from '../gateway/authz.js'
 import { jsonError, readBodyCapped } from '../gateway/http.js'
 import { hashApiKey } from '../store/apikeys.js'
 import type { ChatStoreDO } from './ChatStoreDO.js'
 import { chatPartitionName, isChatPartitionName } from './tenant.js'
 import { MAX_CONVERSATIONS } from './types.js'
-import { runTool, toolCatalog, toolDefinitions } from './tools.js'
+import { runTool, toolBudget, toolCatalog, toolDefinitions } from './tools.js'
 
 /**
  * 工具调用的速率限制：**每租户**每 2 分钟最多 40 次。
@@ -41,6 +41,12 @@ import { runTool, toolCatalog, toolDefinitions } from './tools.js'
  */
 const TOOL_RATE_LIMIT = 40
 const TOOL_RATE_WINDOW_MS = 2 * 60 * 1000
+/**
+ * 高成本工具桶（PR3）：python 扣 3、http_get/正则扣 2，
+ * 每 2 分钟 18 单位（约 python 6 次或 http_get 9 次）。
+ * 总量桶仍是全部工具 40 次/2 分钟，两桶原子一起扣。
+ */
+const TOOL_HIGH_COST_LIMIT = 18
 import {
   MAX_CHAT_BODY_BYTES,
   deriveTitle,
@@ -190,7 +196,10 @@ async function readBody(request: Request): Promise<{ ok: true; value: Record<str
 async function resolveStore(
   request: Request,
   env: Env,
-): Promise<{ stub: DurableObjectStub<ChatStoreDO> } | { response: Response }> {
+): Promise<
+  | { stub: DurableObjectStub<ChatStoreDO>; subkey?: SubkeyContext }
+  | { response: Response }
+> {
   // ① 鉴权。⚠️ `model` 传空串：聊天记录接口与模型白名单无关 ——
   //    传一个模型名会让「某把密钥限制了模型」意外影响它**能不能读自己的历史**。
   const auth = await authenticate(request, env, '')
@@ -199,6 +208,12 @@ async function resolveStore(
   }
   if (auth.kind === 'subkey-denied') {
     return { response: fail(auth.status, auth.reason, 'permission_error') }
+  }
+  if (auth.kind === 'rate-limited') {
+    const seconds = Math.max(1, Math.ceil(auth.retryAfterMs / 1000))
+    const response = fail(429, `鉴权失败次数过多，请 ${seconds} 秒后再试`, 'rate_limit_exceeded')
+    response.headers.set('retry-after', String(seconds))
+    return { response }
   }
 
   // ② 服务端密钥必须存在。⚠️ 没有它就派生不出分区名 ——
@@ -259,7 +274,12 @@ async function resolveStore(
       ),
     }
   }
-  return { stub: env.CHAT_STORE.get(env.CHAT_STORE.idFromName(partition)) }
+  return {
+    stub: env.CHAT_STORE.get(env.CHAT_STORE.idFromName(partition)),
+    ...(auth.kind === 'subkey'
+      ? { subkey: { record: auth.record, ip: clientIpOf(request) } }
+      : {}),
+  }
 }
 
 /**
@@ -367,13 +387,19 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
        * ⇒ 在 DO 侧做**按租户**的滑动窗口（每租户一份，互不影响）。
        * ⚠️ 必须在 `runTool` **之前**判定：超限的那一次不能产生出站流量。
        */
-      const quota = await resolved.stub.takeToolQuota(Date.now(), TOOL_RATE_LIMIT, TOOL_RATE_WINDOW_MS)
+      const budget = toolBudget(name, rawArguments)
+      const quota = await resolved.stub.takeToolQuotas(Date.now(), [
+        { bucket: 'all', limit: TOOL_RATE_LIMIT, windowMs: TOOL_RATE_WINDOW_MS, cost: 1 },
+        ...(budget === undefined
+          ? []
+          : [{ bucket: 'high', limit: TOOL_HIGH_COST_LIMIT, windowMs: TOOL_RATE_WINDOW_MS, cost: budget.cost }]),
+      ])
       if (!quota.allowed) {
-        const seconds = Math.ceil(quota.retryAfterMs / 1000)
+        const seconds = Math.max(1, Math.ceil(quota.retryAfterMs / 1000))
         const response = fail(
           429,
-          `工具调用过于频繁（每 ${Math.round(TOOL_RATE_WINDOW_MS / 60000)} 分钟最多 ${TOOL_RATE_LIMIT} 次），`
-            + `请 ${seconds} 秒后再试`,
+          `工具调用过于频繁（每 ${Math.round(TOOL_RATE_WINDOW_MS / 60000)} 分钟最多 ${TOOL_RATE_LIMIT} 次，`
+            + `高成本工具另有更严上限），请 ${seconds} 秒后再试`,
           'rate_limit_exceeded',
         )
         // ⚠️ 带上 `Retry-After`，让客户端知道该等多久（而不是盲目重试）
@@ -381,13 +407,45 @@ export async function handleChatApi(request: Request, env: Env, path: string): P
         return response
       }
 
-      const outcome = await runTool(name, rawArguments, { model, allowNetwork: true })
-      return json({
-        ok: outcome.ok,
-        content: outcome.content,
-        ...(outcome.summary === undefined ? {} : { summary: outcome.summary }),
+      /*
+       * http_get 计入子密钥配额（PR3）：占 1 次请求数（不预留 token），
+       * 与 /v1/* 同一原子预留。字节量由高成本桶 + 256 KiB 单次上限约束。
+       * 主密钥不受限（与网关口径一致）。预留失败不产生出站流量。
+       */
+      if (name === 'http_get' && resolved.subkey !== undefined) {
+        const reserved = await reserveQuota(env, resolved.subkey, model, 0)
+        if (!reserved.ok) {
+          return fail(reserved.status, reserved.message, 'rate_limit_exceeded')
+        }
+      }
 
-      })
+      // 高成本工具并发租约：限速挡不住同一瞬间的并发洪泛
+      let leaseId: string | undefined
+      if (budget !== undefined) {
+        leaseId = await resolved.stub.acquireToolLease(budget.leaseBucket, budget.leaseLimit, 120_000)
+        if (leaseId === undefined) {
+          const response = fail(429, '同类高成本工具正在并发执行，请稍后再试', 'rate_limit_exceeded')
+          response.headers.set('retry-after', '5')
+          return response
+        }
+      }
+      try {
+        const outcome = await runTool(name, rawArguments, {
+          model,
+          allowNetwork: true,
+          // 自身域名从请求 Host 推导（不硬编码部署域名）
+          selfHost: new URL(request.url).hostname,
+        })
+        return json({
+          ok: outcome.ok,
+          content: outcome.content,
+          ...(outcome.summary === undefined ? {} : { summary: outcome.summary }),
+        })
+      } finally {
+        if (leaseId !== undefined) {
+          await resolved.stub.releaseToolLease(leaseId).catch(() => {})
+        }
+      }
     }
 
     return fail(405, `不支持的方法 ${method}`, 'method_not_allowed')

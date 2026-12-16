@@ -85,6 +85,14 @@ export interface ApiKeyUsage {
   inputTokens: number
   /** 窗口内输出 token。 */
   outputTokens: number
+  /**
+   * 窗口内**已预留未结算**的 token（PR3 预留/结算）。
+   *
+   * ⚠️ 必须与 input/output 分开：预留是「占位」不是「已消耗」，
+   * 结算时要先扣掉预留再加实际值。混在一起会让面板用量虚高，
+   * 且失败释放时无从知道该退多少。
+   */
+  reservedTokens: number
   /** 窗口内被**拒绝**的次数（配额/IP/模型），便于用户排查。 */
   rejected: number
   /** 最后一次使用的时刻。 */
@@ -101,7 +109,7 @@ export const DEFAULT_WINDOW_HOURS = 24
 /** 空用量。 */
 export function emptyApiKeyUsage(): ApiKeyUsage {
   return {
-    windowStart: 0, requests: 0, inputTokens: 0, outputTokens: 0,
+    windowStart: 0, requests: 0, inputTokens: 0, outputTokens: 0, reservedTokens: 0,
     rejected: 0, lastAt: 0, lastIp: '', lastModel: '',
   }
 }
@@ -389,7 +397,7 @@ export function checkQuota(
   if (limits.maxRequests > 0 && usage.requests >= limits.maxRequests) {
     return { ok: false, reason: 'requests', message: `已达请求数上限（${limits.maxRequests}）` }
   }
-  if (limits.maxTokens > 0 && usage.inputTokens + usage.outputTokens >= limits.maxTokens) {
+  if (limits.maxTokens > 0 && usage.inputTokens + usage.outputTokens + (usage.reservedTokens ?? 0) >= limits.maxTokens) {
     return { ok: false, reason: 'tokens', message: `已达 token 上限（${limits.maxTokens}）` }
   }
   return { ok: true }

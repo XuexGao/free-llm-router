@@ -1948,7 +1948,7 @@ test('⚠️ /favicon.ico 必须显式处理（否则每次访问多一条 401�
     '🔴 不得返回 204：浏览器会认定「本站图标为空」并无视 <link rel="icon">')
   assert.ok(/FAVICON_SVG/.test(block), '⚠️ 应返回真图标内容')
   // ⚠️ 必须在**鉴权之前**：否则又变回 401（这正是要修的东西）
-  const authIdx = src.indexOf('if (!(await authorized(request, env)))')
+  const authIdx = src.indexOf('const authz = await authorized(request, env)')
   assert.ok(authIdx > 0 && i < authIdx, '⚠️ favicon 处理必须在鉴权之前')
 })
 
@@ -2034,7 +2034,7 @@ test('🔴 /v1/* 必须支持 CORS 预检（浏览器调用方否则完全用不
   // 落到鉴权分支就只会拿到 401，真正的请求永远发不出去。
   const optIdx = src.indexOf("request.method === 'OPTIONS'")
   assert.ok(optIdx > 0, '应显式处理 OPTIONS')
-  const authIdx = src.indexOf('if (!(await authorized(request, env)))')
+  const authIdx = src.indexOf('const authz = await authorized(request, env)')
   assert.ok(authIdx > 0 && optIdx < authIdx, '⚠️ OPTIONS 处理必须在鉴权之前')
 
   // ③ 必须在**唯一出口**统一加，而不是各分支各加 ——
