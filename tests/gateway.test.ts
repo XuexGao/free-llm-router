@@ -1673,11 +1673,11 @@ test('🔴 loomy 微信扫码登录已接线（后端两个端点 + 会话字段
   //
   // 本测试钉住：后端两个端点都在，且会话字段齐全。
   const idx = readFileSync('src/index.ts', 'utf8')
-  // ① start：必须能走 wechat 模式，且返回 qrImageUrl（不是 authUrl）
+  // ① start：必须能走 wechat 模式，且返回 qrImageDataUrl（不是 authUrl）
   assert.ok(/body\.mode === 'wechat'/.test(idx),
     '⚠️ start 端点应支持 mode=wechat')
-  assert.ok(/qrImageUrl: buildLoomyWechatQrImageUrl\(uuid\)/.test(idx),
-    '⚠️ 应返回 qrImageUrl（面板用 <img src> 直接显示，无需前端 QR 库）')
+  assert.ok(/qrImageDataUrl/.test(idx) && /fetchLoomyWechatQrDataUrl\(/.test(idx),
+    '⚠️ 应由服务端代理为 qrImageDataUrl，避免外链图片被 CSP 拦截')
   // ② poll：必须处理 loomy-wechat 会话
   assert.ok(/kind'\] === 'loomy-wechat'/.test(idx),
     '⚠️ poll 端点应处理 loomy-wechat 会话')

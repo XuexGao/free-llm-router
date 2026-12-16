@@ -6,9 +6,12 @@
 <meta name="color-scheme" content="light dark">
 <title>聊天 · free-llm-router</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzNiODJmNiIvPjxwYXRoIGQ9Ik02IDVoMTJhMiAyIDAgMCAxIDIgMnY4YTIgMiAwIDAgMS0yIDJIOGwtNCAzdi0zSDZhMiAyIDAgMCAxLTItMlY3YTIgMiAwIDAgMSAyLTJ6IiBmaWxsPSIjZmZmIi8+PC9zdmc+">
+<style>html{color-scheme:light dark}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#fff;color:#16181d}@media(prefers-color-scheme:dark){body{background:rgb(21,21,23);color:rgb(235,238,242)}}.boot-loading{padding:24px;text-align:center}</style>
 <link rel="stylesheet" href="/chat/style.css">
 </head>
 <body>
+<noscript><p class="boot-loading">聊天需要启用 JavaScript 才能运行，请在浏览器设置中开启后刷新。</p></noscript>
+<div class="boot-loading" id="boot-loading" role="status">正在加载聊天…</div>
 <div class="app" id="app">
 
   <!-- ───────── 侧边栏（DSH 风格：紧凑单列） ───────── -->
@@ -18,7 +21,7 @@
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
         <span>新对话</span>
       </button>
-      <button class="icon-btn" id="toggle-sidebar" type="button" title="收起侧栏" aria-label="切换侧栏">
+      <button class="icon-btn" id="toggle-sidebar" type="button" title="收起侧栏" aria-label="切换侧栏" aria-expanded="true" aria-controls="sidebar">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
       </button>
     </div>
@@ -51,7 +54,7 @@
   <!-- ───────── 主区 ───────── -->
   <main class="main" id="main">
     <header class="topbar">
-      <button class="icon-btn only-mobile" id="toggle-sidebar-mobile" type="button" title="对话列表" aria-label="切换侧栏">
+      <button class="icon-btn only-mobile" id="toggle-sidebar-mobile" type="button" title="对话列表" aria-label="切换侧栏" aria-expanded="false" aria-controls="sidebar">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
       </button>
       <div class="title-wrap">
@@ -76,7 +79,7 @@
           聊天记录按密钥隔离保存，换设备输入同一把密钥就能接着聊。
         </p>
         <form id="gate-form" autocomplete="off">
-          <label class="field">
+          <label class="field" for="gate-key">
             <span>子 API Key</span>
             <input id="gate-key" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" required>
           </label>
@@ -138,7 +141,7 @@
             <button class="icon-btn" id="attach-btn" type="button" title="上传图片或文件" aria-label="上传附件">
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
             </button>
-            <input id="file-input" type="file" multiple accept="image/*,.txt,.md,.json,.csv,.log,.yml,.yaml,.ts,.js,.py,.go,.java,.sql,.html,.css,.xml" hidden>
+            <label class="sr-only" for="file-input">选择附件</label><input id="file-input" type="file" aria-label="选择附件" multiple accept="image/*,.txt,.md,.json,.csv,.log,.yml,.yaml,.ts,.js,.py,.go,.java,.sql,.html,.css,.xml" hidden>
             <span class="counter" id="counter" hidden></span>
           </div>
           <div class="composer-right">
@@ -239,7 +242,7 @@
       </button>
     </div>
     <div class="modal-body">
-      <input id="rename-input" type="text" maxlength="120" aria-label="对话标题">
+      <label for="rename-input">对话标题</label><input id="rename-input" type="text" maxlength="120" required aria-label="对话标题">
     </div>
     <div class="modal-foot">
       <button class="ghost-btn" id="rename-cancel" type="button">取消</button>
@@ -251,6 +254,7 @@
 <!-- 图片预览 -->
 <div class="modal" id="image-modal" role="dialog" aria-modal="true" aria-label="图片预览" hidden>
   <div class="image-viewer">
+    <button class="icon-btn image-close" id="image-close" type="button" aria-label="关闭图片预览">×</button>
     <img id="image-viewer-img" alt="预览">
   </div>
 </div>

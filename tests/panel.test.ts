@@ -136,7 +136,7 @@ test('面板 HTML 不内联脚本（保 CSP 严格性）', () => {
   // 允许 <script src="...">，但不允许带内联内容的 <script>
   const inline = /<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?<\/script>/i.exec(html)
   assert.equal(inline, null, 'HTML 不得含内联脚本，否则 CSP 必须放开 unsafe-inline')
-  assert.ok(html.includes('src="/panel/app.js"'), '应通过 src 引用脚本')
+  assert.ok(/src="\/panel\/app(?:\.[0-9a-f]+-[0-9a-z]+)?\.js"/.test(html), '应通过内容哈希 src 引用脚本')
 })
 
 // ─────────────────── 面板可用性（用户报障后新增） ───────────────────
@@ -1904,10 +1904,10 @@ test('🔴 弹窗必须支持 Escape 关闭（实测此前不支持）', () => {
   assert.ok(/addEventListener\('keydown'/.test(js), '应监听 keydown')
   assert.ok(/e\.key\s*!==\s*'Escape'/.test(js) || /'Escape'/.test(js), '应处理 Escape')
   // ⚠️ 必须两个弹窗都能关：先关最上层的 info，再关主弹窗。
-  const i = js.indexOf("addEventListener('keydown'")
+  const i = js.indexOf("e.key !== 'Escape'")
   const block = js.slice(i, i + 600)
-  assert.ok(/info[\s\S]*hidden\s*=\s*true/.test(block), 'Escape 应能关信息弹窗')
-  assert.ok(/main[\s\S]*hidden\s*=\s*true/.test(block), 'Escape 应能关供应商弹窗')
+  assert.ok(/closePanelModal\(info\)/.test(block), 'Escape 应能关信息弹窗并归还焦点')
+  assert.ok(/closeModal\(\)/.test(block), 'Escape 应能关供应商弹窗')
 })
 
 test('🔴 动态创建的 textarea 必须有 aria-label（无 label 时读屏只念「编辑框」）', () => {
@@ -2651,8 +2651,10 @@ test('🔴 弹窗打开时必须锁住背景滚动', () => {
   // 各自无条件 remove 会在关掉上层时把下层的锁也解掉。
   assert.ok(/anyOpen/.test(js), '⚠️ 锁判定必须看「是否还有任一弹窗打开」')
   // 三处开关点都要调
-  const calls = (js.match(/syncScrollLock\(\)/g) ?? []).length
-  assert.ok(calls >= 5, `应有 ≥5 处调用（打开×2 / 关闭×3），实得 ${calls}`)
+  assert.ok(/function openPanelModal[\s\S]*?syncScrollLock\(\)/.test(js),
+    '打开弹窗的统一入口必须锁滚动')
+  assert.ok(/function closePanelModal[\s\S]*?syncScrollLock\(\)/.test(js),
+    '关闭弹窗的统一入口必须按剩余弹窗解锁')
 })
 
 test('🔴 模型开关切换后必须**就地**把行也划掉（不能只改按钮）', () => {

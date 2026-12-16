@@ -226,59 +226,199 @@ export function chatSecurityHeaders(): Record<string, string> {
   return { ...securityHeaders(), 'content-security-policy': CSP_CHAT }
 }
 
+/** 静态资源响应描述。 */
+export interface StaticAsset {
+  body: string
+  contentType: string
+  etag: string
+  cacheControl: string
+}
+
+/**
+ * 内容指纹（FNV-1a 32 位 + 长度）。
+ *
+ * ⚠️ 这里只用于缓存失效，不是安全摘要：碰撞的后果至多是浏览器继续用
+ * 一份同长度旧资源；长度参与指纹后，实际碰撞概率可忽略。同步计算也避免
+ * 为每个静态请求走一次异步 WebCrypto。
+ */
+function assetFingerprint(body: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < body.length; i += 1) {
+    hash ^= body.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return `${hash.toString(16).padStart(8, '0')}-${body.length.toString(36)}`
+}
+
+const assetCache = new Map<string, StaticAsset>()
+
+function makeAsset(
+  body: string,
+  contentType: string,
+  cacheControl: string,
+): StaticAsset {
+  const key = `${cacheControl}\0${contentType}\0${body}`
+  const cached = assetCache.get(key)
+  if (cached !== undefined) return cached
+  const asset = {
+    body,
+    contentType,
+    etag: `W/"${assetFingerprint(body)}"`,
+    cacheControl,
+  }
+  assetCache.set(key, asset)
+  return asset
+}
+
+/*
+ * 缓存分工：
+ * - HTML 每次向服务端校验（no-cache + ETag），部署后立刻拿到新引用；
+ * - HTML 引用的 JS/CSS 使用内容哈希文件名，可安全长缓存 immutable；
+ * - 无哈希的旧路径仍保留兼容，但同样只允许校验后复用。
+ * 这样面板更新不会被旧 JS/CSS 卡住，重复打开也不必全量重下。
+ */
+const HTML_CACHE = 'private, no-cache, must-revalidate'
+const REVALIDATE_CACHE = 'private, no-cache, must-revalidate'
+const IMMUTABLE_CACHE = 'private, max-age=31536000, immutable'
+
+function versionedName(name: string, body: string): string {
+  const dot = name.lastIndexOf('.')
+  return `${name.slice(0, dot)}.${assetFingerprint(body)}${name.slice(dot)}`
+}
+
+function rewriteAssetRefs(html: string, refs: Array<[string, string]>): string {
+  let out = html
+  for (const [from, to] of refs) out = out.split(from).join(to)
+  return out
+}
+
+const panelStyleName = versionedName('style.css', panelCss)
+const panelAppName = versionedName('app.js', panelJs)
+const panelLoginName = versionedName('login.js', loginJs)
+const panelHtmlBody = rewriteAssetRefs(panelHtml, [
+  ['/panel/style.css', `/panel/${panelStyleName}`],
+  ['/panel/app.js', `/panel/${panelAppName}`],
+])
+const loginHtmlBody = rewriteAssetRefs(loginHtml, [
+  ['/panel/style.css', `/panel/${panelStyleName}`],
+  ['/panel/login.js', `/panel/${panelLoginName}`],
+])
+
+const chatStyleName = versionedName('style.css', chatCss)
+const chatHighlightName = versionedName('highlight.js', chatHighlight)
+const chatMarkdownBody = rewriteAssetRefs(chatMarkdown, [
+  ['./highlight.js', `./${chatHighlightName}`],
+])
+const chatMarkdownName = versionedName('markdown.js', chatMarkdownBody)
+const chatToolsName = versionedName('tools.js', chatTools)
+const chatAppBody = rewriteAssetRefs(chatApp, [
+  ['./markdown.js', `./${chatMarkdownName}`],
+  ['./tools.js', `./${chatToolsName}`],
+])
+const chatAppName = versionedName('app.js', chatAppBody)
+const chatHtmlBody = rewriteAssetRefs(chatHtml, [
+  ['/chat/style.css', `/chat/${chatStyleName}`],
+  ['/chat/app.js', `/chat/${chatAppName}`],
+])
+
+function assetForVersionedPath(
+  path: string,
+  prefix: string,
+  entries: Array<[string, string, string]>,
+): StaticAsset | undefined {
+  for (const [name, body, contentType] of entries) {
+    if (path === `${prefix}/${name}`) return makeAsset(body, contentType, IMMUTABLE_CACHE)
+  }
+  return undefined
+}
+
 /** 面板静态资源路由表（路径 → 内容与类型）。 */
-export function panelAsset(path: string): { body: string; contentType: string } | undefined {
+export function panelAsset(path: string): StaticAsset | undefined {
   switch (path) {
     case '/panel':
     case '/panel/':
-      return { body: panelHtml, contentType: 'text/html; charset=utf-8' }
+      return makeAsset(panelHtmlBody, 'text/html; charset=utf-8', HTML_CACHE)
     case '/panel/style.css':
-      return { body: panelCss, contentType: 'text/css; charset=utf-8' }
+      return makeAsset(panelCss, 'text/css; charset=utf-8', REVALIDATE_CACHE)
     case '/panel/app.js':
-      return { body: panelJs, contentType: 'application/javascript; charset=utf-8' }
+      return makeAsset(panelJs, 'application/javascript; charset=utf-8', REVALIDATE_CACHE)
     case '/login':
     case '/login/':
-      return { body: loginHtml, contentType: 'text/html; charset=utf-8' }
+      return makeAsset(loginHtmlBody, 'text/html; charset=utf-8', HTML_CACHE)
     case '/panel/login.js':
-      return { body: loginJs, contentType: 'application/javascript; charset=utf-8' }
+      return makeAsset(loginJs, 'application/javascript; charset=utf-8', REVALIDATE_CACHE)
     default:
-      return undefined
+      return assetForVersionedPath(path, '/panel', [
+        [panelStyleName, panelCss, 'text/css; charset=utf-8'],
+        [panelAppName, panelJs, 'application/javascript; charset=utf-8'],
+        [panelLoginName, loginJs, 'application/javascript; charset=utf-8'],
+      ])
   }
 }
 
 /**
  * `/chat` 静态资源路由表。
  *
- * ## 为什么三个 JS 文件都走 `/chat/` 前缀而不是各自建目录
- *
- * 它们只在聊天页用，且必须共享同一个 CSP 与缓存策略。
- * 放在一个前缀下让「哪些资源属于聊天应用」一目了然 ——
- * 将来要整体下线 `/chat` 只需删掉这一个函数与它的路由。
- *
- * ## ⚠️ 缓存策略：`no-store` 而不是长缓存
- *
- * 聊天前端的 JS 与 HTML **必须**每次校验。原因是这三者是一个整体：
- * 若 HTML 被缓存成新版而 JS 是旧版（或反之），会出现「函数不存在」
- * 这类极难归因的报错。`securityHeaders()` 已经给了 `no-store`，这里继承。
+ * HTML 每次校验并引用带内容哈希的 JS/CSS；模块之间的 import 也在服务端
+ * 改写为哈希文件名。因此部署后新 HTML 立即指向新资源，旧哈希资源即使
+ * 还在浏览器缓存里也不会被新页面引用。
  */
-export function chatAsset(path: string): { body: string; contentType: string } | undefined {
+export function chatAsset(path: string): StaticAsset | undefined {
   switch (path) {
     case '/chat':
     case '/chat/':
-      return { body: chatHtml, contentType: 'text/html; charset=utf-8' }
+      return makeAsset(chatHtmlBody, 'text/html; charset=utf-8', HTML_CACHE)
     case '/chat/style.css':
-      return { body: chatCss, contentType: 'text/css; charset=utf-8' }
+      return makeAsset(chatCss, 'text/css; charset=utf-8', REVALIDATE_CACHE)
     case '/chat/app.js':
-      return { body: chatApp, contentType: 'application/javascript; charset=utf-8' }
-    // ⚠️ 三个模块文件：浏览器按 `import` 图自己去取，路径必须与
-    // chat-app.js.txt 里的 import 说明符**逐字一致**。
+      return makeAsset(chatAppBody, 'application/javascript; charset=utf-8', REVALIDATE_CACHE)
     case '/chat/markdown.js':
-      return { body: chatMarkdown, contentType: 'application/javascript; charset=utf-8' }
+      return makeAsset(chatMarkdownBody, 'application/javascript; charset=utf-8', REVALIDATE_CACHE)
     case '/chat/highlight.js':
-      return { body: chatHighlight, contentType: 'application/javascript; charset=utf-8' }
+      return makeAsset(chatHighlight, 'application/javascript; charset=utf-8', REVALIDATE_CACHE)
     case '/chat/tools.js':
-      return { body: chatTools, contentType: 'application/javascript; charset=utf-8' }
+      return makeAsset(chatTools, 'application/javascript; charset=utf-8', REVALIDATE_CACHE)
     default:
-      return undefined
+      return assetForVersionedPath(path, '/chat', [
+        [chatStyleName, chatCss, 'text/css; charset=utf-8'],
+        [chatAppName, chatAppBody, 'application/javascript; charset=utf-8'],
+        [chatMarkdownName, chatMarkdownBody, 'application/javascript; charset=utf-8'],
+        [chatHighlightName, chatHighlight, 'application/javascript; charset=utf-8'],
+        [chatToolsName, chatTools, 'application/javascript; charset=utf-8'],
+      ])
   }
+}
+
+/** 判断 `If-None-Match` 是否命中当前 ETag（弱比较）。 */
+export function staticAssetNotModified(request: Request, asset: StaticAsset): boolean {
+  const header = request.headers.get('if-none-match')
+  if (header === null) return false
+  const normalize = (value: string) => value.trim().replace(/^W\//, '')
+  const current = normalize(asset.etag)
+  return header.split(',').some((candidate) => {
+    const value = candidate.trim()
+    return value === '*' || normalize(value) === current
+  })
+}
+
+/** 组装静态资源响应，命中 ETag 时返回 304 且不发送正文。 */
+export function staticAssetResponse(
+  request: Request,
+  asset: StaticAsset,
+  headers: Record<string, string>,
+): Response {
+  const allHeaders = {
+    ...headers,
+    'content-type': asset.contentType,
+    'cache-control': asset.cacheControl,
+    etag: asset.etag,
+  }
+  if ((request.method === 'GET' || request.method === 'HEAD')
+    && staticAssetNotModified(request, asset)) {
+    return new Response(null, { status: 304, headers: allHeaders })
+  }
+  return new Response(request.method === 'HEAD' ? null : asset.body, {
+    status: 200,
+    headers: allHeaders,
+  })
 }

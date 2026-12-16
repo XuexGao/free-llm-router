@@ -1443,3 +1443,44 @@ html[data-theme='light'] button.prov-sw.is-off:hover {
   /* KPI 卡片在窄屏单列铺满，数字略小一点以免折行 */
   .kpi-value { font-size: 22px; }
 }
+
+
+/* PR7 可访问性与首屏修正 */
+:root {
+  --dim: #c3cad4;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --err: #fca5a5;
+}
+html[data-theme='light'] {
+  --dim: #4b5563;
+  --ok: #166534;
+  --warn: #92400e;
+  --err: #b91c1c;
+}
+@media (prefers-color-scheme: light) {
+  html:not([data-theme='dark']) {
+    --dim: #4b5563;
+    --ok: #166534;
+    --warn: #92400e;
+    --err: #b91c1c;
+  }
+}
+.boot-loading { padding: 24px; text-align: center; color: var(--dim); }
+button, .nav-item, .mtab, .seg-item, .count.clickable, .drag-handle, .switch {
+  min-height: 44px;
+}
+.icon-btn, header .icon-btn, .drag-handle { min-width: 44px; min-height: 44px; }
+.count.clickable {
+  width: 100%; border: 0; background: transparent; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.drag-handle {
+  border: 0; background: transparent; color: inherit; cursor: grab;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.switch { min-width: 56px; }
+:focus-visible { outline: 3px solid var(--accent, #60a5fa); outline-offset: 2px; }
+@media (max-width: 820px), (pointer: coarse) {
+  input, textarea, select { font-size: 16px !important; }
+}

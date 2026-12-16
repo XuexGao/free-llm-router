@@ -235,7 +235,17 @@ function patternFor(language) {
  * @param {string} lang 语言标识（可空 → 不高亮，原样返回一个文本节点）
  * @returns {Node[]}
  */
+export const MAX_HIGHLIGHT_CHARS = 30_000
+export const MAX_HIGHLIGHT_LINE_CHARS = 4_000
+
 export function highlightCode(code, lang) {
+  const source = String(code ?? '')
+  // 超长代码/超长单行直接纯文本，避免正则在近二次方输入上卡住主线程。
+  if (source.length > MAX_HIGHLIGHT_CHARS
+    || source.split('\n').some((line) => line.length > MAX_HIGHLIGHT_LINE_CHARS)) {
+    return [document.createTextNode(source)]
+  }
+  code = source
   const normalized = String(lang ?? '').toLowerCase().trim()
   const resolved = LANGUAGES[normalized] !== undefined
     ? normalized

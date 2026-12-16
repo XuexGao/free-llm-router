@@ -154,6 +154,10 @@ function renderInline(parent, text) {
    */
   const mathNodes = new Map()
   let counter = 0
+  const sourceText = String(text ?? '')
+  let placeholderSalt = 0
+  while (sourceText.includes(`\u0001M${placeholderSalt}-`)) placeholderSalt += 1
+  const placeholderPrefix = `\u0001M${placeholderSalt}-`
   /*
    * 公式的**四种**写法都要认（模型混着用，实测同一条回答里会同时出现）：
    *
@@ -170,7 +174,7 @@ function renderInline(parent, text) {
    * ⚠️ 四种写法都可能**出现在行中间**（`块级 \[ x \] 收尾`），
    * 所以不能只靠块级解析的「行首」判据 —— 那会漏掉一半的真实输入。
    */
-  const withPlaceholders = String(text ?? '').replace(
+  const withPlaceholders = sourceText.replace(
     /(\$\$[\s\S]{1,400}?\$\$|\\\[[\s\S]{1,400}?\\\]|\$[^$\n]{1,200}\$|\\\([^\n]{1,300}?\\\))/g,
     (whole) => {
       /*
@@ -187,7 +191,7 @@ function renderInline(parent, text) {
       else if (whole.startsWith('\\(')) source = whole.slice(2, -2)
       else source = whole.slice(1, -1)
 
-      const placeholder = `\u0001M${counter}\u0001`
+      const placeholder = `${placeholderPrefix}${counter}\u0001`
       mathNodes.set(placeholder, renderLatex(source))
       counter += 1
       return placeholder
@@ -200,7 +204,8 @@ function renderInline(parent, text) {
   const flushText = (chunk) => {
     if (chunk === '') return
     // 占位符还原：一段纯文本里可能夹着多个公式
-    const parts = chunk.split(/(\u0001M\d+\u0001)/)
+    const escapedPrefix = placeholderPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const parts = chunk.split(new RegExp(`(${escapedPrefix}\\d+\\u0001)`))
     for (const part of parts) {
       if (part === '') continue
       const node = mathNodes.get(part)
@@ -231,6 +236,18 @@ function renderInline(parent, text) {
     // 没参与匹配的分支，其命名组是 `undefined`，判据据此分流。
     const g = match.groups ?? {}
     const full = match[0]
+    const isUnderscoreEmphasis = g.emMark === '_' || g.boldMark === '__'
+    if (isUnderscoreEmphasis) {
+      const before = withPlaceholders[match.index - 1] ?? ''
+      const after = withPlaceholders[match.index + full.length] ?? ''
+      // foo_bar_baz 是标识符，不是斜体；词内下划线不触发强调。
+      if (/[A-Za-z0-9_]/.test(before) || /[A-Za-z0-9_]/.test(after)) {
+        flushText(full)
+        last = match.index + full.length
+        match = pattern.exec(withPlaceholders)
+        continue
+      }
+    }
 
     if (g.codeBody !== undefined) {
       parent.appendChild(el('code', null, g.codeBody))
@@ -252,17 +269,23 @@ function renderInline(parent, text) {
         parent.appendChild(anchor)
       }
     } else if (g.bareUrl !== undefined) {
-      // 裸 URL：直接做成链接（同样过协议白名单 —— 它就是 http(s)，必过）
-      const href = safeHref(g.bareUrl)
+      let urlText = g.bareUrl
+      let trailing = ''
+      while (/[.,;:!?，。；：！？、'"”’}》】]$/.test(urlText)) {
+        trailing = urlText.slice(-1) + trailing
+        urlText = urlText.slice(0, -1)
+      }
+      const href = safeHref(urlText)
       if (href === undefined) {
-        parent.appendChild(document.createTextNode(g.bareUrl))
+        parent.appendChild(document.createTextNode(urlText))
       } else {
-        const anchor = el('a', null, g.bareUrl)
+        const anchor = el('a', null, urlText)
         anchor.href = href
         anchor.target = '_blank'
         anchor.rel = 'noopener noreferrer'
         parent.appendChild(anchor)
       }
+      if (trailing !== '') parent.appendChild(document.createTextNode(trailing))
     } else if (g.boldBody !== undefined) {
       const strong = el('strong')
       renderInline(strong, g.boldBody)
@@ -393,6 +416,9 @@ function renderLatex(source) {
    * 并不总是存在。用**闭包变量 + 局部数组**最稳。
    */
   const fractions = []
+  let fractionSalt = 0
+  while (rest.includes(`\u0002F${fractionSalt}-`)) fractionSalt += 1
+  const fractionPrefix = `\u0002F${fractionSalt}-`
   const FRACTION = /\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/
   let guard = 0
   while (FRACTION.test(rest) && guard < 30) {
@@ -417,7 +443,7 @@ function renderLatex(source) {
     node.appendChild(el('span', 'latex-bar'))
     node.appendChild(el('span', 'latex-den'))
     node.lastElementChild.appendChild(renderLatex(String(denominator)))
-    const placeholder = `\u0002${fractions.length}\u0002`
+    const placeholder = `${fractionPrefix}${fractions.length}\u0002`
     fractions.push(node)
     rest = rest.replace(whole, placeholder)
   }
@@ -475,10 +501,11 @@ function renderLatex(source) {
       continue
     }
     // 占位符还原（一段文本里可能夹多个分数）
-    const parts = piece.split(/(\u0002\d+\u0002)/)
+    const escapedFractionPrefix = fractionPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const parts = piece.split(new RegExp(`(${escapedFractionPrefix}\\d+\\u0002)`))
     for (const part of parts) {
       if (part === '') continue
-      const index = /^\u0002(\d+)\u0002$/.exec(part)
+      const index = new RegExp(`^${escapedFractionPrefix}(\\d+)\\u0002$`).exec(part)
       if (index !== null) {
         const node = fractions[Number(index[1])]
         if (node !== undefined) wrap.appendChild(node)

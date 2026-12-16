@@ -1131,7 +1131,7 @@ export const loomyProvider: Provider = {
      *
      * ⚠️ 参考实现里那个 `createServer` **只是给浏览器展示二维码用的 HTML 壳**
      *（它需要起一个本地页把二维码画出来）—— 那件事**本该由本服务的面板承担**
-     *（面板直接渲染 `buildLoomyWechatQrImageUrl(uuid)` 即可）。
+     *（服务端代理为 data URL，面板不直连微信图片端点）。
      *
      * ⚠️ 故 `login: true` 是**如实的**：短信已接线，微信扫码**可以接线**
      *（属于待接功能，不是「不可行」）。
@@ -1472,9 +1472,62 @@ export function buildLoomyWechatAuthUrl(state: string): string {
     + '#wechat_redirect'
 }
 
-/** 拼二维码图片地址（前端可直接 `<img src>`）。 */
+/** 拼二维码图片地址（仅供服务端代理，绝不直接下发给面板）。 */
 export function buildLoomyWechatQrImageUrl(uuid: string): string {
   return `https://open.weixin.qq.com/connect/qrcode/${encodeURIComponent(uuid)}`
+}
+
+/** 二维码图片上限；正常微信二维码远小于此，超限按上游异常处理。 */
+export const LOOMY_WECHAT_QR_MAX_BYTES = 256 * 1024
+
+/**
+ * 服务端拉取微信二维码并转成 data URL。
+ *
+ * 面板 CSP 是 `img-src 'self' data:`，把微信外链直接给 `<img>` 会被浏览器
+ * 拦截。代理时固定目标域名/路径、校验图片类型与体积，不放宽 CSP，也不把
+ * 任意上游 URL 变成可被面板加载的资源。
+ */
+export async function fetchLoomyWechatQrDataUrl(
+  uuid: string,
+  signal: AbortSignal,
+): Promise<string> {
+  let response: Response
+  try {
+    response = await credentialFetch(buildLoomyWechatQrImageUrl(uuid), {
+      headers: { 'User-Agent': WECHAT_UA, Referer: 'https://open.weixin.qq.com/' },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    })
+  } catch (error) {
+    throw new ProviderError({
+      provider: 'loomy',
+      message: `微信二维码拉取失败：${error instanceof Error ? error.message : String(error)}`,
+      retryable: true,
+    })
+  }
+  if (!response.ok) {
+    throw new ProviderError({
+      provider: 'loomy',
+      httpStatus: response.status,
+      message: `微信二维码返回 HTTP ${response.status}`,
+    })
+  }
+  const contentType = (response.headers.get('content-type') ?? '')
+    .split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  if (!/^image\/(png|jpeg|gif|webp)$/.test(contentType)) {
+    throw new ProviderError({
+      provider: 'loomy',
+      message: `微信二维码类型异常：${contentType || '未知'}`,
+    })
+  }
+  const declared = Number(response.headers.get('content-length') ?? '')
+  if (Number.isFinite(declared) && declared > LOOMY_WECHAT_QR_MAX_BYTES) {
+    throw new ProviderError({ provider: 'loomy', message: '微信二维码体积异常' })
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  if (bytes.length === 0 || bytes.length > LOOMY_WECHAT_QR_MAX_BYTES) {
+    throw new ProviderError({ provider: 'loomy', message: '微信二维码体积异常' })
+  }
+  return `data:${contentType};base64,${toBase64(bytes)}`
 }
 
 /**

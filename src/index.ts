@@ -220,7 +220,7 @@ import {
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
-import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders, chatAsset, chatSecurityHeaders } from './panel/index.js'
+import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders, chatAsset, chatSecurityHeaders, staticAssetResponse } from './panel/index.js'
 import { handleChatApi } from './chat/api.js'
 import { ChatStoreDO } from './chat/ChatStoreDO.js'
 
@@ -1684,10 +1684,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 会把提交拦下并在控制台报错（见 `CSP_LOGIN` 的说明）。
     const isLoginPage = path === '/login' || path === '/login/'
     const headers = isLoginPage ? loginSecurityHeaders() : securityHeaders()
-    return new Response(asset.body, {
-      status: 200,
-      headers: { ...headers, 'content-type': asset.contentType },
-    })
+    return staticAssetResponse(request, asset, headers)
   }
 
   // ── /chat 静态资源（**免鉴权**，理由与面板完全相同） ──
@@ -1701,12 +1698,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // 字符串比较（静态资源请求量远大于 API）。
   const chatFile = chatAsset(path)
   if (chatFile !== undefined) {
-    return new Response(chatFile.body, {
-      status: 200,
-      // ⚠️ 聊天页有自己的 CSP：它含真实 `<form>`（连接密钥那一步），
-      // `form-action 'none'` 会拦掉提交（见 `CSP_CHAT` 的说明）。
-      headers: { ...chatSecurityHeaders(), 'content-type': chatFile.contentType },
-    })
+    // ⚠️ 聊天页有自己的 CSP：它含真实 `<form>`（连接密钥那一步），
+    // `form-action 'none'` 会拦掉提交（见 `CSP_CHAT` 的说明）。
+    return staticAssetResponse(request, chatFile, chatSecurityHeaders())
   }
 
   // ── /chat/api/*：聊天记录的读写（**必须鉴权**） ──
@@ -2428,7 +2422,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // **那个判断是错的** —— 它把「展示二维码的 HTML 壳」与「登录协议本身」
     // 混为一谈。微信流程的每个网络调用都是出站 HTTPS
     //（`open.weixin.qq.com` / `long.open.weixin.qq.com` / `account.xfinfr.com`），
-    // 而展示二维码本该由面板渲染 `buildLoomyWechatQrImageUrl(uuid)` 承担。
+    // 而展示二维码由服务端代理为 data URL 后交给面板。
     // 详见 `providers/loomy.ts` 的 `capabilities.login` 注释。
     //
     // ## 流程
@@ -2447,7 +2441,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     //
     // 流程（`providers/loomy.ts`）：
     // ① 拉微信授权页 → 正则取 `uuid`；
-    // ② 面板渲染 `qrImageUrl`（`open.weixin.qq.com/connect/qrcode/<uuid>`）；
+    // ② 服务端代理微信二维码为 `qrImageDataUrl` 后由面板渲染；
     // ③ 轮询 `long.open.weixin.qq.com/connect/l/qrconnect` 拿一次性 `code`；
     // ④ 用 `code` 换 `rcode`（`bindLoomyThirdAccount`）→ 视 `bind` 走 skip 或绑手机号。
     //
@@ -2515,10 +2509,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // ⚠️ 会话里存 `uuid` 与 `lastErrcode`：轮询**必须原样回传**，
     // 而 Workers 没有跨请求内存（面板每几秒发一个独立请求）。
     if (providerId === 'loomy' && body.mode === 'wechat') {
-      const { fetchLoomyWechatUuid, buildLoomyWechatQrImageUrl } = await import('./providers/loomy.js')
+      const { fetchLoomyWechatUuid, fetchLoomyWechatQrDataUrl } = await import('./providers/loomy.js')
       try {
         const uuid = await fetchLoomyWechatUuid(
           crypto.randomUUID().replace(/-/g, ''),
+          AbortSignal.timeout(30_000),
+        )
+        const qrImageDataUrl = await fetchLoomyWechatQrDataUrl(
+          uuid,
           AbortSignal.timeout(30_000),
         )
         const state = crypto.randomUUID()
@@ -2540,8 +2538,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ok: true,
           provider: 'loomy',
           state,
-          // 面板用 `<img src>` 直接显示（微信官方图片端点，无需前端 QR 库）
-          qrImageUrl: buildLoomyWechatQrImageUrl(uuid),
+          // 服务端已把微信二维码代理为 data URL；面板 CSP 不放行任意外链图片。
+          qrImageDataUrl,
           realm: loginRealm,
           expiresInMs: LOOMY_LOGIN_STATE_TTL_MS,
         })

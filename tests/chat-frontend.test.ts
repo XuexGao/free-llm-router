@@ -322,7 +322,7 @@ test('聊天页路由（带与不带尾斜杠都认）', () => {
 
 test('⚠️ 聊天页用 module 脚本（否则三个 JS 文件的依赖顺序会靠加载次序）', () => {
   const html = chatAsset('/chat/')?.body ?? ''
-  assert.ok(/<script type="module" src="\/chat\/app\.js">/.test(html),
+  assert.ok(/<script type="module" src="\/chat\/app(?:\.[0-9a-f]+-[0-9a-z]+)?\.js">/.test(html),
     'app.js 必须以 type="module" 加载，依赖图交给浏览器')
 })
 
