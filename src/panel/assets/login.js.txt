@@ -84,6 +84,8 @@ $('login-form').onsubmit = async (e) => {
     return
   }
   localStorage.setItem('wb_api_key', key)
+  // 每次重新登录成功都弹出一次公告（面板启动时消费这个标记）
+  localStorage.setItem('wb_announce_pending', '1')
   setMsg('验证通过，正在进入…', true)
   location.href = '/panel/'
 }

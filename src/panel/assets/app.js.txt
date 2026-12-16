@@ -258,7 +258,7 @@ function closePanelModal(modal) {
 }
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Tab') return
-  const open = [$('info-modal'), $('modal')].filter((m) => m !== null && !m.hidden)
+  const open = [$('info-modal'), $('modal'), $('announce-modal')].filter((m) => m !== null && !m.hidden)
   const modal = open[0]
   if (modal === undefined) return
   const items = focusableIn(modal)
@@ -3110,9 +3110,8 @@ async function startModalLogin(providerId, out) {
  * 若各自无条件 `remove`，关掉上面那个会把下面那个的锁也解掉。
  */
 function syncScrollLock() {
-  const main = $('modal')
-  const info = $('info-modal')
-  const anyOpen = (main !== null && !main.hidden) || (info !== null && !info.hidden)
+  const anyOpen = [$('modal'), $('info-modal'), $('announce-modal')]
+    .some((m) => m !== null && m !== undefined && !m.hidden)
   document.body.classList.toggle('modal-open', anyOpen)
 }
 
@@ -3152,6 +3151,8 @@ for (const b of document.querySelectorAll('.mtab')) b.onclick = () => switchModa
  */
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return
+  const announce = $('announce-modal')
+  if (announce && !announce.hidden) { closePanelModal(announce); return }
   const info = $('info-modal')
   const main = $('modal')
   if (info && !info.hidden) { closePanelModal(info); return }
@@ -3813,9 +3814,9 @@ $('logout').onclick = () => {
 }
 
 $('toggle-theme').onclick = () => {
-  const cur = localStorage.getItem('wb_theme') || 'auto'
-  // 循环：auto → light → dark → auto
-  const next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto'
+  const cur = localStorage.getItem('wb_theme') || 'light'
+  // 主题只有两态：少女漫画（浅色）⇄ 黑白墨色。暗色模式下切换回浅色。
+  const next = cur === 'dark' ? 'light' : 'dark'
   applyTheme(next)
 }
 
@@ -3924,7 +3925,37 @@ async function bootstrap() {
   setInterval(loadWaf, 20000)
 }
 
-// ⚠️ 主题要在**最早期**应用（在任何渲染之前），否则浅色用户会看到深色闪烁。
-applyTheme(localStorage.getItem('wb_theme') || 'dark')
+// ─────────────────────────── 公告弹窗 ───────────────────────────
+// 免费工具声明 + 免费群号；每次启动（每天首次）弹出一次，可手动关闭。
+function showAnnounce() {
+  const modal = $('announce-modal')
+  if (!modal) return
+  openPanelModal(modal, $('announce-ok'))
+}
+$('announce-close').onclick = () => closePanelModal($('announce-modal'))
+$('announce-ok').onclick = () => closePanelModal($('announce-modal'))
+$('announce-modal').onclick = (e) => { if (e.target === $('announce-modal')) closePanelModal($('announce-modal')) }
+const ANNOUNCE_INTERVAL_MS = 2 * 60 * 60 * 1000
 
-bootstrap()
+function maybeShowAnnounce() {
+  try {
+    const forced = localStorage.getItem('wb_announce_pending') === '1'
+    const last = Number(localStorage.getItem('wb_announce_at') || '0')
+    const now = Date.now()
+    if (forced || now - last >= ANNOUNCE_INTERVAL_MS) {
+      localStorage.removeItem('wb_announce_pending')
+      localStorage.setItem('wb_announce_at', String(now))
+      showAnnounce()
+    }
+  } catch { /* 隐私模式忽略 */ }
+}
+
+// ⚠️ 主题要在**最早期**应用（在任何渲染之前），否则浅色用户会看到深色闪烁。
+applyTheme(localStorage.getItem('wb_theme') || 'light')
+
+bootstrap().then(() => {
+  if (apiKey() === '') return
+  setTimeout(maybeShowAnnounce, 600)
+  // 页面一直开着时，每 2 小时也自动弹一次公告
+  setInterval(maybeShowAnnounce, 60 * 1000)
+})

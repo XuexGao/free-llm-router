@@ -2,17 +2,19 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>free-llm-router 管理面板</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#fff5f7">
+<title>多LLM管理（自动签到）</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzAwNzFFMyIvPjxnIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIyIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxjaXJjbGUgY3g9IjYiIGN5PSIxOSIgcj0iMiIvPjxjaXJjbGUgY3g9IjE4IiBjeT0iNSIgcj0iMiIvPjxwYXRoIGQ9Ik04IDE5aDZhNCA0IDAgMCAwIDAtOEgxMGE0IDQgMCAwIDEgMC04aDYiLz48L2c+PC9zdmc+">
-<style>html{color-scheme:light dark}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#111827;color:#f9fafb}@media(prefers-color-scheme:light){body{background:#fff;color:#111827}}.boot-loading{padding:24px;text-align:center}</style>
+<style>html{color-scheme:light}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#fff5f7;color:#5a4a52}.boot-loading{padding:24px;text-align:center}</style>
 <link rel="stylesheet" href="/panel/style.css">
+<link rel="stylesheet" href="/panel/sakura-theme.css">
 </head>
 <body>
 <noscript><p class="boot-loading">管理面板需要启用 JavaScript 才能运行，请开启后刷新。</p></noscript>
 <div class="boot-loading" id="boot-loading" role="status">正在加载管理面板…</div>
 <header>
-  <div class="brand"><h1>free-llm-router</h1><span id="auth-status" class="pill" hidden></span></div>
+  <div class="brand"><h1>多LLM管理（自动签到）</h1><span id="auth-status" class="pill" hidden></span></div>
   <div class="auth">
     <!--
   ⚠️ 主题图标用 SVG 而不是 emoji：emoji 的字形随系统差异很大（大小、基线、
@@ -270,6 +272,38 @@
       <div id="modal-add" class="mtab-panel" hidden>
         <div id="modal-add-body"></div>
       </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- ───────── 公告弹窗 ───────── -->
+<div id="announce-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="announce-title" hidden>
+  <div class="modal-box narrow announce-box">
+    <div class="modal-head">
+      <h3 id="announce-title">公告</h3>
+      <button id="announce-close" class="ghost icon-btn" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+           stroke-width="2" stroke-linecap="round" aria-hidden="true">
+      <path d="M5 5l14 14M19 5L5 19" />
+    </svg></button>
+    </div>
+    <div class="modal-body announce-body">
+      <p class="announce-lead">免费工具</p>
+      <p>如果你是花钱买的，说明你被骗了！</p>
+      <p class="announce-group">免费群：<strong>1103642818</strong></p>
+      <div class="announce-about">
+        <h4>这个工具是什么？</h4>
+        <ul>
+          <li>把多个大模型的免费账号聚合成一个 OpenAI / Anthropic 兼容 API，任何支持自定义接口的客户端都能接；</li>
+          <li>自带账号池：自动签到、成长任务、自动领奖与凭据续期；</li>
+          <li>内置管理面板与聊天页，可统计用量、签发子密钥、按 IP / 模型限制访问；</li>
+          <li>部署在 Cloudflare Workers 上，免费计划即可运行，凭据加密存储。</li>
+        </ul>
+        <p class="announce-note">请仅使用本人授权的账号，合理使用、切勿用于商业转售。</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="announce-ok">我知道了</button>
     </div>
   </div>
 </div>
