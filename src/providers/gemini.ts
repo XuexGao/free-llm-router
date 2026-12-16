@@ -67,6 +67,7 @@ import type {
 //   空参数」的哨兵键约定）在 `anthropic.ts` 已收口过。
 // 依据：`AGENTS.md §9`「同一件事只能有一个实现」。
 import { openAiErrorFrame, parseToolArguments, sseFrame } from './anthropic.js'
+import { credentialFetch } from './outbound.js'
 
 // ─────────────────────────── 端点与常量 ───────────────────────────
 
@@ -481,7 +482,7 @@ export async function refreshGeminiCredential(
 
   let response: Response
   try {
-    response = await fetch(GEMINI_TOKEN_URL, {
+    response = await credentialFetch(GEMINI_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
@@ -1877,7 +1878,7 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
   const bounded = boundedSignal(request.signal, GEMINI_REQUEST_TIMEOUT_MS)
   let response: Response
   try {
-    response = await fetch(prepared.url, {
+    response = await credentialFetch(prepared.url, {
       method: 'POST',
       headers: prepared.headers,
       body: prepared.body,
@@ -2096,7 +2097,7 @@ export async function balance(
 
   let response: Response
   try {
-    response = await fetch(`${GEMINI_ENDPOINT_SANDBOX}${GEMINI_QUOTA_PATH}`, {
+    response = await credentialFetch(`${GEMINI_ENDPOINT_SANDBOX}${GEMINI_QUOTA_PATH}`, {
       method: 'POST',
       // ⚠️ 身份头与推理请求**完全一致**（含五个伪装头），但**不带 `Accept`**
       // （与抓包一致）。
@@ -2331,7 +2332,7 @@ export async function exchangeGeminiAuthCode(
 
   let response: Response
   try {
-    response = await fetch(GEMINI_TOKEN_URL, {
+    response = await credentialFetch(GEMINI_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),

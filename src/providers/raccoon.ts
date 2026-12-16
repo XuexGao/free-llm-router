@@ -71,6 +71,7 @@ import {
 import { base64ToBytes, bytesToBase64, encryptAes128Cfb } from './aes-cfb.js'
 import { md5Hex } from './md5.js'
 import { renderQrSvg } from './raccoon-qr.js'
+import { credentialFetch, guardedFetcher } from './outbound.js'
 
 // ── 协议常量 ────────────────────────────────────────────────────────
 
@@ -420,7 +421,7 @@ async function raccoonRequestOnce(
 ): Promise<RaccoonEnvelope> {
   let response: Response
   try {
-    response = await fetch(`${RACCOON_API_BASE}${path}`, {
+    response = await credentialFetch(`${RACCOON_API_BASE}${path}`, {
       method: init.method,
       headers: raccoonHeaders(credential, init.platform === undefined ? {} : { platform: init.platform }),
       ...(init.body === undefined ? {} : { body: init.body }),
@@ -468,7 +469,7 @@ function isIamConfirmRequired(envelope: RaccoonEnvelope): boolean {
  */
 async function confirmRaccoonIam(credential: ProviderCredential, signal: AbortSignal): Promise<void> {
   try {
-    const response = await fetch(`${RACCOON_API_BASE}${RACCOON_IAM_CONFIRM_PATH}`, {
+    const response = await credentialFetch(`${RACCOON_API_BASE}${RACCOON_IAM_CONFIRM_PATH}`, {
       method: 'POST',
       headers: raccoonHeaders(credential),
       body: '{}',
@@ -927,7 +928,7 @@ async function chat(
 
   let response: Response
   try {
-    response = await fetch(`${RACCOON_API_BASE}${RACCOON_LLM_PREFIX}/chat/completions`, {
+    response = await credentialFetch(`${RACCOON_API_BASE}${RACCOON_LLM_PREFIX}/chat/completions`, {
       method: 'POST',
       headers: {
         Accept: 'text/event-stream',
@@ -1483,7 +1484,7 @@ export async function pollRaccoonQrLogin(
 ): Promise<RaccoonQrPollResult> {
   let envelope: RaccoonEnvelope
   try {
-    const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/login_with_qrcode_code`, {
+    const response = await guardedFetcher(fetcher)(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/login_with_qrcode_code`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ qrcode_code: code }),
@@ -1545,7 +1546,7 @@ export async function enrichRaccoonCredential(
 ): Promise<ProviderCredential> {
   let response: Response
   try {
-    response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/user_info`, {
+    response = await guardedFetcher(fetcher)(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/user_info`, {
       method: 'GET',
       headers: raccoonHeaders(credential),
       signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
@@ -1607,7 +1608,7 @@ export async function refreshRaccoonCredential(
 
   let response: Response
   try {
-    response = await fetch(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/refresh`, {
+    response = await credentialFetch(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: credential.refreshToken }),
@@ -1798,7 +1799,7 @@ export async function exchangeRaccoonAuthorizationCode(
 ): Promise<ProviderCredential> {
   let response: Response
   try {
-    response = await fetch(
+    response = await credentialFetch(
       `${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}${RACCOON_AUTHORIZE_EXCHANGE_PATH}`,
       {
         method: 'POST',

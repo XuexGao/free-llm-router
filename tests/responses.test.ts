@@ -32,18 +32,21 @@ test('🔴 Responses 的 `tools` 是**扁平**的，必须转成 Chat 的嵌套�
   assert.equal(tools[0]!.name, undefined, '顶层不该有 name')
 })
 
-test('⚠️ 非 function 类型的工具必须丢弃（上游不支持，发过去会整个 400）', () => {
-  const chat = toChatBody({
+test('⚠️ 非 function 类型的工具必须明确报错（PR5：不再静默丢弃）', () => {
+  // 旧行为是静默丢弃 web_search / file_search 等托管工具：客户端以为模型
+  // 能搜网/读文件，模型却永远不调用，症状像「模型不听话」无从排查。
+  // PR5 改为明确 400，让客户端知道本网关只支持 function 工具。
+  assert.throws(() => toChatBody({
     input: 'hi',
     tools: [
       { type: 'web_search' },
       { type: 'function', name: 'keep_me', parameters: {} },
-      { type: 'file_search' },
     ],
-  }, 'm')
-  const tools = chat.tools as Array<Record<string, unknown>>
-  assert.equal(tools.length, 1, '只保留 function 类型')
-  assert.equal((tools[0]!.function as Record<string, unknown>).name, 'keep_me')
+  }, 'm'), ResponsesError)
+  assert.throws(() => toChatBody({
+    input: 'hi',
+    tools: [{ type: 'file_search' }],
+  }, 'm'), ResponsesError)
 })
 
 test('🔴 `instructions` 必须转成首条 system（国际版硬要求）', () => {

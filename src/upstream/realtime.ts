@@ -32,6 +32,7 @@ import {
   type Event,
   type MarketExpert,
 } from './events.js'
+import { credentialFetch } from '../providers/outbound.js'
 
 /** 专家召唤间隔（Go 侧实测 `expertSummonGap`，**不要调小**）。 */
 export const EXPERT_SUMMON_GAP_MS = 6000
@@ -224,7 +225,7 @@ export async function realChat(
   }
   if (expertId !== '') headers['X-Expert-Id'] = expertId
 
-  const res = await fetch(`${bases.chat}/v2/chat/completions`, {
+  const res = await credentialFetch(`${bases.chat}/v2/chat/completions`, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),

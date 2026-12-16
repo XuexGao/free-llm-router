@@ -7,6 +7,7 @@
 import { resolveUpstream, type Env } from '../env.js'
 import { DEFAULT_PROVIDER, LEGACY_PROVIDER } from '../providers/index.js'
 import { cliChatHeaders, deriveDeviceId } from '../upstream/headers.js'
+import { credentialFetch } from '../providers/outbound.js'
 
 /** 模型目录单条（OpenAI 兼容形状）。 */
 export interface OpenAiModel {
@@ -86,7 +87,7 @@ export async function listModels(
   const machineId = await deriveDeviceId(ctx.uid, 'machine')
   const sessionId = await deriveDeviceId(ctx.uid, 'session')
 
-  const res = await fetch(`${bases.chat}/v3/config`, {
+  const res = await credentialFetch(`${bases.chat}/v3/config`, {
     method: 'GET',
     headers: cliChatHeaders({
       uid: ctx.uid,

@@ -283,9 +283,9 @@ test('🔴 算术必须挡住代码注入（全部抛错，不是算错）', () 
     'new Date()',
   ]
   for (const payload of payloads) {
+    // 不传 error 谓词（node 类型不接受 undefined 谓词），只保留失败信息
     assert.throws(
       () => evalArithmetic(payload),
-      undefined,
       `${payload} 必须抛错（它被当成表达式求值了）`,
     )
   }

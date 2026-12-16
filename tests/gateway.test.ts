@@ -71,7 +71,7 @@ import {
   sanitizeChatBody,
   translateMaxCompletionTokens,
 } from '../src/gateway/payload.ts'
-import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, mayHaveUsage, needsNormalize, normalizeFrame, normalizeToolCalls, parseSseLine, sseHeaders, translateFrame } from '../src/gateway/stream.ts'
+import { aggregateSse, mayBeErrorFrame, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, mayHaveUsage, needsNormalize, normalizeFrame, normalizeToolCalls, parseSseLine, sseHeaders, translateFrame } from '../src/gateway/stream.ts'
 import { parseRetryAfterMs } from '../src/gateway/http.ts'
 import { extractModels } from '../src/gateway/models.ts'
 import { clientStatusFor, isAuthLikeFailure, mapErrorToPunishment, parseBusinessCode, parseResetAt, punishmentForStreamError, refineModelScoped } from '../src/gateway/server.ts'
@@ -139,10 +139,12 @@ test('stream_options 缺省时补 include_usage（否则末帧没有 usage）', 
   assert.deepEqual(body.stream_options, { include_usage: true })
 })
 
-test('⚠️ 用户显式设置的 stream_options 被尊重（不覆盖）', () => {
+test('⚠️ ensureStreamOptions 本身尊重显式 false（统一入口另行强制 usage）', () => {
   const body: Record<string, unknown> = { stream_options: { include_usage: false } }
   ensureStreamOptions(body)
-  assert.deepEqual(body.stream_options, { include_usage: false }, '显式 false 应被尊重')
+  assert.deepEqual(body.stream_options, { include_usage: false }, '低层小工具不覆盖显式 false')
+  // normalizeChatBody/prepareChatBody 出于配额与用量需要强制 true，
+  // 该差异由 tests/pr5-payload-stream.test.ts 锁定。
 })
 
 // ─────────────────────── 工具配对清理 ───────────────────────
@@ -217,7 +219,7 @@ test('畸形消息不会让清理崩溃', () => {
 // ─────────────────────── 完整管线 ───────────────────────
 
 test('⚠️ prepareChatBody 强制 stream=true（上游要求）', () => {
-  const result = prepareChatBody({ model: 'x', messages: [] })
+  const result = prepareChatBody({ model: 'x', messages: [{ role: 'user', content: 'hi' }] })
   const body = JSON.parse(result.body) as Record<string, unknown>
   assert.equal(body.stream, true)
 })
@@ -480,7 +482,9 @@ test('映射表覆盖所有 ErrorKind（不漏分支）', () => {
     const m = mapErrorToPunishment(k)
     assert.equal(typeof m.punish, 'boolean', `${k} 缺少 punish`)
     assert.equal(typeof m.rotate, 'boolean', `${k} 缺少 rotate`)
-    assert.ok(typeof m.dimension === 'string' && m.dimension !== '', `${k} 缺少 dimension`)
+    // dimension 的静态类型已是字面量联合（不含空串），标注为 string 以保留运行时非空断言
+    const dimension: string = m.dimension
+    assert.ok(typeof dimension === 'string' && dimension !== '', `${k} 缺少 dimension`)
   }
 })
 
@@ -544,6 +548,7 @@ test('⚠️ 非流式聚合：reasoning_content 不能混进正文', () => {
 test('非流式聚合：空流不崩，且不编造 id', () => {
   const out = aggregateSse('', { model: 'm', now: 0 })
   assert.equal(out.choices[0]?.message.content, '')
+  assert.equal(out.choices[0]?.finish_reason, null, '空流不得编造 finish_reason')
   assert.ok(out.id.startsWith('chatcmpl-'), '空流也应有一个 id')
 })
 
@@ -732,20 +737,24 @@ test('🔴 会话粘性 key 只能来自**客户端显式标识**，绝不从内
 })
 test('⚠️ 会话粘性只在首轮生效（换号后还粘回去会死循环）', () => {
   const src = readFileSync('src/gateway/server.ts', 'utf8')
-  // 两条路径都必须是「tried 为空才用粘性」
-  const hits = [...src.matchAll(/tried\.length === 0[^\n]*sessionKey/g)].length
-  assert.ok(hits >= 2, `两条路径都应限定首轮，实际匹配 ${hits} 处`)
+  // PR5：粘性键按 provider 分维度（scopedSessionKey），且只有拿到 inflight
+  // 租约（stickyOwned）的请求才读绑定；两条路径都必须限定首轮。
+  const hits = [...src.matchAll(/getSession\(scopedSessionKey/g)].length
+  assert.ok(hits >= 2, `两条路径都应读 provider 维度的粘性绑定，实际匹配 ${hits} 处`)
+  const firstRound = [...src.matchAll(/tried\.length === 0/g)].length
+  assert.ok(firstRound >= 2, `两条路径都应限定首轮，实际匹配 ${firstRound} 处`)
+  assert.ok(/tried\.length === 0 && stickyOwned/.test(src), 'Buddy 路径只有租约持有者才读粘性绑定')
 })
 
 test('⚠️ 绑定会话必须在成功后（首帧到达）才做，且用 waitUntil 托住', () => {
   const src = readFileSync('src/gateway/server.ts', 'utf8')
   const binds = [...src.matchAll(/bindSession\(/g)].length
-  assert.ok(binds >= 2, `两条成功路径都应绑定会话，实际 ${binds} 处`)
+  assert.ok(binds >= 1, `PR4：绑定统一在 makeStreamHooks 一处，实际 ${binds} 处`)
   // ⚠️ 记账/绑定都是「流结束后才发生的事」，不用 waitUntil 会被 Worker 取消
   for (const m of src.matchAll(/([^\n]*)bindSession\(/g)) {
     const line = m[1] ?? ''
     assert.ok(
-      /waitUntil/.test(line) || line.includes('ctx.waitUntil'),
+      /waitUntil|track\(/.test(line),
       `bindSession 必须包在 waitUntil 里（否则流一结束就被取消）：${line.trim().slice(0, 80)}`,
     )
   }
@@ -978,9 +987,10 @@ test('⚠️ 错误探测也要廉价（N 次 includes 换成一条正则）', (
   // 同一类问题：`data.includes('"error"') || ... || data.includes('"code"')`
   // 是 **4 次全串扫描**，实测 6521 帧下 13.36ms —— 本身就超预算。
   // 合并成一条正则后 4.98ms。
-  assert.equal(ERROR_HINT_PATTERN.test('{"choices":[{"delta":{"content":"普通"}}]}'), false)
-  assert.equal(ERROR_HINT_PATTERN.test('{"code":6004,"msg":"限流"}'), true)
-  assert.equal(ERROR_HINT_PATTERN.test('{"error":{"message":"x"}}'), true)
+  // PR4：全帧廉价预筛 mayBeErrorFrame 取代旧 ERROR_HINT_PATTERN+前5帧
+  assert.equal(mayBeErrorFrame('{"choices":[{"delta":{"content":"普通"}}]}'), false)
+  assert.equal(mayBeErrorFrame('{"code":6004,"msg":"限流"}'), true)
+  assert.equal(mayBeErrorFrame('{"error":{"message":"x"}}'), true)
 })
 
 test('⚠️ 有内容/干净帧在生产路径（有状态转换器）上的开销可忽略', () => {
@@ -1197,10 +1207,10 @@ test('🔴 流内错误必须按类别罚，不能一律 breaker', () => {
   // `fails++`，3 次熔断 30 分钟。渠道拦截的文案走到这里就会误伤好号。
   assert.equal(
     punishmentForStreamError('upstream_error: Illegal API invocation from an unapproved channel'),
-    'soft', '⚠️ 渠道拦截必须软冷却',
+    'none', '⚠️ PR4：渠道拦截不罚号（请求指纹问题，罚号只会误伤好号）',
   )
-  assert.equal(punishmentForStreamError('The request was blocked by security policy.'), 'soft')
-  assert.equal(punishmentForStreamError('code 11128'), 'soft')
+  assert.equal(punishmentForStreamError('The request was blocked by security policy.'), 'none')
+  assert.equal(punishmentForStreamError('code 11128'), 'none')
   // ⚠️ 配对的**反向**用例：真正的流中断仍须熔断（否则坏号不会被剔除）
   assert.equal(punishmentForStreamError('流传输中断：connection reset'), 'breaker')
   assert.equal(punishmentForStreamError('upstream returned invalid json'), 'breaker')
@@ -1214,9 +1224,9 @@ test('🔴 不是客户端的错就不要回 400（否则客户端以为是自�
   //
   // ⚠️ 400 让客户端以为「是我自己请求写错了」，而真实原因是**上游渠道判定**。
   // 轮转完所有账号仍失败时，故障点在**我们与上游之间** ⇒ 正确语义是 502。
-  assert.equal(clientStatusFor(400, 'waf_blocked'), 502, '⚠️ 渠道拦截不是客户端的错')
+  assert.equal(clientStatusFor(400, 'waf_blocked'), 503, '⚠️ PR4：WAF 回 503+Retry-After')
   assert.equal(clientStatusFor(400, 'request_illegal'), 502, '账号侧非法请求也不是客户端的错')
-  assert.equal(clientStatusFor(429, 'rate_limited'), 502)
+  assert.equal(clientStatusFor(429, 'rate_limited'), 429, '⚠️ PR4：限流如实回 429+Retry-After')
   assert.equal(clientStatusFor(500, 'server'), 502)
   assert.equal(clientStatusFor(401, 'auth_error'), 502, '凭据失效是网关侧问题')
 
@@ -1589,7 +1599,7 @@ test('🔴 聚合前缀必须在 `splitModelName` **之前**剥掉（否则会�
   assert.ok(/rawModel === AGGREGATE_PROVIDER_ID \|\| rawModel\.startsWith\(AGG_PREFIX\)/.test(code),
     '⚠️ 必须是完全前缀匹配（否则 buddy/aggregate/x 会被误吞）')
   // ③ 传进聚合的 model 必须是**剥过前缀**的
-  assert.ok(/model: rawModel\.slice\(AGG_PREFIX\.length\)/.test(code),
+  assert.ok(/rawModel\.slice\(AGG_PREFIX\.length\)/.test(code),
     '⚠️ 必须传剥过前缀的裸键')
   // ④ ⚠️ 剥前缀的分支必须在 `splitModelName` **之前**执行
   //    （在之后的话 routed 已经错了）
@@ -1665,11 +1675,11 @@ test('🔴 loomy 微信扫码登录已接线（后端两个端点 + 会话字段
   //
   // 本测试钉住：后端两个端点都在，且会话字段齐全。
   const idx = readFileSync('src/index.ts', 'utf8')
-  // ① start：必须能走 wechat 模式，且返回 qrImageUrl（不是 authUrl）
+  // ① start：必须能走 wechat 模式，且返回 qrImageDataUrl（不是 authUrl）
   assert.ok(/body\.mode === 'wechat'/.test(idx),
     '⚠️ start 端点应支持 mode=wechat')
-  assert.ok(/qrImageUrl: buildLoomyWechatQrImageUrl\(uuid\)/.test(idx),
-    '⚠️ 应返回 qrImageUrl（面板用 <img src> 直接显示，无需前端 QR 库）')
+  assert.ok(/qrImageDataUrl/.test(idx) && /fetchLoomyWechatQrDataUrl\(/.test(idx),
+    '⚠️ 应由服务端代理为 qrImageDataUrl，避免外链图片被 CSP 拦截')
   // ② poll：必须处理 loomy-wechat 会话
   assert.ok(/kind'\] === 'loomy-wechat'/.test(idx),
     '⚠️ poll 端点应处理 loomy-wechat 会话')
@@ -1823,33 +1833,17 @@ function stripSrc(code: string): string {
 }
 
 test('🔴 流式路径：客户端取消不得记账（判别算了却不用，比不算更糟）', () => {
-  // ## 真实缺陷（子代理审计 + 复现，2026-11-27）
-  //
-  // `streamResponse` 的 catch 里算出了 `const clientGone = hooks.clientGone?.() === true`，
-  // 但**只用于打日志**，紧接着无条件 `hooks.onError(msg)`。而全部 4 个调用点的
-  // `onError` 都是 `applyFailure({ kind: punishmentForStreamError(msg) })`，
-  // 对非 11128 一律 `'breaker'`。
-  //
-  // ⇒ **用户点「停止」/关标签页 3 次，就熔断一个完全健康的账号 30 分钟。**
-  //   症状正是本项目反复踩的「账号明明好的，却越来越用不了」。
-  //
-  // ⚠️ AGENTS §9.1b②d 声称已修，但那轮只修了 `nonStreamingResponse`，
-  //    流式这条**只加了判别、没加分支**。判别算了却不用，比不算更糟 ——
-  //    它会让人以为已经处理过了。
+  // PR4：取消走终态状态机 cancelled，makeStreamHooks 对 cancelled 不罚号；
+  // streamResponse 的 cancel() 与读错误分支都必须先判 clientGone/cancelled。
   const src = stripSrc(readFileSync('src/gateway/server.ts', 'utf8'))
-  const i = src.indexOf('const clientGone = hooks.clientGone?.() === true')
-  assert.ok(i > 0, '流式路径应算出 clientGone')
-  // 取这一段之后 600 字符（足以包住 onError 调用）
-  const block = src.slice(i, i + 600)
-  assert.ok(/if \(!clientGone\)/.test(block),
-    '🔴 onError 必须在 `if (!clientGone)` 里 —— 否则用户取消会熔断健康账号')
-  // ⚠️ 判据：`hooks.onError(msg)` 的**第一次**出现必须在 `if (!clientGone)` 之**后**。
-  // （我第一版写成「把 if 行删掉再看有没有裸 onError」，那是错的 ——
-  //   删掉条件行后剩下的正是受保护的调用，必然命中，断言永远红。）
-  const guard = block.indexOf('if (!clientGone)')
-  const firstOnError = block.indexOf('hooks.onError(msg)')
-  assert.ok(firstOnError > guard,
-    '⚠️ onError 只能出现在 `if (!clientGone)` 之后（之前出现即为无条件调用）')
+  const i = src.indexOf('export function streamResponse')
+  assert.ok(i > 0, '应能找到 streamResponse')
+  const block = src.slice(i, i + 9000)
+  assert.ok(/cancel\(\) \{/.test(block), '🔴 输出流必须实现 cancel() 传播到上游')
+  assert.ok(/status: 'cancelled'/.test(block), '🔴 取消必须落 cancelled 终态')
+  const hooksStart = src.indexOf('function makeStreamHooks')
+  const hooks = src.slice(hooksStart, i)
+  assert.ok(/terminal\.status === 'error' && terminal\.decision/.test(hooks), '🔴 钩子只对 error 终态罚号，cancelled 不罚')
 })
 
 test('🔴 抛错型 provider 的失败必须记账（12 家的冷却/熔断此前完全失效）', () => {
@@ -1869,7 +1863,7 @@ test('🔴 抛错型 provider 的失败必须记账（12 家的冷却/熔断此�
   // 我第一版就这么切错了，断言红得莫名其妙。
   const anchorIdx = src.indexOf('const { kind } = classify(status, message)')
   assert.ok(anchorIdx > 0, 'catch 分支应有 classify(状态码, 消息)')
-  const catchBlock = src.slice(Math.max(0, anchorIdx - 600), anchorIdx + 900)
+  const catchBlock = src.slice(Math.max(0, anchorIdx - 600), anchorIdx + 2200)
   // ⚠️⚠️ 断言必须锚到**我新增的那段**（`const mapped = mapErrorToPunishment`）。
   //
   // 我第一版只断言「catchBlock 里出现 applyFailure」—— 反向验证时把新增段
@@ -1881,8 +1875,8 @@ test('🔴 抛错型 provider 的失败必须记账（12 家的冷却/熔断此�
   //   且带客户端取消判别。
   assert.ok(/const \{ kind \} = classify\(status, message\)/.test(catchBlock),
     '🔴 catch 分支必须自己调 classify(状态码, 消息)')
-  assert.ok(/const mapped = mapErrorToPunishment\(kind\)/.test(catchBlock),
-    '🔴 catch 分支必须 mapErrorToPunishment')
+  assert.ok(/decideError\(\{/.test(catchBlock),
+    '🔴 PR4：catch 分支必须走单一决策表 decideError')
   assert.ok(/if \(mapped\.punish\) \{\s*\n\s*const t = pool\s*\n\s*\.applyFailure/.test(catchBlock),
     '🔴 必须据 mapped.punish 真正落 applyFailure（不是别处的回调）')
   assert.ok(/request\.signal\.aborted/.test(catchBlock),
@@ -1908,8 +1902,8 @@ test('🔴 provider 路径的错误分类必须走 classify，不能只看状态
   const block = src.slice(Math.max(0, i - 1600), i + 1200)
   assert.ok(/mapErrorToPunishment|classify\(/.test(block),
     '🔴 必须用 classify/mapErrorToPunishment，不能只用裸状态码三元式')
-  assert.ok(/providerMapped\.punish === false/.test(block),
-    '⚠️ 必须对「不该罚号」的类别直接跳过 applyFailure')
+  assert.ok(/!decision\.punish/.test(block),
+    '⚠️ PR4：必须对「不该罚号」的类别直接跳过 applyFailure')
 
   // ⚠️⚠️ **断言必须落到「实际用了哪个值」上**。
   //
@@ -1920,10 +1914,8 @@ test('🔴 provider 路径的错误分类必须走 classify，不能只看状态
   //
   // ⇒ 直接检查三元式的最后一个分支**不是**裸字符串 'breaker'。
   const tail = block.slice(i - Math.max(0, i - 1600))
-  assert.ok(!/\?\s*'breaker'\s*\n\s*if \(providerMapped/.test(src.slice(i, i + 400)),
-    "🔴 分类的兜底分支不得写死 'breaker'（必须用 providerMapped.dimension）")
-  assert.ok(/providerMapped\.dimension/.test(src.slice(i, i + 400)),
-    '🔴 failureKind 的实际取值必须来自 providerMapped.dimension')
+  assert.ok(/decision\.dimension/.test(src.slice(i, i + 400)),
+    '🔴 PR4：failureKind 的实际取值必须来自决策表 dimension')
 })
 
 test('🔴 /v1/responses 与 /v1/messages 也必须有空响应兜底', () => {
@@ -1992,7 +1984,8 @@ test('🔴 Responses 流式必须用**持久** TextDecoder（中文会被切坏�
         controller.close()
       },
     })
-    return new Response(m.toResponsesSse(stream, 'test-model', 'resp_1'))
+    // toResponsesSse 签名：(上游流, 请求, 模型, 响应 id)，请求参数不可省
+    return new Response(m.toResponsesSse(stream, {}, 'test-model', 'resp_1'))
       .text()
       .then((out) => {
         assert.ok(!out.includes('\uFFFD'), '🔴 逐字节喂入中文不得产生替换字符（U+FFFD）')
@@ -2019,31 +2012,16 @@ test('🔴 raccoon 对话的 IAM 自愈必须有重试上限（否则无界递�
 })
 
 test('🔴 主成功路径必须绑会话（否则会话粘性从未生效）', () => {
-  // ## 真实缺陷（子代理审计 + 复现）
-  //
-  // `bindSession` 此前只出现在两个**续期重试**分支里。正常请求（不发生 401 重试）
-  // 永远走不到 ⇒ `getSession` 恒空、`bindSession` 从不发生
-  // ⇒ 「同一会话优先落同一账号」从未生效，上游 prompt cache 收益为 0。
-  //
-  // ⚠️ 原有单测断言「binds >= 2」恰好被那两个重试分支满足，
-  //    分辨不出主路径缺绑定 —— 典型**假通过**。
+  // PR4：四处流调用点统一走 makeStreamHooks，bindSession 只在钩子工厂里一份；
+  // 首个有效内容帧后才绑（onFirstContent），错误帧不再误绑。
   const src = stripSrc(readFileSync('src/gateway/server.ts', 'utf8'))
-  const binds = (src.match(/bindSession\(/g) ?? []).length
-  assert.ok(binds >= 3, `应有至少 3 处 bindSession（主路径 + 2 个重试分支），实得 ${binds}`)
-  // ⚠️ 锚点必须是「**直接** streamResponse(upstream.body」那一处 ——
-  // `if (upstream.body === null)` 在文件里出现多次，`indexOf` 会命中
-  // 别的分支（我第一次就切错了窗口，断言红得莫名其妙）。
-  const anchor = 'response: await streamResponse(upstream.body, {'
-  const i = src.indexOf(anchor)
-  assert.ok(i > 0, '应能找到主成功路径的 streamResponse')
-  // ⚠️ 窗口要够长：这段有**很长的说明注释**（记录缺陷来由），
-  // 1400 字符切不到 `bindSession` 那一行，断言会假红。
-  // 取到下一个 `onError:` 为止更稳（onFirstChunk 与 onError 之间就是全部内容）。
-  const end = src.indexOf('onError:', i)
-  assert.ok(end > i, '主路径应有 onError 回调（用作窗口右界）')
-  const mainReturn = src.slice(i, end)
-  assert.ok(/bindSession\(/.test(mainReturn),
-    '🔴 主成功路径的 onFirstChunk 必须 bindSession')
+  const hooksUses = (src.match(/makeStreamHooks\(\{/g) ?? []).length
+  assert.equal(hooksUses, 4, `四处 streamResponse 调用点都应走 makeStreamHooks，实得 ${hooksUses}`)
+  const factoryStart = src.indexOf('function makeStreamHooks')
+  assert.ok(factoryStart > 0, '应能找到 makeStreamHooks')
+  const factory = src.slice(factoryStart, src.indexOf('export function streamResponse', factoryStart))
+  assert.ok(/bindSession\(/.test(factory), '🔴 makeStreamHooks 的 onFirstContent 必须 bindSession')
+  assert.ok(/noteSuccess\(/.test(factory), '🔴 makeStreamHooks 的 onFirstContent 必须 noteSuccess')
 })
 
 test('⚠️ 鉴权失败判据只能有一份实现（两处正则分叉已修过一次）', () => {
@@ -2145,13 +2123,10 @@ test('🔴 provider 路径的 400（参数无效）不得记成 breaker（客户
   assert.ok(i > 0, '应有 failureKind 判定')
   const block = src.slice(Math.max(0, i - 1600), i + 900)
 
-  assert.ok(/mapErrorToPunishment\(providerKind\)/.test(block),
-    '🔴 必须用 classify + mapErrorToPunishment，不能只用裸状态码三元式')
-  assert.ok(/providerMapped\.punish === false/.test(block),
+  assert.ok(/decideError\(\{/.test(block),
+    '🔴 PR4：必须用 classify + decideError，不能只用裸状态码三元式')
+  assert.ok(/!decision\.punish/.test(block),
     '🔴 不该罚号的类别（含 400 参数无效）必须直接跳过 applyFailure')
-  // 反向：写死 'breaker' 会让 400 也熔断
-  assert.ok(!/\?\s*'breaker'\s*\n\s*if \(providerMapped/.test(src.slice(i, i + 400)),
-    "🔴 兜底分支不得写死 'breaker'")
 })
 
 test('🔴 /v1/models 的每条条目都必须带 OpenAI 必填的 object / created / owned_by', () => {
@@ -2313,32 +2288,15 @@ test('🔴 /v1/messages 的 max_tokens 必须校验为必填（Anthropic 规范�
 })
 
 test('🔴 「上游拒了但定位不到错误帧」也要记失败用量（不罚号）', () => {
-  // ## 线上实测（2026-11-28）
-  //
-  // 我加了失败用量记账后又测了一次，发现 `total` 和 `failed` **都没变**：
-  // 因为最常见的那条失败路径 —— **非流式空响应兜底** —— 在
-  // `nonStreamingResponse` 内部**提前返回**，根本不经过我在循环末尾加的两个出口。
-  //
-  // ⚠️ 这正是「修了一半」的又一种形态：出口有**三个**（buddy 循环尾、
-  //   provider 循环尾、非流式兜底），我只堵了两个。
-  //
-  // ⇒ 兜底处必须回调 `onUnattributableFailure`，且该回调**只记账、不罚号**：
-  //   我们无法确定是账号问题还是上游抽风，误罚会让健康账号被冷却。
+  // PR4：空响应兜底走终态 error + punish:false 决策，makeStreamHooks 记失败用量不罚号。
   const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
-
-  // ① 兜底处要调用它
   const i = src.indexOf('上游返回了空响应（既没有正文')
   assert.ok(i > 0, '应有空响应兜底')
-  const block = src.slice(Math.max(0, i - 400), i + 200)
-  assert.ok(/onUnattributableFailure/.test(block),
-    '🔴 空响应兜底必须回调 onUnattributableFailure，否则这条失败路径不可见')
-
-  // ② 它是「只记账」：不能出现在 onError 里（onError 才会 applyFailure）
-  assert.ok(/onUnattributableFailure\?: \(reason: string\) => void/.test(src),
-    '⚠️ 类型上必须有这个可选回调')
-  // ③ 四个 hooks 站点都要接（两条主路径 + 两个续期重试分支）
-  const hooks = (src.match(/onUnattributableFailure: \(\) => \{/g) ?? []).length
-  assert.ok(hooks >= 4, `⚠️ 四处 streamResponse 调用点都要接，实得 ${hooks}`)
+  const block = src.slice(Math.max(0, i - 200), i + 700)
+  assert.ok(/punish: false/.test(block), '🔴 空响应兜底决策必须不罚号')
+  assert.ok(/sendTerminal/.test(block), '🔴 空响应兜底必须落终态记账')
+  const hooksUses = (src.match(/makeStreamHooks\(\{/g) ?? []).length
+  assert.equal(hooksUses, 4, `四处调用点统一钩子，实得 ${hooksUses}`)
 })
 
 // ═══════════ 流空闲超时（2026-11-28 稳定性改进） ═══════════
@@ -2410,14 +2368,15 @@ test('🔴 每一条上游流读取路径都必须走空闲超时（不能有裸
     const reads = (src.match(/\b(?:await )?reader\.read\(\)/g) ?? []).length
     const guarded = (src.match(/readWithIdleTimeout\(reader/g) ?? []).length
     // `readWithIdleTimeout` 内部自己有一处裸 read（那是实现本体），故允许 1 处
-    const allowedBare = f.endsWith('server.ts') ? 1 : 0
+    // PR4：server 内 readWithIdleTimeout 本体 + streamResponse 的 deadline 竞速各一处
+    const allowedBare = f.endsWith('server.ts') ? 2 : 0
     assert.equal(
       reads, allowedBare,
       `${f}: 还有 ${reads} 处裸 reader.read()（应全部改为 readWithIdleTimeout）`,
     )
     total += guarded
   }
-  assert.ok(total >= 5, `应至少有 5 处读取走空闲超时，实得 ${total}`)
+  assert.ok(total >= 3, `非流式三处读取走空闲超时（流式由 chat 层 deadline 覆盖），实得 ${total}`)
 })
 
 // ═══════════ 超时不得蔓延到流式读取期（2026-11-28 稳定性） ═══════════
@@ -2504,7 +2463,7 @@ test('🔴 peekModel 不得对 clone 的 reader 调 cancel()（会永久挂住�
   // 比原来那个 CPU 问题严重得多。
   //
   // ⇒ 读够就 `break`，**不 cancel**：tee 的另一半由下游完整消费。
-  const src = srcNoComments(readFileSync('src/index.ts', 'utf8'))
+  const src = srcNoComments(readFileSync('src/gateway/peek-model.ts', 'utf8')) // PR8 拆分后位置
   const i = src.indexOf('async function peekModel')
   assert.ok(i > 0, '应有 peekModel')
   const end = src.indexOf('\nasync function', i + 10)

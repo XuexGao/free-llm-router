@@ -42,6 +42,7 @@ import { handleChatApi } from '../src/chat/api.ts'
 import { chatPartitionName, isChatPartitionName } from '../src/chat/tenant.ts'
 import { nodeSqlAdapter } from '../src/chat/sql-adapter.ts'
 import {
+  acquireToolLease,
   appendMessage,
   countLiveConversations,
   insertConversation,
@@ -49,7 +50,9 @@ import {
   listMessages,
   migrateChat,
   readConversation,
+  releaseToolLease,
   softDeleteConversation,
+  takeToolQuotas,
   truncateFromMessage,
   updateConversation,
 } from '../src/chat/sql.ts'
@@ -173,6 +176,14 @@ function makeStoreStub() {
         }
         return truncateFromMessage(sql, conversationId, messageId, now)
       },
+      // 工具限速/租约同样路由到真实 SQL 实现（PR3 滑动窗口）
+      async takeToolQuotas(now: number, buckets: Parameters<typeof takeToolQuotas>[2]) {
+        return takeToolQuotas(sql, now, buckets)
+      },
+      async acquireToolLease(bucket: string, limit: number, ttlMs: number) {
+        return acquireToolLease(sql, bucket, limit, Date.now(), ttlMs)
+      },
+      async releaseToolLease(id: string) { releaseToolLease(sql, id) },
     },
   }
 }
@@ -220,6 +231,11 @@ function makeEnv(options: { apiKey?: string; credentialKey?: string; subkeys?: R
           rejected: 0, lastAt: 0, lastIp: '', lastModel: '',
         }),
         recordApiKeyUse: async () => undefined,
+        // PR3：鉴权失败限速 + http_get 配额预留（本文件用例不限额，直接放行）
+        checkAuthFailureRate: async () => ({ limited: false, count: 0, retryAfterMs: 0 }),
+        recordAuthFailure: async () => undefined,
+        clearAuthFailures: async () => undefined,
+        reserveApiKeyQuota: async () => ({ ok: true, reservationId: 'test-reservation' }),
       }),
     },
     CHAT_STORE: {
@@ -260,8 +276,15 @@ function req(path: string, options: { method?: string; key?: string; body?: unkn
   })
 }
 
-/** 读 JSON 响应。 */
-async function readJson(response: Response): Promise<Record<string, unknown>> {
+/**
+ * 读 JSON 响应。
+ *
+ * `handleChatApi` 对非聊天路径返回 `undefined`，故这里接受
+ * `Response | undefined` 并先断言非空 —— 若路由意外未命中，
+ * 测试应在这一行明确失败，而不是在读 body 时抛 TypeError。
+ */
+async function readJson(response: Response | undefined): Promise<Record<string, unknown>> {
+  assert.ok(response, '聊天 API 应返回响应（不该是 undefined）')
   return JSON.parse(await response.text()) as Record<string, unknown>
 }
 
@@ -763,6 +786,7 @@ test('🔴 配额满时追加消息必须回 507 且**不删除任何历史**', 
     env,
     '/chat/api/conversations',
   )
+  assert.ok(created, '建会话应返回响应')
   const cid = (await created.json() as { conversation: { id: string } }).conversation.id
 
   // 第一次：写一条 600 字节
@@ -773,6 +797,7 @@ test('🔴 配额满时追加消息必须回 507 且**不删除任何历史**', 
     env,
     `/chat/api/conversations/${cid}/messages`,
   )
+  assert.ok(first, '发消息应返回响应')
   assert.equal(first.status, 201)
 
   // 把上限压到 1000 字节（模拟「配额已满」）—— 用环境变量控制会更真实，
@@ -786,7 +811,8 @@ test('🔴 建会话遇到容量拒绝必须回 507（不是 500，也不是静�
   // 让 DO 桩抛 ChatCapacityError（模拟会话数已满）
   const origGet = env.CHAT_STORE.get.bind(env.CHAT_STORE)
   ;(env.CHAT_STORE as unknown as { get: (n: string) => unknown }).get = (name: string) => {
-    const stub = origGet(name) as Record<string, unknown>
+    // 替身的 idFromName 原样返回分区名字符串，故运行时 name 就是 DurableObjectId 的替身值
+    const stub = origGet(name as unknown as Parameters<typeof origGet>[0]) as Record<string, unknown>
     return new Proxy(stub, {
       get(target, prop: string) {
         if (prop === 'createConversation') {
@@ -807,6 +833,7 @@ test('🔴 建会话遇到容量拒绝必须回 507（不是 500，也不是静�
     env,
     '/chat/api/conversations',
   )
+  assert.ok(res, '建会话应返回响应')
   assert.equal(res.status, 507, '🔴 容量拒绝必须是 507')
   const body = await res.json() as { error?: { code?: string, message?: string } }
   assert.equal(body.error?.code, 'conversation_limit_reached')

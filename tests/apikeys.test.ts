@@ -64,8 +64,9 @@ test('⚠️ 哈希稳定且不可逆（同一输入同哈希，不同输入不�
 test('展示前缀可辨认但不等于明文', () => {
   const k = 'sk-ABCDEF1234567890abcdef1234567890abcdef12'
   const p = keyPrefix(k)
-  assert.equal(p, 'sk-ABCDEF', '前缀 = sk- + 前 6 位')
+  // 先比不等再 assert.equal：后者会把 p 窄化为字面量类型，之后与明文比不等会被判无重叠
   assert.ok(k.startsWith(p) && p !== k, '⚠️ 前缀必须是明文的一部分，但不能等于明文')
+  assert.equal(p, 'sk-ABCDEF', '前缀 = sk- + 前 6 位')
   assert.ok(p.length < 12, '⚠️ 前缀不能过长（否则爆破面变大）')
 })
 
@@ -206,6 +207,7 @@ test('⚠️ normalizeApiKeyRecord：缺 hash/id 的损坏记录必须被丢弃'
 
 test('⚠️ normalizeApiKeyRecord：显式 enabled:false 必须保留', () => {
   const rec = normalizeApiKeyRecord({ id: 'a', hash: 'h', enabled: false })
+  assert.ok(rec !== undefined, '合法记录不应被丢弃')
   assert.equal(rec.enabled, false)
 })
 
@@ -306,12 +308,13 @@ test('⚠️ 从未统计过（windowStart=0）时：滚动窗口不重置，累
 
 test('resetUsageWindow 清零计数但保留诊断信息', () => {
   const u = {
-    windowStart: 1, requests: 50, inputTokens: 10, outputTokens: 20,
+    windowStart: 1, requests: 50, inputTokens: 10, outputTokens: 20, reservedTokens: 7,
     rejected: 3, lastAt: 999, lastIp: '1.2.3.4', lastModel: 'm',
   }
   const r = resetUsageWindow(u, 5000)
   assert.equal(r.requests, 0)
   assert.equal(r.inputTokens, 0)
+  assert.equal(r.reservedTokens, 0, '预留 token 也必须清零')
   assert.equal(r.rejected, 0)
   assert.equal(r.windowStart, 5000, '新窗口起点必须是 now')
   // ⚠️ 诊断信息要留住：它是排查「上一窗口发生了什么」的唯一线索

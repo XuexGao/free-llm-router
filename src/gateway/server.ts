@@ -25,10 +25,10 @@
  */
 
 import { resolveMaxRequestBytes, resolveUpstream, type Env } from '../env.js'
-import { classify, type ErrorKind } from '../upstream/client.js'
+import { classify, decideError, readTextCapped, redactErrorText, type ErrorDecision, type ErrorKind } from '../upstream/client.js'
 import { deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
-import { prepareChatBody, requestHasImage, sanitizeChatBody } from './payload.js'
-import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, mayHaveUsage, parseSseLine, sseHeaders, translateFrame } from './stream.js'
+import { normalizeChatBody, prepareChatBody, requestHasImage, sanitizeChatBody } from './payload.js'
+import { SseParser, aggregateSse, findUpstreamError, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, heartbeatFrame, mayBeErrorFrame, mayHaveUsage, parseSseText, sseHeaders } from './stream.js'
 import { jsonError, parseRetryAfterMs, readJsonCapped } from './http.js'
 import {
   DEFAULT_PROVIDER,
@@ -41,7 +41,7 @@ import {
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
 import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
 // ⚠️ 续期单飞闸门（跨供应商）：同一账号并发续期会互相作废一次性 RT。
-import { withRefreshGate } from '../providers/refresh-gate.js'
+import { refreshAndPersist } from '../providers/refresh-service.js'
 import { bindBuddy } from '../providers/buddy.js'
 import {
   AGGREGATE_AUTO,
@@ -55,10 +55,11 @@ import {
 import { splitModelName, type ProviderCredential } from '../providers/types.js'
 // ⚠️ 模型白名单的**权威校验**在 handleChatCompletions 里（peek 只读前 64 KiB，可被绕过）。
 import { modelAllowed } from '../store/apikeys.js'
-import { settleUsage, type SubkeyContext } from './authz.js'
+import { estimateRequestTokens, releaseQuota, reserveQuota, settleUsage, type SubkeyContext } from './authz.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import type { UsageRecord } from '../store/usage.js'
+import { credentialFetch } from '../providers/outbound.js'
 
 /**
  * **流空闲超时**：上游多久没有送出任何字节就判定为挂住。
@@ -88,7 +89,7 @@ export const STREAM_IDLE_TIMEOUT_MS = 120_000
  * ## 🔴 为什么必须有（真实缺陷，2026-12-13，后端审计 P1）
  *
  * `STREAM_IDLE_TIMEOUT_MS` 只包住**读体**循环（`readWithIdleTimeout`），
- * 而 `await fetch(...)` / `await provider.chat(...)` 这一行**完全没有上限**。
+ * 而 `await credentialFetch(...)` / `await provider.chat(...)` 这一行**完全没有上限**。
  *
  * 上游若「接受了 TCP/QUIC 连接但永不发响应头」（网关排队、节点半死、连接半开），
  * 那个 await 就一直挂着：Workers 对 HTTP 请求**没有硬墙钟**
@@ -203,74 +204,14 @@ export async function readWithIdleTimeout(
 /** 单次请求最多换号次数（Go 侧 `MaxRotate` 默认 3）。 */
 export const MAX_ROTATE = 3
 
-/** 上游错误类别 → 账号池的惩罚维度。 */
+/** 上游错误类别 → 惩罚/换号（单一决策表的兼容包装，PR4）。 */
 export function mapErrorToPunishment(kind: ErrorKind): {
   punish: boolean
   dimension: 'soft' | 'hard' | 'breaker' | 'degrade' | 'session_dead' | 'model'
-  /** 该错误是否值得**换号重试**。 */
   rotate: boolean
 } {
-  switch (kind) {
-    // 限流：可能是账号级（14017）或模型级（6004）—— 调用方用错误码进一步区分
-    case 'rate_limited':
-      return { punish: true, dimension: 'soft', rotate: true }
-    // 该后端无此模型：模型级负缓存，换号**可能**有用（不同号挂不同后端）
-    case 'model_unavailable':
-      return { punish: true, dimension: 'model', rotate: true }
-    // 余额耗尽：硬冷却到次日 04:00，换号有用
-    case 'credit_exhausted':
-      return { punish: true, dimension: 'hard', rotate: true }
-    // WAF（HTTP 403 无信封）：账号级软冷却；但可能是 IP 级（详见 AGENTS.md §2.6），换号无用
-    case 'waf_blocked':
-      return { punish: true, dimension: 'soft', rotate: false }
-    // ⚠️ 渠道指纹被拒（业务码 11128）：**不罚账号、不换号、不触发 IP 判定**。
-    //
-    // ## 为什么连软冷却都不该做（实测缺陷，用户报两处 503）
-    //
-    // `11128 "unapproved channel"` 说的是**这个请求的渠道指纹**不被认可。
-    // 它有两种可能来源：
-    //   A. 我们的指纹本身有问题（版本 / 头部不对）⇒ **所有账号都会命中**，
-    //      罚任何一个账号都毫无意义（换个号还是同样指纹）；
-    //   B. 上游对某个账号的风控升级 ⇒ 那才该罚该账号。
-    //
-    // ⚠️ A 是最可能的情形，而旧实现（把它当 `waf_blocked` / `request_illegal`）
-    // 会**惩罚本来健康的账号**，制造两个假故障：
-    //   ① 账号逐个进软冷却 ⇒ 客户端看到「1 个账号都在冷却中，约 30 分钟后恢复」；
-    //   ② 每次命中都被记成「IP 级 403」⇒ 凑够 `WAF_IP_THRESHOLD = 2`
-    //      就**误报「出口 IP 被 WAF 拦截」并全局停服**
-    //      （用户报「两个都是正常的，但显示 IP 被拦」）。
-    //
-    // ⇒ 正确处置：**如实把错误返回给客户端**，同时**不再轮转**
-    //（换号无用，只会把同样的渠道判定打给更多账号）。
-    // 这也解释了用户说的「有的软件能用、有的不能」——
-    // 差别在**请求指纹**，不在账号。
-    case 'channel_blocked':
-      return { punish: false, dimension: 'soft', rotate: false }
-    // 请求非法：强信号，直接禁用；换号无用（同样的非法请求）
-    case 'request_illegal':
-      return { punish: true, dimension: 'breaker', rotate: false }
-    // session 死亡：连续 3 次才禁用；换号有用
-    case 'session_dead':
-      return { punish: true, dimension: 'session_dead', rotate: true }
-    // 5xx：喂熔断；换号有用
-    case 'server':
-      return { punish: true, dimension: 'breaker', rotate: true }
-    // 鉴权失败：续期凭据后重试，**不罚号**（换号可能有用）
-    case 'auth_error':
-      return { punish: false, dimension: 'soft', rotate: true }
-    // 参数类：**不换号**（换号会重放同样的非法请求，放大风控）
-    case 'context_exceeded':
-    case 'image_invalid':
-      return { punish: false, dimension: 'soft', rotate: false }
-    // 网络层：抖动量，不构成「这个号坏了」的证据；也不该立刻换号（可能是本地出口抖动）
-    case 'network':
-      return { punish: false, dimension: 'soft', rotate: false }
-    case 'not_found':
-    case 'already_done':
-    case 'unsupported':
-    case 'unknown':
-      return { punish: false, dimension: 'soft', rotate: false }
-  }
+  const d = decideError({ kind })
+  return { punish: d.punish, dimension: d.dimension, rotate: d.rotate }
 }
 
 /**
@@ -293,40 +234,44 @@ export function mapErrorToPunishment(kind: ErrorKind): {
  * 这两类如实回 400，否则客户端会一直重试同一个必然失败的请求。
  */
 /**
- * **流内错误**（HTTP 头已发出、错误出现在 SSE 帧里）该罚哪个维度。
+ * **流内错误**的完整决策：先分类文案，再走单一决策表。
  *
- * ## ⚠️ 为什么不能一律 `breaker`（实测缺陷，用户报「账号是好的但用不了」）
- *
- * 流内错误的文本里带着上游的业务码/文案。原实现**一律**按 `breaker` 记账 ⇒
- * `fails++`，**3 次就熔断账号 30 分钟**。
- *
- * 但其中的**渠道拦截**（`11128 "unapproved channel"`）与账号好坏**无关** ——
- * 它是**请求指纹**被判不认可。于是好账号会被逐个熔断，
- * 表现为「账号明明都是好的，却越来越用不了」。
- *
- * ## 判据
- *
- * - 文案含渠道/风控关键词（`unapproved channel` / `security policy` / `11128`）
- *   ⇒ `soft`（账号级软冷却，短期退避，不是熔断）；
- * - 其余（真的流中断、未知错误）⇒ 维持 `breaker`。
- *
- * ⚠️ 这里按**文案**判定而不是按 `kind`：流内错误在 `onError` 回调里
- * 拿到的只有一句 `message`，没有结构化的错误类别。
+ * 流内错误只有文案（可能带业务码），用 `classify(0, message)` 还原类别：
+ * 渠道拦截/内容审查/参数类不罚号，额度/限流按维度罚，真正的流中断
+ * （分类为 unknown/network）按 breaker 罚 —— 与旧「一律 breaker」的区别
+ * 是不再误伤渠道/审查这类与账号无关的错误。
  */
-export function punishmentForStreamError(message: string): 'soft' | 'breaker' {
-  return /unapproved channel|security policy|11128|安全策略/i.test(message) ? 'soft' : 'breaker'
+export function decisionForStreamError(message: string): ErrorDecision {
+  const { kind } = classify(0, message)
+  if (kind === 'unknown' || kind === 'network') {
+    return { rotate: false, punish: true, dimension: 'breaker', clientStatus: 502, acceptedUnknown: true }
+  }
+  const d = decideError({ kind, phase: 'stream' })
+  // 流已开始，换号无从谈起（半截回答不能拼另一个账号的）
+  return { ...d, rotate: false }
+}
+
+/** 流内错误罚哪个维度（兼容包装；不罚号返回 'none'）。 */
+export function punishmentForStreamError(message: string): 'soft' | 'breaker' | 'hard' | 'model' | 'session_dead' | 'none' {
+  const d = decisionForStreamError(message)
+  if (!d.punish) return 'none'
+  return d.dimension === 'degrade' ? 'soft' : d.dimension
 }
 
 /**
- * 该供应商是否已被**用户在面板里关闭**。
+ * 上游错误 → **返回给客户端的** HTTP 状态码（单一决策表）。
  *
- * ## 语义（用户 2026-10-07 明确）
- *
- * 「关闭」= **彻底关掉**：模型从 `/v1/models` 消失，**且拒绝路由到它**。
- * 故判据读**服务端**设置（DO storage），不是浏览器 localStorage。
- *
- * ⚠️ **读失败一律按「没关」处理**：设置只是偏好，不该因为读不到它
- * 就让**所有**请求 403 —— 那会把一个小故障放大成全面不可用。
+ * 不是客户端的错就不回 400（渠道/鉴权/账号侧非法都是网关与上游之间
+ * 的事，回 400 会让客户端以为自己请求写错）；确实是请求内容的
+ * （参数/上下文/图片/审查）如实回 400；限流/额度回 429 并带
+ * Retry-After，让 SDK 正确退避而不是立刻重试。
+ */
+export function clientStatusFor(upstreamStatus: number, kind: ErrorKind | string): number {
+  return decideError({ kind: kind as ErrorKind, httpStatus: upstreamStatus }).clientStatus
+}
+
+/**
+ * 该供应商是否已被**用户在面板里关闭**（读失败按「没关」处理，避免小故障放大）。
  */
 async function isProviderClosedByUser(env: Env, providerId: string): Promise<boolean> {
   try {
@@ -336,17 +281,6 @@ async function isProviderClosedByUser(env: Env, providerId: string): Promise<boo
   } catch {
     return false
   }
-}
-
-export function clientStatusFor(upstreamStatus: number, kind: ErrorKind | string): number {
-  // 上游 5xx ⇒ 网关上必然是 502
-  if (upstreamStatus >= 500) return 502
-  // 确实是「请求内容」的问题 ⇒ 如实回 400（客户端改请求才有用）
-  if (kind === 'context_exceeded' || kind === 'image_invalid') return 400
-  // 鉴权类：上游凭据问题，不是客户端的错
-  if (kind === 'auth_error') return 502
-  // 其余（渠道拦截 / 限流 / 模型不可用 / 未知）都归为网关侧故障
-  return 502
 }
 
 /**
@@ -446,27 +380,39 @@ interface Candidate {
  * 但真正的 CPU 杀手是**每帧**的净化（见 `stream.ts`），不是这个
  * 每请求只跑一次的函数。
  */
-async function deriveSessionKey(rawBody: unknown): Promise<string> {
+export async function deriveSessionKey(rawBody: unknown, tenantId = 'master'): Promise<string> {
   if (rawBody === null || typeof rawBody !== 'object') return ''
   const body = rawBody as Record<string, unknown>
 
   // ① `user` 字段（最可靠，规范里就是干这个的）
   const user = body.user
   if (typeof user === 'string' && user.trim() !== '') {
-    return `u:${(await sha256Hex(user.trim())).slice(0, 32)}`
+    // PR5：粘性键必须绑租户（子密钥 id / 主密钥），否则不同子密钥用同一个
+    // `user` 值会互相碰撞、共用同一账号绑定（跨租户串话与惊群）。
+    return `u:${(await sha256Hex(`${tenantId}\u0000user\u0000${user.trim()}`)).slice(0, 32)}`
   }
 
   // ② 部分客户端显式带的会话 id（snake_case 与 camelCase 都认）
   for (const key of ['conversation_id', 'conversationId']) {
     const v = body[key]
     if (typeof v === 'string' && v.trim() !== '') {
-      return `c:${(await sha256Hex(v.trim())).slice(0, 32)}`
+      return `c:${(await sha256Hex(`${tenantId}\u0000conversation\u0000${v.trim()}`)).slice(0, 32)}`
     }
   }
 
   // ⚠️ **没有显式会话标识 ⇒ 不做粘性**。
   // 绝不回落到「内容指纹」—— 那会把独立请求误判成同一会话（见上方说明）。
   return ''
+}
+
+/**
+ * 会话粘性键的 provider 维度（PR5）。
+ *
+ * 同一会话在不同供应商上绑定的账号互不相关；不分维度时后一家 bindSession
+ * 会覆盖前一家的绑定，回到前一家又粘到不存在/不相关的 uid 上。
+ */
+export function sessionKeyForProvider(sessionKey: string, providerId: string): string {
+  return sessionKey === '' ? '' : `${sessionKey}|p:${providerId}`
 }
 
 /** SHA-256 → 小写 hex（WebCrypto）。 */
@@ -498,6 +444,10 @@ async function pickCandidate(
 /** 网关处理结果。 */
 export interface GatewayResult {
   response: Response
+  /** 最终失败的决策（聚合路径据此决定是否换渠道；成功时缺省）。 */
+  decision?: ErrorDecision
+  /** 最终失败的错误类别（聚合/日志用）。 */
+  errorKind?: string
 }
 
 /**
@@ -706,9 +656,39 @@ export async function handleChatCompletions(
     }
   }
 
+  /*
+   * 🔴 **统一参数归一化**（PR5）：所有路径（buddy / provider / 聚合）在派发前
+   * 共用同一套语义归一化 —— max_completion_tokens、tool_choice 形态、
+   * developer 角色、工具配对、include_usage。此前只有 Buddy 走 prepareChatBody，
+   * provider 路径直展开原始 body，同一请求换一家行为就变、usage 还会缺失少记配额。
+   * 不支持且改变语义的参数在这里明确 400（不占配额、不打上游、不罚账号）。
+   */
+  let normalizedBody: Record<string, unknown>
+  try {
+    normalizedBody = normalizeChatBody(rawBodyRecord)
+  } catch (error) {
+    return {
+      response: jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error'),
+    }
+  }
+
+  /*
+   * 🔴 **配额原子预留**（PR3）：请求体已完整解析、模型白名单已权威校验，
+   * 这时才能按真实 body 估算 token 并占额。判定与占用在 DO 内同段完成，
+   * 并发请求打不穿 maxRequests/maxTokens；失败/取消路径 releaseQuota，
+   * 成功路径 onFinish settleUsage（退预留、加实际）。
+   * Responses/Messages 经本函数复用，同一上下文只预留一次。
+   */
+  if (subkey !== undefined) {
+    const reserved = await reserveQuota(env, subkey, parsedModel, estimateRequestTokens(normalizedBody))
+    if (!reserved.ok) {
+      return { response: jsonError(reserved.status, reserved.message, 'rate_limit_exceeded') }
+    }
+  }
+
   // 会话粘性 key（空串 = 无法判定会话，此时不做粘性）。
   // ⚠️ 在这里算一次、两条路径共用 —— 不各算一份（会分叉）。
-  const sessionKey = await deriveSessionKey(rawBody)
+  const sessionKey = await deriveSessionKey(normalizedBody, subkey?.record.id ?? 'master')
 
   // ⚠️ 上面已校验过：`model` 必为非空字符串，这里不再做判空兜底。
   // 若这里再写 `?? ''`，就等于把校验悄悄绕开，回到缺陷形态。
@@ -746,23 +726,19 @@ export async function handleChatCompletions(
   const bareAlias = rawModel.includes('/')
     ? undefined
     : aggregateAliasForBareModel(rawModel)
-  if (bareAlias !== undefined) {
-    return await handleAggregateChat({
-      model: bareAlias,
-      wantsStream: (rawBody as Record<string, unknown>).stream === true,
-      rawBody, request, env, realm, ctx, sessionKey, subkey,
-    })
-  }
-  if (rawModel === AGGREGATE_PROVIDER_ID || rawModel.startsWith(AGG_PREFIX)) {
-    return await handleAggregateChat({
-      model: rawModel.slice(AGG_PREFIX.length),
+  if (bareAlias !== undefined || rawModel === AGGREGATE_PROVIDER_ID || rawModel.startsWith(AGG_PREFIX)) {
+    const aggregateResult = await handleAggregateChat({
+      model: bareAlias ?? rawModel.slice(AGG_PREFIX.length),
       // ⚠️ 就地算 `wantsStream`（不用外层那个 `const`）——
       // 本分支在它**之前**执行（必须早于 `splitModelName`），
       // 引用未初始化的 `const` 会抛 TDZ 错误。判据与外层**逐字一致**：
       // OpenAI 规范里 `stream` 缺省是 `false`（非流式）。
-      wantsStream: (rawBody as Record<string, unknown>).stream === true,
-      rawBody, request, env, realm, ctx, sessionKey, subkey,
+      wantsStream: normalizedBody.stream === true,
+      rawBody: normalizedBody, request, env, realm, ctx, sessionKey, subkey,
     })
+    // 聚合全部候选失败：退 token 预留（请求数保留，与旧口径一致）
+    if (aggregateResult.response.status >= 400 && subkey !== undefined) releaseQuota(env, subkey, ctx)
+    return aggregateResult
   }
 
   // ⚠️ 多供应商路由：`provider/model` 前缀决定去哪家。
@@ -790,7 +766,7 @@ export async function handleChatCompletions(
    *
    * 故判据是**严格等 true**：只有显式 `stream: true` 才走流式。
    */
-  const wantsStream = (rawBody as Record<string, unknown>).stream === true
+  const wantsStream = normalizedBody.stream === true
 
   // ⚠️ **用户关闭的供应商必须拒绝路由**（关闭 = 彻底关掉，不只是从目录里消失）。
   //
@@ -804,6 +780,7 @@ export async function handleChatCompletions(
   // 后者只在面板生效，API 照样能调。
   const closedByUser = await isProviderClosedByUser(env, providerId)
   if (closedByUser) {
+    if (subkey !== undefined) releaseQuota(env, subkey, ctx)
     return {
       response: jsonError(
         403,
@@ -822,6 +799,7 @@ export async function handleChatCompletions(
     { provider: providerId, realId: model, realName: model, price: Number.POSITIVE_INFINITY, supportsImage: false },
   ])
   if (enabled.length === 0) {
+    if (subkey !== undefined) releaseQuota(env, subkey, ctx)
     return {
       response: jsonError(
         403,
@@ -845,7 +823,9 @@ export async function handleChatCompletions(
   //
   // ⇒ 判据改为「buddy / workbuddy 两个变体」，与默认供应商彻底解耦。
   if (providerId !== 'buddy' && providerId !== 'workbuddy') {
-    return await handleProviderChat({ providerId, model, wantsStream, rawBody, request, env, realm, ctx, tried: [], sessionKey, subkey })
+    const providerResult = await handleProviderChat({ providerId, model, wantsStream, rawBody: normalizedBody, request, env, realm, ctx, tried: [], sessionKey, subkey })
+    if (providerResult.response.status >= 400 && subkey !== undefined) releaseQuota(env, subkey, ctx)
+    return providerResult
   }
 
   // ⚠️ **必须把请求体里的 model 改写成去前缀的裸名**（实测踩到的真实缺陷，
@@ -860,15 +840,13 @@ export async function handleChatCompletions(
   // 冷却而选不到号，对外表现为「没有可用账号」，与真实原因毫无关系。
   //
   // 故这是「一个前缀写错 → 整个模型被拉黑 6 小时」的放大器，必须在这里切断。
-  const upstreamBody =
-    model !== rawModel && rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
-      : rawBody
+  const upstreamBody = model !== rawModel ? { ...normalizedBody, model } : normalizedBody
 
   let prepared: string
   try {
     prepared = sanitizeChatBody(prepareChatBody(upstreamBody).body)
   } catch (error) {
+    if (subkey !== undefined) releaseQuota(env, subkey, ctx)
     return {
       response: jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error'),
     }
@@ -876,22 +854,37 @@ export async function handleChatCompletions(
 
   const bases = resolveUpstream(env)
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+  // PR5：粘性键加 provider 维度 + 在途租约（同会话并发只有持有者用粘性，
+  // 其余摊开选号，避免全压同一账号把先前的流踢掉）。
+  const scopedSessionKey = sessionKeyForProvider(sessionKey, providerId)
+  const sessionLeaseOwner = scopedSessionKey === '' ? undefined : crypto.randomUUID()
+  const stickyOwned = scopedSessionKey === '' || sessionLeaseOwner === undefined
+    ? false
+    : await pool.acquireSessionLease(scopedSessionKey, sessionLeaseOwner, Date.now()).catch(() => false)
+  const releaseStickyLease = async (): Promise<void> => {
+    if (scopedSessionKey !== '' && sessionLeaseOwner !== undefined) {
+      await pool.releaseSessionLease(scopedSessionKey, sessionLeaseOwner).catch(() => {})
+    }
+  }
 
   // ⚠️ `tried` 必须**跨重试保留**，否则会在两个账号之间无限来回
   // （Go 侧 account-pool.ts:905-914 记录过这个缺陷）。
   const tried: string[] = []
-  let lastError: { status: number; message: string; kind: string } | undefined
+  let lastError: { status: number; message: string; kind: string; decision?: ErrorDecision } | undefined
 
   // ⚠️ IP 级 WAF 拦截的**前置检查**：激活期内直接失败，**连一个号都不试**。
   // 理由：轮转会把一次客户端请求放大成 N 次撞同一堵墙，反而加重风控
   // （Go 侧实测：3 个账号 1 秒内全部 403）。判据与窗口见 AccountPoolDO 的常量注释。
-  if (await pool.wafGateActive(Date.now())) {
+  if (await pool.wafGateActive(Date.now(), providerId)) {
     return {
       response: jsonError(
         503,
         '出口 IP 疑似被上游 WAF 拦截（短时间内多个账号接连 403），已暂停轮转以避免加重风控。稍后自动恢复。',
         'waf_ip_blocked',
+        { retryAfterMs: 60_000 },
       ),
+      decision: decideError({ kind: 'waf_blocked' }),
+      errorKind: 'waf_ip_blocked',
     }
   }
 
@@ -901,7 +894,7 @@ export async function handleChatCompletions(
     // 拿它们的凭据去打 WorkBuddy 端点必然 401（看起来像「凭据坏了」）。
     // 会话粘性：只首轮用（换号后还粘回去会死循环）
     const buddyPreferred =
-      tried.length === 0 && sessionKey !== '' ? await pool.getSession(sessionKey, now) : ''
+      tried.length === 0 && stickyOwned ? await pool.getSession(scopedSessionKey, now) : ''
     // ⚠️ 这一段是 **WorkBuddy 专用**路径（见上面「非 WorkBuddy 走独立接口」
     // 那个分支），故这里的供应商恒为 `buddy`，不能写 `DEFAULT_PROVIDER` ——
     // 否则默认值一换成 Trae，这里就会去挑 **Trae 账号**然后用 WorkBuddy 的
@@ -911,6 +904,7 @@ export async function handleChatCompletions(
       buddyPreferred === undefined ? '' : buddyPreferred,
     )
     if (candidate === undefined) {
+      await releaseStickyLease()
       // 没有可用账号了：若之前有过失败，报最后一次的真实原因（更有信息量）
       if (lastError !== undefined) {
         return {
@@ -940,7 +934,7 @@ export async function handleChatCompletions(
      */
     const headerWait = upstreamSignal(request)
     try {
-      upstream = await fetch(`${bases.chat}/v2/chat/completions`, {
+      upstream = await credentialFetch(`${bases.chat}/v2/chat/completions`, {
         method: 'POST',
         // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
         // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
@@ -982,57 +976,66 @@ export async function handleChatCompletions(
          * ⚠️ 症状：用户点一次「停止」，后台却继续按候选数量打 N 个上游请求；
          * 池子里还会逐个 `applyFailure`，把健康账号一个个弄成冷却。
          */
+        await releaseStickyLease()
         return {
           response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request'),
         }
       }
       /*
-       * 等响应头超时 ⇒ **值得换号**：多半是这个账号背后的上游节点半死。
-       * 归成 `network` 的话 `rotate:false`，超时后不会换号 —— 那等于
-       * 「所有账号都超时」时整轮直接失败。这里显式给出可换号的语义。
+       * 等响应头超时 ⇒ 请求可能已被上游受理并在生成，**不换号重放**
+       * （PR4 决策表）：重放会重复生成/计费。软冷却退避，回 504+Retry-After。
        */
       if (isHeaderTimeout(error)) {
+        const decision = decideError({ kind: 'network', phase: 'header_timeout', message })
         const t = pool
           .applyFailure({
             uid: candidate.uid,
-            kind: 'breaker',
+            kind: decision.dimension,
             now: Date.now(),
             reason: `buddy: 上游 ${UPSTREAM_HEADER_TIMEOUT_MS}ms 内未返回响应头`.slice(0, 200),
           })
           .catch(() => {})
         if (ctx !== undefined) ctx.waitUntil(t)
         lastError = {
-          status: 504,
-          message: `上游 ${Math.round(UPSTREAM_HEADER_TIMEOUT_MS / 1000)} 秒内未返回响应（已换号重试）`,
+          status: decision.clientStatus,
+          message: `上游 ${Math.round(UPSTREAM_HEADER_TIMEOUT_MS / 1000)} 秒内未返回响应（请求可能已被受理，未自动重放）`,
           kind: 'network',
+          decision,
         }
-        continue
+        break
       }
-      const { punish } = mapErrorToPunishment('network')
-      // 网络层：**不罚号**（抖动量不构成「这个号坏了」的证据）
-      void punish
-      lastError = { status: 502, message, kind: 'network' }
-      continue // 换号重试
+      const decision = decideError({ kind: 'network', phase: 'network', message })
+      lastError = { status: decision.clientStatus, message: redactErrorText(message), kind: 'network', decision }
+      if (!decision.rotate) break
+      continue
     }
 
     // ③ 上游错误：分类 → 记账 → 决定是否换号
     if (!upstream.ok) {
-      const text = await upstream.text().catch(() => '')
+      const text = await readTextCapped(upstream.body, UPSTREAM_ERROR_MAX_BYTES)
       const { kind, msg } = classify(upstream.status, text)
-      const mapped = mapErrorToPunishment(kind)
       const { dimension, resetAt } = refineModelScoped(kind, text)
+      const retryAfterMs = resetAt === undefined
+        ? parseRetryAfterMs(upstream.headers)
+        : Math.max(0, resetAt - Date.now())
+      const decision = decideError({
+        kind, httpStatus: upstream.status, phase: 'response',
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      })
+      const mapped = { ...decision, dimension: kind === 'rate_limited' ? dimension : decision.dimension }
 
       // ⚠️ WAF 403 需要**双记账**：
       // ① 账号级软冷却（下方 applyFailure）—— 让这个号暂时别用；
       // ② **IP 级判定**（noteWaf）—— 若短窗内多个不同号都命中，说明是出口 IP 被拦，
       //    此时继续轮转毫无意义（撞的是同一堵墙），必须 fail-fast。
       if (kind === 'waf_blocked') {
-        const ipBlocked = await pool.noteWaf(candidate.uid, Date.now()).catch(() => false)
+        const ipBlocked = await pool.noteWaf(candidate.uid, Date.now(), providerId).catch(() => false)
         if (ipBlocked) {
           lastError = {
             status: 503,
             message: '出口 IP 疑似被 WAF 拦截（短窗内多个账号接连 403）',
             kind: 'waf_ip_blocked',
+            decision: decideError({ kind: 'waf_blocked' }),
           }
           break // 不再轮转下一个号
         }
@@ -1043,14 +1046,14 @@ export async function handleChatCompletions(
         await pool
           .applyFailure({
             uid: candidate.uid,
-            kind: kind === 'rate_limited' ? dimension : mapped.dimension === 'model' ? 'model' : mapped.dimension,
+            kind: mapped.dimension,
             now: Date.now(),
             ...(model !== '' ? { model } : {}),
             // ⚠️ 带上上游给的重置时刻（文案里的 `reset at … UTC+8`）。
             // 模型级冷却据此对齐上游墙钟，而不是我们自己猜 6 小时指数退避 ——
             // 猜早了会继续撞限流，猜晚了白白少用几小时。
             ...(resetAt !== undefined ? { resetAt } : {}),
-            ...(msg !== '' ? { reason: `${kind}: ${msg}`.slice(0, 200) } : {}),
+            ...(msg !== '' ? { reason: redactErrorText(`${kind}: ${msg}`).slice(0, 200) } : {}),
           })
           .catch(() => {
             // 记账失败不该让回复失败：这是可观测性问题，不是正确性问题
@@ -1058,105 +1061,45 @@ export async function handleChatCompletions(
       }
 
       lastError = {
-        // ⚠️ 不原样透传上游状态码：400 会让客户端误以为「是我请求写错了」。
-        status: clientStatusFor(upstream.status, kind),
-        message: `${kind}: ${msg || text.slice(0, 160)}`,
+        status: decision.clientStatus,
+        message: redactErrorText(`${kind}: ${msg || text.slice(0, 160)}`),
         kind,
+        decision,
       }
 
-      if (!mapped.rotate) break // 不该换号（参数错/WAF/网络已单独处理）
+      if (!decision.rotate) break
       continue // 换号重试
     }
 
     // ④ 成功：按上游流**逐帧透传**，同时判断是否需要记账
     if (upstream.body === null) {
-      lastError = { status: 502, message: '上游返回空 body', kind: 'unknown' }
+      lastError = {
+        status: 502, message: '上游返回空 body', kind: 'server',
+        decision: decideError({ kind: 'server' }),
+      }
       continue
     }
 
     const startedAt = Date.now()
     return {
       response: await streamResponse(upstream.body, {
-        // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
-        //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
+        ...makeStreamHooks({
+          pool, ctx, env, subkey, uid: candidate.uid, modelLabel: model,
+          sessionKey: scopedSessionKey, startedAt: startedAt, tried,
+          ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+          stickyOwned,
+        }),
         clientGone: () => request.signal.aborted,
-        // ⚠️ 「上游拒了但定位不到错误帧」也要记一笔失败（**不罚号**）——
-        // 否则这条最常走的失败路径在用量面板里完全不可见。
-        onUnattributableFailure: () => {
-          recordFailedRequest(pool, ctx, model, tried, Date.now(), 'upstream_empty_response')
-        },
-        onFirstChunk: () => {
-          // 首帧到达即算成功（清熔断/降权）
-          const okTask = pool.noteSuccess(candidate.uid, Date.now()).catch(() => {})
-          if (ctx !== undefined) ctx.waitUntil(okTask)
-          else void okTask
-          // ## 🔴 主成功路径**必须**绑定会话（真实缺陷，2026-11-27）
-          //
-          // `bindSession` 此前只出现在两个「续期重试」分支里，正常请求
-          //（不发生 401 重试）永远走不到 ⇒ `getSession` 恒空
-          // ⇒「同一会话优先落同一账号」从未生效，上游 prompt cache 收益为 0。
-          //
-          // ⚠️ 这处（buddy/workbuddy 专用路径）与下方 provider 路径**两条**都要绑 ——
-          // 我第一版只补了 provider 那条，又被自己的测试抓了出来
-          //（断言锚点命中的正是这条）。
-          if (sessionKey !== '' && ctx !== undefined) {
-            ctx.waitUntil(pool.bindSession(sessionKey, candidate.uid, Date.now()).catch(() => {}))
-          }
-        },
-        onFinish: (usage) => {
-          // 记账用量（面板的「用量」视图靠它）
-          //
-          // ⚠️ 这里**不能**静默吞错误：第一版写成 `.catch(() => {})`，
-          // 结果线上「对话成功但用量恒为 0」，且没有任何日志可查
-          // （正是本项目一直在警告的「静默失败」形态）。
-          const record = {
-            at: Date.now(),
-            uid: candidate.uid,
-            model,
-            input: usage?.input ?? 0,
-            output: usage?.output ?? 0,
-            ok: true,
-            ms: Date.now() - startedAt,
-          }
-          const task = pool.recordUsage(record).catch((error: unknown) => {
-            console.error(
-              '[usage] 记录用量失败：',
-              error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-            )
-          })
-          // ⚠️ 必须 waitUntil：否则响应流结束的瞬间这个 promise 会被取消
-          if (ctx !== undefined) ctx.waitUntil(task)
-          else void task
-
-          // 子密钥：把真实 token 补录进它的用量（请求数已在放行时占过名额）
-          if (subkey !== undefined) {
-            const t = settleUsage(env, subkey.record, record.input, record.output, model, subkey.ip)
-            if (ctx !== undefined) ctx.waitUntil(t)
-            else void t
-          }
-        },
-        onError: (message) => {
-          // 流**内**错误：无法改 HTTP 状态码了，但要记账
-          void pool
-            // ⚠️ 按**错误类别**罚正确的维度，不能一律 breaker。
-            //
-            // 实测缺陷：渠道拦截（11128，被分类为 `waf_blocked`）原本会走到
-            // `kind: 'breaker'` ⇒ 3 次就**熔断账号 30 分钟**。
-            // 而渠道问题是**请求指纹**的事，与账号好坏无关 ——
-            // 结果是「账号明明好的，却越来越用不了」（好号被逐个熔断）。
-            .applyFailure({
-              uid: candidate.uid,
-              kind: punishmentForStreamError(message),
-              now: Date.now(),
-              reason: message.slice(0, 200),
-            })
-            .catch(() => {})
-        },
       }, wantsStream ? undefined : { model }),
     }
   }
 
-  // 所有轮转都失败
+  // 所有轮转都失败：解绑粘性（绑定的号已证明不可用）+ 释放租约 + 退 token 预留
+  if (stickyOwned && scopedSessionKey !== '') {
+    for (const uid of tried) await pool.unbindSessionIf(scopedSessionKey, uid).catch(() => {})
+  }
+  await releaseStickyLease()
+  if (subkey !== undefined) releaseQuota(env, subkey, ctx)
   //
   // ⚠️ **失败也要记用量**（见 `recordFailedRequest` 的说明）：
   // 否则面板的「失败数 / 失败率」恒为 0，用户看到的是「零失败」而请求一直在失败。
@@ -1164,9 +1107,140 @@ export async function handleChatCompletions(
   return {
     response: jsonError(
       lastError?.status ?? 502,
-      lastError === undefined ? '所有账号均失败' : `所有账号均失败，最后一次：${lastError.message}`,
+      lastError === undefined
+        ? '所有账号均失败'
+        : lastError.decision !== undefined && !lastError.decision.rotate
+          ? lastError.message
+          : `所有账号均失败，最后一次：${lastError.message}`,
       lastError?.kind ?? 'upstream_error',
+      {
+        ...(lastError?.decision?.retryAfterMs === undefined
+          ? {}
+          : { retryAfterMs: lastError.decision.retryAfterMs }),
+      },
     ),
+    ...(lastError?.decision === undefined ? {} : { decision: lastError.decision }),
+    ...(lastError?.kind === undefined ? {} : { errorKind: lastError.kind }),
+  }
+}
+
+/** 流终态（成功/失败/取消三选一，exactly-once 结算的依据）。 */
+export interface StreamTerminal {
+  status: 'success' | 'error' | 'cancelled'
+  usage?: { input: number; output: number }
+  error?: string
+  decision?: ErrorDecision
+}
+
+export interface StreamHooks {
+  /** 首个**有效内容**帧到达（清熔断/绑会话的时机）。 */
+  onFirstContent: () => void
+  /** 终态回调：用量、账号健康、配额结算都在这里 exactly-once 完成。 */
+  onTerminal: (terminal: StreamTerminal) => void
+  clientGone?: () => boolean
+}
+
+/** 流式心跳间隔：上游沉默时给中间层/客户端一个保活信号。 */
+export const STREAM_HEARTBEAT_MS = 15_000
+/** 流总时长上限：防慢滴漏无限延长（长生成 30 分钟足够宽裕）。 */
+export const STREAM_MAX_TOTAL_MS = 30 * 60_000
+/** 流总字节上限：防异常上游无限灌数据。 */
+export const STREAM_MAX_BYTES = 32 * 1024 * 1024
+/** 非流式聚合上限：整包缓冲必须有界。 */
+export const NON_STREAMING_MAX_BYTES = 16 * 1024 * 1024
+/** 上游错误体读取上限：诊断只需头部。 */
+export const UPSTREAM_ERROR_MAX_BYTES = 64 * 1024
+
+export interface StreamLimits {
+  heartbeatMs?: number
+  idleMs?: number
+  maxTotalMs?: number
+  maxBytes?: number
+  maxFrameBytes?: number
+}
+
+/**
+ * 统一的流记账钩子（buddy / provider / 续期重试三条路径共用）。
+ *
+ * 此前四处调用点各写一份 onFirstChunk/onError/onFinish，口径漂移：
+ * 续期分支漏 settleUsage（配额不结算）、流内错误后 onFinish 仍记
+ * ok:true（成功失败双记）。收敛到这里后终态只结算一次：
+ * - success：记用量 ok + 配额按实际结算；
+ * - error：按决策罚号 + 记失败用量 + 有 usage 按实际结算、无则释放预留；
+ * - cancelled：不罚号 + 记失败用量 + 同上结算/释放。
+ */
+function makeStreamHooks(input: {
+  pool: DurableObjectStub<AccountPoolDO>
+  ctx?: ExecutionContext
+  env: Env
+  subkey?: SubkeyContext
+  uid: string
+  modelLabel: string
+  sessionKey: string
+  startedAt: number
+  tried: readonly string[]
+  /** 会话在途租约 owner（PR5）；终态时释放。 */
+  sessionLeaseOwner?: string
+  /** 是否持有粘性租约：没拿到时不 bind/unbind，避免覆盖并发持有者的绑定。 */
+  stickyOwned?: boolean
+}): StreamHooks {
+  const { pool, ctx, env, subkey, uid, modelLabel, sessionKey, startedAt, tried } = input
+  let terminalDone = false
+  const track = (task: Promise<unknown>): void => {
+    if (ctx !== undefined) ctx.waitUntil(task)
+    else void task
+  }
+  return {
+    onFirstContent: () => {
+      track(pool.noteSuccess(uid, Date.now()).catch(() => {}))
+      if (sessionKey !== '' && input.stickyOwned !== false) {
+        track(pool.bindSession(sessionKey, uid, Date.now()).catch(() => {}))
+      }
+    },
+    onTerminal: (terminal) => {
+      if (terminalDone) return
+      terminalDone = true
+      const usage = terminal.usage
+      if (terminal.status === 'success') {
+        track(pool.recordUsage({
+          at: Date.now(), uid, model: modelLabel,
+          input: usage?.input ?? 0, output: usage?.output ?? 0,
+          ok: true, ms: Date.now() - startedAt,
+        }).catch((error: unknown) => {
+          console.error('[usage] 记录用量失败：', error instanceof Error ? error.message : String(error))
+        }))
+      } else {
+        // PR5：绑定的账号失败就解绑（条件解绑，不误删并发新绑定），
+        // 否则下一轮还粘回死账号。取消不解绑（账号本身没问题）。
+        if (terminal.status === 'error' && sessionKey !== '' && input.stickyOwned !== false) {
+          track(pool.unbindSessionIf(sessionKey, uid).catch(() => {}))
+        }
+        if (terminal.status === 'error' && terminal.decision?.punish === true) {
+          track(pool.applyFailure({
+            uid,
+            kind: terminal.decision.dimension,
+            now: Date.now(),
+            reason: (terminal.error ?? 'stream error').slice(0, 200),
+          }).catch(() => {}))
+        }
+        recordFailedRequest(
+          pool, ctx, modelLabel, tried, Date.now(),
+          terminal.status === 'cancelled' ? 'client_closed_request' : 'stream_error',
+        )
+      }
+      if (subkey !== undefined) {
+        if (usage !== undefined) {
+          track(settleUsage(env, subkey, usage.input, usage.output, modelLabel))
+        } else if (terminal.status === 'success') {
+          track(settleUsage(env, subkey, 0, 0, modelLabel))
+        } else {
+          releaseQuota(env, subkey, ctx)
+        }
+      }
+      if (sessionKey !== '' && input.sessionLeaseOwner !== undefined) {
+        track(pool.releaseSessionLease(sessionKey, input.sessionLeaseOwner).catch(() => {}))
+      }
+    },
   }
 }
 
@@ -1175,214 +1249,261 @@ export async function handleChatCompletions(
  *
  * ⚠️ **绝不缓冲**：不 `await response.text()`，否则 Free 计划的 10ms CPU
  * 会在长回答上超限，且客户端失去逐字输出。
+ *
+ * PR4 改造：pull 驱动背压（慢消费者不再让上游无限积压）、cancel 传播
+ * 到上游 reader、全帧错误预筛、首个有效内容帧才算成功、终态状态机
+ * exactly-once、心跳与总时长/总字节上限。
  */
-function streamResponse(
+export function streamResponse(
   upstreamBody: ReadableStream<Uint8Array>,
-  hooks: {
-    onFirstChunk: () => void
-    onError: (message: string) => void
-    /** 流结束时回调，带上从流里解析到的 usage（用于面板用量统计）。 */
-    onFinish?: (usage: { input: number; output: number } | undefined) => void
-    /**
-     * ⚠️ **诊断用**：客户端是否已断开（`request.signal.aborted`）。
-     *
-     * 这是「Worker 掐断」与「客户端断开」的**唯一分界** ——
-     * 排查「长回答突然停止」时必须能区分，否则会在错误方向优化
-     *（我为此连续几轮改错地方，见 AGENTS.md）。
-     */
-    clientGone?: () => boolean
-    /**
-     * ⚠️ **只记账、不罚号**：用于「上游拒了但定位不到错误帧」这种
-     * **无法归因**的失败（见 `nonStreamingResponse` 空响应兜底的说明）。
-     *
-     * 与 `onError` 的区别：`onError` 会 `applyFailure`（罚账号），
-     * 而这里只让用量面板知道「这次请求失败了」。
-     * 混用会让上游抽风误伤健康账号。
-     */
-    onUnattributableFailure?: (reason: string) => void
-  },
-  /**
-   * 客户端要**非流式**时传 true：内部仍按流式读上游，但最后聚合成一个
-   * JSON 响应（见 `aggregateSse` 的说明）。
-   */
+  hooks: StreamHooks,
   nonStreaming?: { model: string },
+  limits: StreamLimits = {},
 ): Response | Promise<Response> {
-  let notified = false
-
-  // ⚠️ 非流式：**必须缓冲**（非流式的语义就是「一次给完」）。
-  // 与流式路径的取舍相反 —— 那条路径逐帧透传是为了省 CPU（10ms 纪律），
-  // 而这条只在客户端显式要非流式时走。
   if (nonStreaming !== undefined) {
-    return nonStreamingResponse(upstreamBody, nonStreaming.model, hooks)
+    return nonStreamingResponse(upstreamBody, nonStreaming.model, hooks, limits)
+  }
+
+  const heartbeatMs = limits.heartbeatMs ?? STREAM_HEARTBEAT_MS
+  const idleMs = limits.idleMs ?? STREAM_IDLE_TIMEOUT_MS
+  const maxTotalMs = limits.maxTotalMs ?? STREAM_MAX_TOTAL_MS
+  const maxBytes = limits.maxBytes ?? STREAM_MAX_BYTES
+
+  const encoder = new TextEncoder()
+  const decoder = new TextDecoder()
+  const reader = upstreamBody.getReader()
+  const parser = new SseParser(limits.maxFrameBytes)
+  const translator = createFrameTranslator()
+  const startedAt = Date.now()
+  let lastDataAt = startedAt
+  let totalBytes = 0
+  let frameSeq = 0
+  let sawContent = false
+  let sawDone = false
+  let usage: { input: number; output: number } | undefined
+  let upstreamDone = false
+  let cancelled = false
+  let terminal: StreamTerminal | undefined
+  const queue: Uint8Array[] = []
+  let queueHead = 0
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+  const stopHeartbeat = (): void => {
+    if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
+    heartbeatTimer = undefined
+  }
+
+  const sendTerminal = (t: StreamTerminal): void => {
+    if (terminal !== undefined) return
+    terminal = t
+    stopHeartbeat()
+    hooks.onTerminal(t)
+  }
+
+  const failWith = (message: string): void => {
+    const clean = redactErrorText(message)
+    queue.push(encoder.encode(errorFrame(clean)))
+    sendTerminal({
+      status: 'error',
+      ...(usage === undefined ? {} : { usage }),
+      error: clean,
+      decision: decisionForStreamError(clean),
+    })
+    upstreamDone = true
+    void reader.cancel().catch(() => {})
+  }
+
+  const handleEvent = (data: string): void => {
+    if (terminal !== undefined) return
+    if (data === '[DONE]') {
+      sawDone = true
+      queue.push(encoder.encode(doneFrame()))
+      upstreamDone = true
+      void reader.cancel().catch(() => {})
+      return
+    }
+    frameSeq += 1
+    if (!data.trimStart().startsWith('{')) {
+      failWith(`非预期的 SSE 数据帧（不是 JSON 对象）：${data.slice(0, 160)}`)
+      return
+    }
+    // 全帧错误预筛 + 首内容判定共用一次解析（正常帧只付帧头有界扫描）
+    let parsed: Record<string, unknown> | undefined
+    if (mayBeErrorFrame(data) || !sawContent) {
+      try {
+        const obj = JSON.parse(data) as unknown
+        if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
+          parsed = obj as Record<string, unknown>
+        }
+      } catch {
+        failWith(`无法解析的上游帧：${data.slice(0, 160)}`)
+        return
+      }
+      if (parsed !== undefined) {
+        const errMsg = detectErrorFrame(parsed)
+        if (errMsg !== undefined) {
+          failWith(errMsg)
+          return
+        }
+      }
+    }
+    if (mayHaveUsage(data)) {
+      try {
+        const obj = parsed ?? (JSON.parse(data) as { usage?: { prompt_tokens?: number; completion_tokens?: number } })
+        const u = (obj as { usage?: { prompt_tokens?: number; completion_tokens?: number } }).usage
+        if (u !== undefined && typeof u.prompt_tokens === 'number') {
+          usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
+        }
+      } catch { /* usage 解析失败不影响转发 */ }
+    }
+    if (!sawContent && parsed !== undefined && frameHasContent(parsed)) {
+      sawContent = true
+      hooks.onFirstContent()
+    }
+    queue.push(encoder.encode(translator.translate(data)))
+  }
+
+  const finishUpstream = (): void => {
+    if (terminal !== undefined) return
+    try {
+      const tail = decoder.decode()
+      const events = [...(tail === '' ? [] : parser.push(tail)), ...parser.finish()]
+      for (const ev of events) handleEvent(ev.data)
+    } catch (error) {
+      failWith(error instanceof Error ? error.message : String(error))
+      return
+    }
+    if (terminal !== undefined) return
+    if (!sawContent && !sawDone) {
+      failWith('上游流在产生任何内容前结束（疑似被截断）')
+      return
+    }
+    if (!sawDone) queue.push(encoder.encode(doneFrame()))
+    sendTerminal({ status: 'success', ...(usage === undefined ? {} : { usage }) })
+    upstreamDone = true
+  }
+
+  /** 等一次上游读，带空闲与总时长截止（心跳由独立定时器发）。 */
+  const waitRead = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    const now = Date.now()
+    const deadlineMs = Math.max(1, Math.min(
+      idleMs - (now - lastDataAt),
+      maxTotalMs - (now - startedAt),
+    ))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(Date.now() - startedAt > maxTotalMs
+          ? `上游流总时长超过上限（${Math.round(maxTotalMs / 1000)} 秒），已终止`
+          : `上游流空闲超时：${Math.round(idleMs / 1000)} 秒内没有任何数据（连接疑似卡死）`))
+      }, deadlineMs)
+    })
+    try {
+      return await Promise.race([reader.read(), timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 
   const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const encoder = new TextEncoder()
-      const decoder = new TextDecoder()
-      const reader = upstreamBody.getReader()
-      let buffer = ''
-      let sawChunk = false
-      let sawDone = false
-      // ⚠️ 错误帧**只在前几帧查**（见 `ERROR_CHECK_FRAMES`）：
-      // 上游要拒绝请求必然在开头，不可能先正常输出几万字再报错。
-      // 而每帧全串扫描要 9.6ms/2 万帧 —— 直接超 10ms 配额。
-      let frameSeq = 0
-      // ⚠️ **有状态**转换器：首帧判断一次，之后全程沿用该决定。
-      //
-      // 逐帧扫描整帧字符串**必然超预算**（实测 8000 帧的单次 `includes`
-      // 就要 7.4ms，而 Free 计划只有 10ms/次调用）⇒ 长回答会被切断。
-      // 详见 `createFrameTranslator` 的说明。
-      const translator = createFrameTranslator()
-      const streamStartedAt = Date.now()
-      // 从流里抓 usage（末帧带 include_usage=true 时会有）
-      let usage: { input: number; output: number } | undefined
+    start(controller) {
+      // 心跳独立定时器：上游沉默且下游想要数据时发注释帧保活；
+      // 队列里有待发内容时不插队（避免心跳跑到正文前面）。
+      heartbeatTimer = setInterval(() => {
+        if (terminal !== undefined || cancelled) {
+          stopHeartbeat()
+          return
+        }
+        if (queueHead < queue.length) return
+        if (Date.now() - lastDataAt < heartbeatMs) return
+        if ((controller.desiredSize ?? 0) > 0) {
+          try { controller.enqueue(encoder.encode(heartbeatFrame())) } catch { stopHeartbeat() }
+        }
+      }, Math.max(10, Math.min(heartbeatMs, 1000)))
+      // Node 测试环境下不阻止进程退出（Workers 的 setInterval 返回数字，无 unref）
+      ;(heartbeatTimer as unknown as { unref?: () => void }).unref?.()
+    },
+    async pull(controller) {
+      // 先把已排队输出按背压吐出
+      while (queueHead < queue.length && (controller.desiredSize ?? 0) > 0) {
+        controller.enqueue(queue[queueHead] as Uint8Array)
+        queueHead += 1
+      }
+      if (queueHead >= queue.length) {
+        queue.length = 0
+        queueHead = 0
+        if (terminal !== undefined || upstreamDone) {
+          if (terminal === undefined) finishUpstream()
+          if (queue.length === 0) {
+            try { controller.close() } catch { /* 已关闭 */ }
+            try { reader.releaseLock() } catch { /* 忽略 */ }
+          }
+          return
+        }
+      } else {
+        return
+      }
 
       try {
-        for (;;) {
-          const { done, value } = await readWithIdleTimeout(reader)
-          if (done) break
-          // ⚠️ `{stream:true}` 必需：多字节字符可能跨 chunk，否则解码出乱码
-          buffer += decoder.decode(value, { stream: true })
-
-          let nl = buffer.indexOf('\n')
-          while (nl >= 0) {
-            const line = buffer.slice(0, nl)
-            buffer = buffer.slice(nl + 1)
-            const frame = parseSseLine(line)
-
-            if (frame.kind === 'done') {
-              sawDone = true
-              controller.enqueue(encoder.encode(doneFrame()))
-            } else if (frame.kind === 'chunk' && frame.data !== undefined) {
-              if (!notified) {
-                notified = true
-                hooks.onFirstChunk()
-              }
-              // 只在**可能**是错误帧时才解析（正常帧原样转发，省 CPU）
-              frameSeq += 1
-              if (frameSeq <= ERROR_CHECK_FRAMES && ERROR_HINT_PATTERN.test(frame.data)) {
-                const errMsg = tryDetectError(frame.data)
-                if (errMsg !== undefined) {
-                  hooks.onError(errMsg)
-                  controller.enqueue(encoder.encode(errorFrame(errMsg)))
-                  nl = buffer.indexOf('\n')
-                  continue
-                }
-              }
-              sawChunk = true
-              // 只在字面量含 usage 时才解析（省 CPU）
-              if (mayHaveUsage(frame.data)) {
-                try {
-                  const parsed = JSON.parse(frame.data) as { usage?: { prompt_tokens?: number; completion_tokens?: number } }
-                  const u = parsed.usage
-                  if (u !== undefined && typeof u.prompt_tokens === 'number') {
-                    usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
-                  }
-                } catch {
-                  // usage 解析失败不影响转发
-                }
-              }
-              controller.enqueue(encoder.encode(translator.translate(frame.data)))
-            } else if (frame.kind === 'error') {
-              // ⚠️ 非预期形状必须让客户端看到（不静默丢）
-              controller.enqueue(encoder.encode(errorFrame(frame.error ?? '非预期帧')))
-            }
-            nl = buffer.indexOf('\n')
+        const { done, value } = await waitRead()
+        if (cancelled) return
+        if (done) {
+          upstreamDone = true
+          finishUpstream()
+        } else if (value !== undefined) {
+          lastDataAt = Date.now()
+          totalBytes += value.byteLength
+          if (totalBytes > maxBytes) {
+            failWith(`上游流总字节超过上限（${maxBytes} 字节），已终止`)
+          } else {
+            const text = decoder.decode(value, { stream: true })
+            for (const ev of parser.push(text)) handleEvent(ev.data)
           }
         }
-
-        // 流结束但从未产生内容 → 明确报「疑似截断」，而不是假装模型没话说
-        if (!sawChunk && !sawDone) {
-          const msg = '上游流在产生任何内容前结束（疑似被截断）'
-          hooks.onError(msg)
-          controller.enqueue(encoder.encode(errorFrame(msg)))
-        }
-        if (!sawDone) controller.enqueue(encoder.encode(doneFrame()))
-        // ⚠️ **诊断日志**（排查「长回答突然停止」用）：
-        // 记录本次流**为什么结束**、收了多少帧、用了多久。
-        // 之前只靠外部 curl 观察，无法区分「Worker 掐断」与「客户端断开」，
-        // 导致我连续几轮都在错误的方向上优化（详见 AGENTS.md）。
-        console.log(
-          `[stream] end reason=${sawDone ? 'done' : 'upstream-eof'} frames=${frameSeq}` +
-            ` bytes=${sawChunk ? 'has-content' : 'empty'} ms=${Date.now() - streamStartedAt}`,
-        )
-        hooks.onFinish?.(usage)
       } catch (error) {
-        const msg = `流传输中断：${error instanceof Error ? error.message : String(error)}`
-        // ⚠️ 关键诊断：**这里是「客户端断开」与「上游中断」的分界**。
-        // `request.signal.aborted` 为真 ⇒ **客户端**断了（我们的流被取消）；
-        // 否则是**上游**的连接掉了。两者的处置完全不同，此前无法区分。
-        const clientGone = hooks.clientGone?.() === true
-        console.log(
-          `[stream] aborted clientGone=${clientGone} frames=${frameSeq}` +
-            ` ms=${Date.now() - streamStartedAt} err=${msg.slice(0, 160)}`,
-        )
-        // ## 🔴 「客户端取消」绝不能记成账号失败（真实缺陷，2026-11-27）
-        //
-        // 这里**曾经**算出 `clientGone` 却只用来打日志，紧接着无条件
-        // `hooks.onError(msg)` —— 而全部 4 个调用点的 `onError` 都是
-        // `applyFailure({ kind: punishmentForStreamError(msg) })`，
-        // 对非 11128 一律返回 `'breaker'`。
-        //
-        // ⇒ **用户点「停止」/关标签页 3 次，就熔断一个完全健康的账号 30 分钟**。
-        //   症状正是本项目反复踩到的那个：「账号明明好的，却越来越用不了」。
-        //
-        // ⚠️ 这正是 AGENTS §9.1b②d 声称已修的缺陷 —— 那轮只修了
-        // `nonStreamingResponse`，流式这条**只加了判别、没加分支**。
-        // 判别算了却不用，比不算更糟：它会让人以为已经处理过了。
-        if (!clientGone) {
-          hooks.onError(msg)
+        if (cancelled || hooks.clientGone?.() === true) {
+          sendTerminal({ status: 'cancelled', ...(usage === undefined ? {} : { usage }) })
+          upstreamDone = true
+          return
         }
-        /*
-         * 🔴 **已经产生的 usage 不能因为「客户端先断开」而丢**（真实缺陷，2026-12-13）。
-         *
-         * 这里原先无条件 `onFinish(undefined)`。但典型帧序是
-         * 「末帧带 usage → 本帧 enqueue → 下一帧 `[DONE]`」，
-         * 所以用户在**答案已经输出完之后**点「停止」或关标签页时：
-         * ① `usage` 已经解析到了（`usage = {...}`）；
-         * ② enqueue 该帧或 `doneFrame()` 抛（流已被 cancel）；
-         * ③ 落进这个 catch ⇒ `onFinish(undefined)` ⇒ **记成 0 token**。
-         *
-         * 后果是双重静默失真：
-         * - 面板用量/趋势柱少计（`ok:true, input:0, output:0`）；
-         * - `settleUsage` 在 input/output 为 0 时**直接 return**，
-         *   子密钥的真实 token 永远不补记 ⇒ **配额形同虚设**。
-         *
-         * ⇒ 有 usage 就带上。`onError` 那条已经正确区分了 `clientGone`，这条漏了。
-         */
-        hooks.onFinish?.(usage)
-        /*
-         * ⚠️ 客户端已经走了就别再 enqueue：流已被 cancel，
-         * 再写会抛第二次，并把原始错误掩盖成「Invalid state」。
-         */
-        if (!clientGone) {
-          controller.enqueue(encoder.encode(errorFrame(msg)))
-          controller.enqueue(encoder.encode(doneFrame()))
-        }
-      } finally {
-        try {
-          reader.releaseLock()
-        } catch {
-          // 忽略
-        }
-        controller.close()
+        failWith(`流传输中断：${error instanceof Error ? error.message : String(error)}`)
       }
+      while (queueHead < queue.length && (controller.desiredSize ?? 0) > 0) {
+        controller.enqueue(queue[queueHead] as Uint8Array)
+        queueHead += 1
+      }
+      if (terminal !== undefined && queueHead >= queue.length) {
+        try { controller.close() } catch { /* 已关闭 */ }
+        try { reader.releaseLock() } catch { /* 忽略 */ }
+      }
+    },
+    cancel() {
+      // 客户端取消：传播到上游 reader，不罚号，配额按已产生 usage 结算
+      cancelled = true
+      void reader.cancel().catch(() => {})
+      sendTerminal({ status: 'cancelled', ...(usage === undefined ? {} : { usage }) })
     },
   })
 
   return new Response(stream, { status: 200, headers: sseHeaders() })
 }
 
-/** 尝试解析并识别错误帧（失败返回 undefined）。 */
-function tryDetectError(data: string): string | undefined {
-  try {
-    const parsed = JSON.parse(data) as unknown
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
-    return detectErrorFrame(parsed as Record<string, unknown>)
-  } catch {
-    return `无法解析的上游帧：${data.slice(0, 160)}`
+/** 帧里是否有有效内容（正文/推理/工具调用/finish）。 */
+function frameHasContent(frame: Record<string, unknown>): boolean {
+  const choices = frame.choices
+  if (!Array.isArray(choices)) return false
+  for (const c of choices) {
+    if (c === null || typeof c !== 'object') continue
+    const ch = c as Record<string, unknown>
+    if (typeof ch.finish_reason === 'string' && ch.finish_reason !== '') return true
+    const delta = ch.delta
+    if (delta === null || typeof delta !== 'object') continue
+    const d = delta as Record<string, unknown>
+    if (typeof d.content === 'string' && d.content !== '') return true
+    if (typeof d.reasoning_content === 'string' && d.reasoning_content !== '') return true
+    if (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) return true
   }
+  return false
 }
 
 /**
@@ -1413,6 +1534,8 @@ async function handleProviderChat(input: {
   sessionKey: string
   /** 子密钥上下文（透传下来记账用；主密钥时为 `undefined`）。 */
   subkey?: SubkeyContext
+  /** 聚合探测选定的账号（PR5：探测与实际选号一致，首轮优先用它）。 */
+  preferredUid?: string
 }): Promise<GatewayResult> {
   const { providerId, model, wantsStream, rawBody, request, env, realm, ctx, sessionKey, subkey } = input
 
@@ -1466,7 +1589,18 @@ async function handleProviderChat(input: {
       ? { ...(rawBody as Record<string, unknown>), model }
       : (rawBody as Record<string, unknown>)
   const tried = input.tried
-  let lastError: { status: number; message: string } | undefined
+  let lastError: { status: number; message: string; kind?: string; decision?: ErrorDecision } | undefined
+  // PR5：provider 维度粘性键 + 在途租约（同 buddy 路径口径）
+  const scopedSessionKey = sessionKeyForProvider(sessionKey, providerId)
+  const sessionLeaseOwner = scopedSessionKey === '' ? undefined : crypto.randomUUID()
+  const stickyOwned = scopedSessionKey === '' || sessionLeaseOwner === undefined
+    ? false
+    : await pool.acquireSessionLease(scopedSessionKey, sessionLeaseOwner, Date.now()).catch(() => false)
+  const releaseStickyLease = async (): Promise<void> => {
+    if (scopedSessionKey !== '' && sessionLeaseOwner !== undefined) {
+      await pool.releaseSessionLease(scopedSessionKey, sessionLeaseOwner).catch(() => {})
+    }
+  }
 
   for (let attempt = 0; attempt <= MAX_ROTATE; attempt += 1) {
     const now = Date.now()
@@ -1476,14 +1610,18 @@ async function handleProviderChat(input: {
     // ⚠️ **会话粘性**：优先用该会话已绑定的账号（命中上游 prompt cache）。
     // `preferred` 只是「排到最前」，不可用时自然回落 —— 不会因为它挂了就报「无可用账号」。
     // ⚠️ 只在**首轮**（`tried` 为空）用粘性：已经在换号了还粘回去会死循环。
-    const preferred = tried.length === 0 ? (sessionKey === '' ? '' : await pool.getSession(sessionKey, now)) : ''
+    const preferred = tried.length === 0
+      ? (input.preferredUid !== undefined && input.preferredUid !== ''
+          ? input.preferredUid
+          : stickyOwned ? await pool.getSession(scopedSessionKey, now) : '')
+      : ''
     const picked = await pool.pick({ realm: activeRealm, provider: providerId, model, exclude: tried, now, ...(preferred !== undefined && preferred !== '' ? { preferred } : {}) })
     if (picked === undefined) break
     tried.push(picked.uid)
 
     const credential = (await pool.getCredential(picked.uid)) as ProviderCredential | undefined
     if (credential === undefined) {
-      lastError = { status: 500, message: '账号缺少凭据' }
+      lastError = { status: 500, message: '账号缺少凭据', decision: { rotate: true, punish: false, dimension: 'soft', clientStatus: 500, acceptedUnknown: false } }
       continue
     }
 
@@ -1527,11 +1665,11 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(0, message) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
-          const fresh = await withRefreshGate(providerId, picked.uid, () =>
-            provider.refresh!(credential, AbortSignal.timeout(30_000)),
-          )
-          await pool.putCredential(picked.uid, fresh, Date.now())
+          // ⚠️ 走续期统一入口：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await refreshAndPersist({
+            pool, realm: activeRealm, providerId, credential,
+            refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+          })
           refreshedDuringRetry = true
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           headerWait = upstreamSignal(request)
@@ -1541,37 +1679,13 @@ async function handleProviderChat(input: {
             const startedAt2 = Date.now()
             return {
               response: await streamResponse(retry.body, {
-                // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
-                //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
+                ...makeStreamHooks({
+                  pool, ctx, env, subkey, uid: picked.uid, modelLabel: `${providerId}/${model}`,
+                  sessionKey: scopedSessionKey, startedAt: startedAt2, tried,
+                  ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+                  stickyOwned,
+                }),
                 clientGone: () => request.signal.aborted,
-                onUnattributableFailure: () => {
-                  recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), 'upstream_empty_response')
-                },
-                onFirstChunk: () => {
-                  const t = pool.noteSuccess(picked.uid, Date.now()).catch(() => {})
-                  if (ctx !== undefined) ctx.waitUntil(t)
-                  // ⚠️ 首帧到达即绑定会话 —— 此后同一会话优先落这个账号，
-                  // 从第二轮起命中上游 prompt cache（更快、更省）。
-                  if (sessionKey !== '' && ctx !== undefined) {
-                    ctx.waitUntil(pool.bindSession(sessionKey, picked.uid, Date.now()).catch(() => {}))
-                  }
-                },
-                onError: (m) => {
-                  const t = pool
-                    .applyFailure({ uid: picked.uid, kind: 'breaker', now: Date.now(), reason: m.slice(0, 200) })
-                    .catch(() => {})
-                  if (ctx !== undefined) ctx.waitUntil(t)
-                },
-                onFinish: (usage) => {
-                  const t = pool
-                    .recordUsage({
-                      at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
-                      input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
-                      ms: Date.now() - startedAt2,
-                    })
-                    .catch(() => {})
-                  if (ctx !== undefined) ctx.waitUntil(t)
-                },
               }, wantsStream ? undefined : { model }),
             }
           }
@@ -1619,6 +1733,7 @@ async function handleProviderChat(input: {
       const clientGone = request.signal.aborted
       if (clientGone) {
         // 🔴 同上：取消 = 整轮结束，不再试任何候选（见 buddy 路径的详细说明）。
+        await releaseStickyLease()
         return {
           response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request'),
         }
@@ -1631,7 +1746,20 @@ async function handleProviderChat(input: {
         ? (error as { httpStatus: number }).httpStatus
         : 0
       const { kind } = classify(status, message)
-      const mapped = mapErrorToPunishment(kind)
+      const providerRetryable = error instanceof Error && 'retryable' in error
+        ? (error as { retryable?: boolean }).retryable
+        : undefined
+      const providerRetryAfterRaw = error instanceof Error && 'retryAfterMs' in error
+        ? (error as { retryAfterMs?: number }).retryAfterMs
+        : undefined
+      const decision = decideError({
+        kind, httpStatus: status,
+        phase: isHeaderTimeout(error) ? 'header_timeout' : status > 0 ? 'response' : 'network',
+        message,
+        ...(providerRetryable === undefined ? {} : { providerRotateHint: providerRetryable }),
+        ...(providerRetryAfterRaw === undefined ? {} : { retryAfterMs: providerRetryAfterRaw }),
+      })
+      const mapped = decision
       /*
        * ⚠️ provider 自己解析出的「多久之后再来」要传下去（真实缺陷，2026-12-13）。
        *
@@ -1639,9 +1767,7 @@ async function handleProviderChat(input: {
        * 不传的话冷却会退回首头或 1 小时快照 —— 而真实等待 19 小时，
        * 于是每次重试都再罚一次，账号永远用不了。
        */
-      const providerRetryAfterMs = error instanceof Error && 'retryAfterMs' in error
-        ? (error as { retryAfterMs?: number }).retryAfterMs
-        : undefined
+      const providerRetryAfterMs = providerRetryAfterRaw
       if (mapped.punish) {
         const t = pool
           .applyFailure({
@@ -1649,7 +1775,7 @@ async function handleProviderChat(input: {
             kind: mapped.dimension,
             now: Date.now(),
             ...(providerRetryAfterMs === undefined ? {} : { resetAt: Date.now() + providerRetryAfterMs }),
-            reason: `${providerId}: ${message}`.slice(0, 200),
+            reason: redactErrorText(`${providerId}: ${message}`).slice(0, 200),
           })
           .catch(() => {})
         if (ctx !== undefined) ctx.waitUntil(t)
@@ -1661,17 +1787,19 @@ async function handleProviderChat(input: {
        * 「refresh_token 已失效，请重新登录」—— 两者的下一步动作完全不同。
        */
       lastError = {
-        status: 502,
-        message: refreshFailure === ''
+        status: decision.clientStatus,
+        kind,
+        decision,
+        message: redactErrorText(refreshFailure === ''
           ? message
-          : `${message}（自动续期也失败了：${refreshFailure.slice(0, 200)}）`,
+          : `${message}（自动续期也失败了：${refreshFailure.slice(0, 200)}）`),
       }
-      // 传输层失败：换号可能有用（也可能是本地出口抖动）
+      if (!decision.rotate) break
       continue
     }
 
     if (!upstream.ok) {
-      const text = await upstream.text().catch(() => '')
+      const text = await readTextCapped(upstream.body, UPSTREAM_ERROR_MAX_BYTES)
 
       // ⚠️ **401/403 先尝试续期，而不是直接判失败**（实测踩到）。
       //
@@ -1690,12 +1818,12 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(upstream.status, text) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
-          const fresh = await withRefreshGate(providerId, picked.uid, () =>
-            provider.refresh!(credential, AbortSignal.timeout(30_000)),
-          )
-          await pool.putCredential(picked.uid, fresh, Date.now())
-            refreshedDuringRetry = true
+          // ⚠️ 走续期统一入口：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await refreshAndPersist({
+            pool, realm: activeRealm, providerId, credential,
+            refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+          })
+          refreshedDuringRetry = true
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
           headerWait = upstreamSignal(request)
@@ -1705,45 +1833,33 @@ async function handleProviderChat(input: {
             const startedAt2 = Date.now()
             return {
               response: await streamResponse(retry.body, {
-                onFirstChunk: () => {
-                  const t = pool.noteSuccess(picked.uid, Date.now()).catch(() => {})
-                  if (ctx !== undefined) ctx.waitUntil(t)
-                  // 会话粘性：首帧到达即绑定，后续轮次优先落同一账号
-                  if (sessionKey !== '' && ctx !== undefined) {
-                    ctx.waitUntil(pool.bindSession(sessionKey, picked.uid, Date.now()).catch(() => {}))
-                  }
-                },
-                // ⚠️ 诊断用：区分「客户端断开」与「上游中断」
+                ...makeStreamHooks({
+                  pool, ctx, env, subkey, uid: picked.uid, modelLabel: `${providerId}/${model}`,
+                  sessionKey: scopedSessionKey, startedAt: startedAt2, tried,
+                  ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+                  stickyOwned,
+                }),
                 clientGone: () => request.signal.aborted,
-                // ⚠️ 无法归因的失败也记一笔（这条续期分支同样要接 ——
-                // 漏了它，「上游空响应」经这条路径失败时仍不可见）
-                onUnattributableFailure: () => {
-                  recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), 'upstream_empty_response')
-                },
-                onError: (message) => {
-                  const t = pool
-                    .applyFailure({
-                      uid: picked.uid,
-                      kind: punishmentForStreamError(message),
-                      now: Date.now(),
-                      reason: message.slice(0, 200),
-                    })
-                    .catch(() => {})
-                  if (ctx !== undefined) ctx.waitUntil(t)
-                },
-                onFinish: (usage) => {
-                  const t = pool
-                    .recordUsage({
-                      at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
-                      input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
-                      ms: Date.now() - startedAt2,
-                    })
-                    .catch(() => {})
-                  if (ctx !== undefined) ctx.waitUntil(t)
-                },
               }, wantsStream ? undefined : { model }),
             }
           }
+          // 续期后重放仍非 2xx：以重放的响应为准记账/决策，不丢弃
+          const retryText = await readTextCapped(retry.body, UPSTREAM_ERROR_MAX_BYTES)
+          const { kind: retryKind } = classify(retry.status, retryText)
+          const retryDecision = decideError({ kind: retryKind, httpStatus: retry.status })
+          if (retryDecision.punish) {
+            await pool.applyFailure({
+              uid: picked.uid, kind: retryDecision.dimension, now: Date.now(),
+              ...(model !== '' ? { model } : {}),
+              reason: redactErrorText(`${providerId} http=${retry.status}: ${retryText.slice(0, 160)}`),
+            }).catch(() => {})
+          }
+          lastError = {
+            status: retryDecision.clientStatus, kind: retryKind, decision: retryDecision,
+            message: redactErrorText(retryText.slice(0, 300) || `http=${retry.status}`),
+          }
+          if (!retryDecision.rotate) break
+          continue
         } catch (error) {
           // ## 🔴 续期失败的原因**必须带到用户可见的错误里**
           //
@@ -1762,28 +1878,9 @@ async function handleProviderChat(input: {
         }
       }
 
-      // ## ⚠️ 缺省判据必须把「**额度耗尽类业务码**」也算进来（真实缺陷）
-      //
-      // 旧写法是 `?? (status === 429 || status === 402)` —— 只看 HTTP 状态码。
-      // 而腾讯系把「额度耗尽」下发成**业务码 `14018`**（`classify` 会把它归成
-      // `credit_exhausted`），此时 HTTP 可能仍是 **200/400**，于是：
-      //
-      // ⇒ `rotate = false` ⇒ **既不换号、也不继续** ⇒ 用户看到「这个号用不了」
-      //   而其它账号明明还有余额。
-      //
-      // `buddy` / `workbuddy` 两个变体**没有**声明 `shouldRotate`（它们用缺省语义），
-      // 所以这条缺省判据就是它们唯一的换号依据 —— 漏掉业务码等于漏掉全部换号。
-      //
-      // ⇒ 缺省改为「HTTP 429/402 **或** 业务码被归成额度耗尽/限流」。
-      // ⚠️ 仍**不**把 `auth_error` 算进来：401 未必该换号（可能全部账号都过期），
-      //    那是各家 `shouldRotate` 自己的判断（已声明该方法的家不受本改动影响）。
-      const rotateDefault = (): boolean => {
-        if (upstream.status === 429 || upstream.status === 402) return true
-        const cls = classify(upstream.status, text)
-        return cls.kind === 'credit_exhausted' || cls.kind === 'rate_limited'
-      }
-      const rotate = provider.shouldRotate?.(upstream.status, text) ?? rotateDefault()
-
+      // 换号/罚号/状态码统一走决策表；provider.shouldRotate 只作 unknown 提示
+      const { kind: providerKind } = classify(upstream.status, text)
+      const providerHint = provider.shouldRotate?.(upstream.status, text)
       // ⚠️ **429 不能一律当账号级冷却**（实测缺陷，用户报「一会能用一会不能用」）。
       //
       // 上游 6004 说的是「usage exceeds frequency limit … alternatively, you can
@@ -1793,7 +1890,7 @@ async function handleProviderChat(input: {
       //
       // 复用与 buddy 路径相同的细分判据，避免两条路径口径分叉
       //（此前 buddy 路径已细分、这里没有 —— 同一个 bug 修了一半）。
-      const refined = refineModelScoped(upstream.status === 429 ? 'rate_limited' : 'unknown', text)
+      const refined = refineModelScoped(providerKind, text)
       // ⚠️ **文案解析不到时，退回标准的 `Retry-After` 头**。
       //
       // 上游文案格式**随时可能改**（`reset at … UTC+8` 是我们逆向出来的），
@@ -1808,29 +1905,19 @@ async function handleProviderChat(input: {
         : undefined
       const resolvedResetAt = refined.resetAt
         ?? (retryAfterMs === undefined ? undefined : Date.now() + retryAfterMs)
-      // ## 🔴 分类必须走 `classify`，不能只看状态码（真实缺陷，2026-11-27）
-      //
-      // 原实现是三元式：402→hard、429→细分、**其余一律 breaker**。
-      // ⇒ 400/401/403/404/422 全被当成「账号坏了」而熔断，其中包括：
-      //   · `11115` 上下文超限、`11135` 图片无效 —— AGENTS §6.7 明令**不罚号**
-      //     （那是客户端请求的问题，换号也不会变好，罚号只是让健康号变少）；
-      //   · 400 参数错误（如 `temperature out of range`）—— 纯客户端问题；
-      //   · 401 鉴权失败 —— 该走续期/重新登录，不该熔断。
-      //
-      // ⇒ 复用 buddy 路径的同一套 `classify` + `mapErrorToPunishment`，
-      //   两条路径口径必须一致（此前只改了 buddy 路径，又是「修一半」）。
-      const { kind: providerKind } = classify(upstream.status, text)
-      const providerMapped = mapErrorToPunishment(providerKind)
-      const failureKind: 'soft' | 'hard' | 'model' | 'breaker' | 'degrade' | 'session_dead' =
-        upstream.status === 402
-          ? 'hard'
-          : upstream.status === 429
-            ? refined.dimension
-            : providerMapped.dimension
-      // ⚠️ `punish === false`（如上下文超限 / 图片无效）⇒ **完全不罚号**，
-      // 但仍要换号（换一个号可能上下文预算更大）。
-      if (providerMapped.punish === false) {
-        lastError = { status: clientStatusFor(upstream.status, providerKind), message: text.slice(0, 300) }
+      const decision = decideError({
+        kind: providerKind,
+        httpStatus: upstream.status,
+        ...(providerHint === undefined ? {} : { providerRotateHint: providerHint }),
+        ...(resolvedResetAt === undefined ? {} : { retryAfterMs: Math.max(0, resolvedResetAt - Date.now()) }),
+      })
+      const failureKind = providerKind === 'rate_limited' ? refined.dimension : decision.dimension
+      if (!decision.punish) {
+        lastError = {
+          status: decision.clientStatus, kind: providerKind, decision,
+          message: redactErrorText(text.slice(0, 300) || `http=${upstream.status}`),
+        }
+        if (!decision.rotate) break
         continue
       }
       await pool
@@ -1843,98 +1930,54 @@ async function handleProviderChat(input: {
           // 或标准 `Retry-After` 头）：模型级冷却据此对齐上游墙钟，
           // 而不是我们自己猜 6 小时。
           ...(resolvedResetAt !== undefined ? { resetAt: resolvedResetAt } : {}),
-          reason: `${providerId} http=${upstream.status}: ${text.slice(0, 160)}`,
+          reason: redactErrorText(`${providerId} http=${upstream.status}: ${text.slice(0, 160)}`),
         })
         .catch(() => {})
       // ⚠️ 同上：不原样透传上游状态码（避免把网关故障伪装成客户端的 400）
       lastError = {
-        status: clientStatusFor(upstream.status, 'unknown'),
+        status: decision.clientStatus,
+        kind: providerKind,
+        decision,
         // ⚠️ **续期失败时要把原因一并说明** —— 否则用户只看到上游那句
         // 误导性的错误（如 codearts 的 `IAM authentication Unauthorized`），
         // 会以为账号被封，而真实原因是「凭据缺少续期材料，该重新登录」。
         // 两者该采取的行动完全不同：前者等，后者去重新登录。
-        message: refreshFailure !== ''
+        message: redactErrorText(refreshFailure !== ''
           ? `${text.slice(0, 200) || `http=${upstream.status}`}`
             + `（自动续期也失败了：${refreshFailure.slice(0, 200)}）`
-          : text.slice(0, 300) || `http=${upstream.status}`,
+          : text.slice(0, 300) || `http=${upstream.status}`),
       }
-      if (!rotate) break
+      if (!decision.rotate) break
       continue
     }
 
     if (upstream.body === null) {
-      lastError = { status: 502, message: '上游返回空 body' }
+      lastError = {
+        status: 502, message: '上游返回空 body', kind: 'server',
+        decision: decideError({ kind: 'server' }),
+      }
       continue
     }
 
     return {
       response: await streamResponse(upstream.body, {
-        // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
-        //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
+        ...makeStreamHooks({
+          pool, ctx, env, subkey, uid: picked.uid, modelLabel: `${providerId}/${model}`,
+          sessionKey: scopedSessionKey, startedAt: startedAt, tried,
+          ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+          stickyOwned,
+        }),
         clientGone: () => request.signal.aborted,
-        // ⚠️ 同上：无法归因的失败也要记账（模型名带供应商前缀，与成功记录一致）
-        onUnattributableFailure: () => {
-          recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), 'upstream_empty_response')
-        },
-        onFirstChunk: () => {
-          const t = pool.noteSuccess(picked.uid, Date.now()).catch(() => {})
-          if (ctx !== undefined) ctx.waitUntil(t)
-          // ## 🔴 主成功路径**必须**绑定会话（真实缺陷，2026-11-27）
-          //
-          // 会话粘性此前**只在两个「续期重试」分支里**绑定（:1081 / :1193），
-          // 而正常请求（不发生 401 重试）永远走不到那两条 ——
-          // ⇒ `getSession` 恒空、`bindSession` 从不发生
-          // ⇒ 「同一会话优先落同一账号」从未生效，上游 prompt cache 收益为 0。
-          //
-          // ⚠️ AGENTS §9.14 记着「会话粘性 ✅ 已修」，实际只接了一半；
-          // 而原有的单测断言「binds >= 2」恰好被那两个重试分支满足，
-          // 分辨不出主路径缺绑定 —— 典型的**假通过**（已补更精确的断言）。
-          if (sessionKey !== '' && ctx !== undefined) {
-            ctx.waitUntil(pool.bindSession(sessionKey, picked.uid, Date.now()).catch(() => {}))
-          }
-        },
-        onError: (message) => {
-          const t = pool
-            .applyFailure({
-              uid: picked.uid,
-              kind: punishmentForStreamError(message),
-              now: Date.now(),
-              reason: message.slice(0, 200),
-            })
-            .catch(() => {})
-          if (ctx !== undefined) ctx.waitUntil(t)
-        },
-        onFinish: (usage) => {
-          const record = {
-            at: Date.now(),
-            uid: picked.uid,
-            // ⚠️ 用量里记**带前缀**的模型名：否则多供应商下的同名模型会混在一起
-            model: `${providerId}/${model}`,
-            input: usage?.input ?? 0,
-            output: usage?.output ?? 0,
-            ok: true,
-            ms: Date.now() - startedAt,
-          }
-          const t = pool.recordUsage(record).catch((error: unknown) => {
-            console.error('[usage] 记录用量失败：', error instanceof Error ? error.message : String(error))
-          })
-          if (ctx !== undefined) ctx.waitUntil(t)
-          else void t
-
-          // 子密钥：同 chat 路径，补录真实 token
-          if (subkey !== undefined) {
-            const st = settleUsage(env, subkey.record, record.input, record.output, `${providerId}/${model}`, subkey.ip)
-            if (ctx !== undefined) ctx.waitUntil(st)
-            else void st
-          }
-        },
       }, wantsStream ? undefined : { model }),
     }
   }
 
+  if (stickyOwned && scopedSessionKey !== '') {
+    for (const uid of tried) await pool.unbindSessionIf(scopedSessionKey, uid).catch(() => {})
+  }
+  await releaseStickyLease()
   // ⚠️ 同上：失败也要记用量（模型名带供应商前缀，与成功记录的口径一致）。
-  // ⚠️ 这条路径的 `lastError` 类型里没有 `kind` 字段，故不传错误类别。
-  recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now())
+  recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), lastError?.kind)
   return {
     response: jsonError(
       lastError?.status ?? 503,
@@ -1944,8 +1987,15 @@ async function handleProviderChat(input: {
         // 用户会去重新导入一份好凭据，而真实原因是**等几分钟就好**。
         ? (await describeNoAccount(env, activeRealm, providerId))
         : `供应商「${provider.name}」请求失败：${lastError.message}`,
-      'provider_error',
+      lastError?.kind ?? 'provider_error',
+      {
+        ...(lastError?.decision?.retryAfterMs === undefined
+          ? {}
+          : { retryAfterMs: lastError.decision.retryAfterMs }),
+      },
     ),
+    ...(lastError?.decision === undefined ? {} : { decision: lastError.decision }),
+    ...(lastError?.kind === undefined ? {} : { errorKind: lastError.kind }),
   }
 }
 
@@ -2063,148 +2113,93 @@ export function isAuthLikeFailure(status: number, detail: string): boolean {
 /**
  * 非流式响应：把上游 SSE 读完、聚合成一个 `chat.completion`。
  *
- * ⚠️ 这里的 `await reader.read()` 会一直读到上游结束 —— 对长回答可能耗时较久。
- * 这是**非流式的固有代价**（客户端要的就是「等完整结果」），
- * 且等待网络 I/O **不计入 CPU 预算**（AGENTS.md §8.2.2 第 2 条）。
+ * PR4：读体有界（总字节/总时长/空闲三重上限）、中途错误帧不伪装成功、
+ * 终态与流式路径同一套 exactly-once 结算。
  */
 async function nonStreamingResponse(
   upstreamBody: ReadableStream<Uint8Array>,
   model: string,
-  hooks: {
-    onFirstChunk: () => void
-    onError: (message: string) => void
-    onFinish?: (usage: { input: number; output: number } | undefined) => void
-    /**
-     * ⚠️ **诊断用**：客户端是否已断开（`request.signal.aborted`）。
-     *
-     * 与流式路径的 `hooks.clientGone` 同一用途 —— 这是「客户端取消」与
-     * 「上游失败」的**唯一分界**。非流式路径读体时同样需要它：
-     * 不分清就会把用户的取消动作记成账号失败，进而熔断健康账号。
-     */
-    clientGone?: () => boolean
-    /**
-     * ⚠️ **只做记账、不惩罚账号**的回调：用于「上游拒了但定位不到错误帧」
-     * 这种**无法归因**的失败（见下方空响应兜底的说明）。
-     *
-     * 与 `onError` 的区别：`onError` 会触发 `applyFailure`（罚账号），
-     * 而这里**只是让用量面板知道「这次请求失败了」**。
-     * 混用会让上游抽风误伤健康账号。
-     */
-    onUnattributableFailure?: (reason: string) => void
-  },
+  hooks: StreamHooks,
+  limits: StreamLimits = {},
 ): Promise<Response> {
   const reader = upstreamBody.getReader()
   const decoder = new TextDecoder()
+  const maxBytes = limits.maxBytes ?? NON_STREAMING_MAX_BYTES
+  const maxTotalMs = limits.maxTotalMs ?? STREAM_MAX_TOTAL_MS
+  const startedAt = Date.now()
   let raw = ''
-  /**
-   * 🔴 **读体失败必须被翻译成上游错误，不能让它穿透成 500。**
-   *
-   * ## 实测缺陷（用户报「qoder 调用不了」，返回 `服务内部错误`）
-   *
-   * 原先这里只有 `try/finally`、**没有 `catch`**。而 provider 的推理超时
-   * （qoder 的 `INFER_TIMEOUT_MS`）触发点**不在** `provider.chat()` 里 ——
-   * `chat()` 返回 `Response` 时**流还没读完**，超时是在**这里读体时**炸的。
-   *
-   * ⇒ 那个 `TimeoutError` 穿透整个 `handleProviderChat`（它的 try 只包了
-   * `provider.chat` 调用）⇒ 落到 Worker 异常边界 ⇒ 客户端看到
-   * **`服务内部错误`**，而不是「上游超时，请重试」。
-   *
-   * ⚠️ 这是**错误分类**错误：上游慢/超时是**可重试的上游问题**，
-   * 不是我们的内部故障。把它报成 500 会让用户以为服务坏了。
-   *
-   * ⚠️ 修法：在这里兜住，**转成一个正常的错误响应**（与「上游返回错误帧」
-   * 同一条出口），并调用 `hooks.onError` 让它参与记账/换号。
-   */
+  let totalBytes = 0
+  let terminalSent = false
+  const sendTerminal = (t: StreamTerminal): void => {
+    if (terminalSent) return
+    terminalSent = true
+    hooks.onTerminal(t)
+  }
+  const fail = (message: string, status: number): Response => {
+    const clean = redactErrorText(message)
+    const decision = decisionForStreamError(clean)
+    sendTerminal({ status: 'error', error: clean, decision })
+    return jsonError(status, clean, 'upstream_error', {
+      ...(decision.retryAfterMs === undefined ? {} : { retryAfterMs: decision.retryAfterMs }),
+    })
+  }
+
   try {
     for (;;) {
-      const { done, value } = await readWithIdleTimeout(reader)
+      if (Date.now() - startedAt > maxTotalMs) {
+        throw new Error(`上游流总时长超过上限（${Math.round(maxTotalMs / 1000)} 秒），已终止`)
+      }
+      const { done, value } = await readWithIdleTimeout(reader, limits.idleMs)
       if (done) break
+      if (value === undefined) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        try { await reader.cancel() } catch { /* 已取消 */ }
+        return fail(`上游响应超过上限（${maxBytes} 字节），已终止`, 502)
+      }
       raw += decoder.decode(value, { stream: true })
     }
+    raw += decoder.decode()
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
-    // ## 🔴 必须区分「客户端断开」与「上游失败」
-    //
-    // ⚠️ 我第一版**无条件**调 `hooks.onError(message)`，那是错的：
-    // 客户端中途取消（用户点了停止 / 关了标签页 / 客户端超时）同样会让
-    // 上游流 abort、`reader.read()` 抛 `AbortError`，于是**一个健康账号
-    // 会因用户的取消动作被记一次失败**，而 `punishmentForStreamError`
-    // 对非 11128 的错误一律返回 `'breaker'` ⇒ **3 次就把好号熔断 30 分钟**。
-    //
-    // ⇒ 症状正是本项目反复踩到的那个：「账号明明好的，却越来越用不了」。
-    //
-    // ⚠️ 本项目已有这条纪律（`qoder.ts:924`、`zcode.ts:752` 都显式把
-    // 「请求已被客户端取消」原样区分开），且流式路径**已经**用
-    // `hooks.clientGone?.()` 做这个判别（见下方 `[stream] aborted` 那段）。
-    // 非流式路径此前漏了同一条判据 —— 又是「同一个 bug 只修一半」。
-    const clientGone = hooks.clientGone?.() === true
-    if (clientGone) {
-      // ⚠️ **不记失败、不惩罚账号**：这不是账号的问题。
-      // 也不必回响应体（客户端已经走了），但返回一个明确的 499 语义响应，
-      // 便于日志/中间层观察，且**不**触发 hooks.onError。
-      //
-      // ⚠️ 但**要记一笔用量失败**（不罚号）：否则这条路径在用量面板里
-      // 完全不可见（`failed` 恒 0），与流式路径的口径不一致。
-      hooks.onUnattributableFailure?.('client_closed_nonstream')
-      return new Response(
-        JSON.stringify({
-          error: {
-            message: '请求已被客户端取消（连接已断开）。',
-            type: 'client_closed_request',
-            code: 'client_closed_request',
-          },
-        }),
-        { status: 499, headers: { 'content-type': 'application/json; charset=utf-8' } },
-      )
+    if (hooks.clientGone?.() === true) {
+      sendTerminal({ status: 'cancelled' })
+      return jsonError(499, '请求已被客户端取消（连接已断开）。', 'client_closed_request')
     }
-    // ⚠️ 超时/中止 ⇒ 如实说「上游超时/繁忙」，并标成**可重试**。
-    const timedOut = /timeout|timed out|abort/i.test(detail)
-    const message = timedOut
-      ? `读取上游响应超时（${model}）：上游长时间不返回数据。请稍后重试。`
-      : `读取上游响应失败（${model}）：${detail}`
-    // 让记账路径知道这次失败（换号/冷却仍按既有规则走）。
-    hooks.onError(message)
-    return new Response(
-      JSON.stringify({
-        error: {
-          message,
-          // ⚠️ 用 `upstream_error`（502 语义）而不是 `internal_error` ——
-          // 这是**上游**的问题，不是我们的内部故障。
-          type: 'upstream_error',
-          code: 'upstream_error',
-        },
-      }),
-      { status: 502, headers: { 'content-type': 'application/json; charset=utf-8' } },
+    const timedOut = /timeout|timed out|abort|超时/i.test(detail)
+    return fail(
+      timedOut
+        ? `读取上游响应超时（${model}）：上游长时间不返回数据。请稍后重试。`
+        : `读取上游响应失败（${model}）：${detail}`,
+      timedOut ? 504 : 502,
     )
   } finally {
-    try {
-      reader.releaseLock()
-    } catch {
-      // 忽略
-    }
+    try { reader.releaseLock() } catch { /* 忽略 */ }
   }
 
   const completion = aggregateSse(raw, { model, now: Date.now() })
-  const choice = completion.choices[0]
+  const usageRaw = completion.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
+  const usage = usageRaw === undefined
+    ? undefined
+    : { input: usageRaw.prompt_tokens ?? 0, output: usageRaw.completion_tokens ?? 0 }
 
-  // 上游错误以 SSE 帧形式返回（HTTP 200）：必须显式报错，不能假装成功。
-  //
-  // ⚠️ 判据是「**没有正文也没有思考过程**」，不能只看 `usage`。
-  // 实测踩到：CodeArts 的模型名错误帧既没有 `usage` 也没有正文，
-  // 而某次判断只查了 usage —— 结果给客户端一个 `content:''` 的空回答，
-  // 用户以为是模型不行，其实是模型名写错了。
-  // ⚠️ 判据**只看有没有内容**，`usage` 不参与判断。
-  //
-  // 我原先写的是 `... && (completion.usage === undefined || completion.usage === null)`——
-  // ⚠️ 那是**错的**：它把「有 usage」当成「不是空响应」的理由，
-  // 于是「消耗了 token 但没产出任何内容」这种**最需要报错**的形态反而被放过
-  //（实测 codearts 就会回 `content:'' + usage:null` 或带 usage 的空帧）。
-  // `usage` 只说「上游计了费」，与「有没有内容」无关。
-  // ⚠️ **必须排除「只调用工具」的正常响应**：那时 `content` 也是 `''`
-  //（`aggregateSse` 把工具调用放进 `choice.message.tool_calls`，
-  // `finish_reason` 为 `'tool_calls'`）。不排除就会把一次**成功**的工具调用
-  // 误报成「上游返回空响应」—— 那是比原缺陷更糟的假阳性
-  //（工具调用是 agent 场景的主路径）。
+  // 中途错误帧（哪怕已有部分内容）不得伪装成成功
+  const upstreamError = findUpstreamError(raw)
+  if (upstreamError !== undefined) {
+    const clean = redactErrorText(upstreamError)
+    const decision = decisionForStreamError(clean)
+    sendTerminal({
+      status: 'error',
+      ...(usage === undefined ? {} : { usage }),
+      error: clean,
+      decision,
+    })
+    return jsonError(decision.clientStatus, clean, 'upstream_error', {
+      ...(decision.retryAfterMs === undefined ? {} : { retryAfterMs: decision.retryAfterMs }),
+    })
+  }
+
+  const choice = completion.choices[0]
   const toolCalls = (choice?.message as { tool_calls?: unknown[] } | undefined)?.tool_calls
   const hasToolCalls = Array.isArray(toolCalls) && toolCalls.length > 0
   if (
@@ -2213,109 +2208,21 @@ async function nonStreamingResponse(
     && choice.message.content === ''
     && (choice.message.reasoning_content ?? '') === ''
   ) {
-    // ⚠️ **先处理「整个响应体就是一个 JSON（不是 SSE）」的情况**。
-    //
-    // 实测踩到：某些上游（如 CodeArts 经华为 APIG）在 HTTP **200** 下直接
-    // 回一个**裸 JSON 错误体**，完全没有 `data: ` 前缀。此时：
-    // - `aggregateSse` 找不到任何 `data:` 行 ⇒ 产出空 completion；
-    // - 下面的逐行扫描也要求 `line.startsWith('data: ')` ⇒ 同样找不到错误。
-    // 结果客户端拿到 `content:'' + finish_reason:'stop'` 的**空回答**，
-    // 完全看不出上游其实报错了。
-    //
-    // 故这里先尝试把整个 body 当 JSON 解析，并用同一套 `detectErrorFrame`
-    // 判据识别错误。
-    const trimmedRaw = raw.trim()
-    if (trimmedRaw.startsWith('{') || trimmedRaw.startsWith('[')) {
-      try {
-        const whole = JSON.parse(trimmedRaw) as Record<string, unknown>
-        const wholeErr = detectErrorFrame(whole)
-        if (wholeErr !== undefined) {
-          hooks.onError(wholeErr)
-          return jsonError(502, wholeErr, 'upstream_error')
-        }
-      } catch {
-        // 不是合法 JSON：交给下面的逐帧扫描
-      }
-    }
-
-    // 流里没有任何内容 —— 找一下是不是错误帧
-    //
-    // ## 🔴 必须复用 `parseSseLine`，不能自己 `startsWith('data: ')`
-    //
-    // 实测缺陷：codearts 经华为 APIG 回的原文是
-    // ```
-    // data:{"error_code":"InferHub.4004.200","error_msg":"benefit not found",...}
-    // ```
-    // ⚠️ 注意 **`data:` 后面没有空格**。
-    //
-    // 而本段原先判的是 `line.startsWith('data: ')`（**带空格**）
-    // ⇒ 这一帧**永远匹配不上** ⇒ 扫不到错误帧 ⇒ 落到下面那条通用兜底，
-    // 用户看到的是「上游返回了空响应…」，而**真实原因是 `benefit not found`**
-    //（账号权益未生效，该采取的行动完全不同）。
-    //
-    // ⚠️ 更值得记的是：**同一个项目里 `parseSseLine`（`stream.ts:47`）
-    // 早就同时容忍两种写法**（`startsWith('data:')` + `.trim()`）——
-    // 我在这里又手写了一遍解析，就漏掉了无空格形态。
-    // **教训：SSE 解析一律走 `parseSseLine`，不要手写前缀判断。**
-    for (const line of raw.split('\n')) {
-      const frame = parseSseLine(line)
-      // ⚠️ `parseSseLine` 已经把注释/空行/`[DONE]` 归为 `ignore`/`done`。
-      // `kind === 'error'` 是它自己解析出的错误（`data:` 前缀两种写法都认）。
-      if (frame.kind === 'error' && typeof frame.error === 'string') {
-        hooks.onError(frame.error)
-        return jsonError(502, frame.error, 'upstream_error')
-      }
-      if (frame.kind !== 'chunk' || typeof frame.data !== 'string') continue
-      try {
-        const parsed = JSON.parse(frame.data) as Record<string, unknown>
-        const err = detectErrorFrame(parsed)
-        if (err !== undefined) {
-          hooks.onError(err)
-          return jsonError(502, err, 'upstream_error')
-        }
-      } catch {
-        // 非 JSON 帧，继续找
-      }
-    }
-
-    // ## 🔴 找不到错误帧时**也必须报错**，不能落回静默空回复
-    //
-    // 实测缺陷（用户报「codearts 调用不了」，且现象是**空回复而不是报错**）：
-    // CodeArts 在「并发会话数已达上限(3个)」时，旧版路径会给一个
-    // `content:'' + finish_reason:'stop' + usage:null` 的 **HTTP 200 空答案**，
-    // 而它在流式路径**是**会报错的 —— 两条路径口径不一致。
-    //
-    // ⚠️ 上面那段只在**识别到错误帧**时才报错；若上游给的是「合法但完全空」
-    // 的响应（没有错误帧、也没有内容），流程会**落回下面的正常返回**
-    // ⇒ 客户端拿到 `content:''`，看起来像「模型说了空话」。
-    //
-    // ⚠️ 这是本项目 §7.2「失败必须显式」明确禁止的形态：**空回复比报错更糟**，
-    // 用户会以为是模型能力问题，而真实原因是上游拒绝了这次请求。
-    // ⇒ 兜底：走到这里说明「既没内容、也没能定位到错误帧」，那也要如实报错。
-    //
-    // ⚠️ 注意此处**不能**用 `hooks.onError` 记成「账号失败」——我们无法确定
-    // 是账号问题还是上游临时抽风，而误记会让健康账号被冷却
-    //（本项目反复踩到的「状态看着对、行为不对」型缺陷）。只如实回报给客户端。
-    const snippet = raw.trim().slice(0, 200)
-    // ⚠️ 记一笔「失败」（**不罚号**）：否则这条最常走的失败路径
-    // 在用量面板里完全不可见（`failed` 恒 0）。
-    hooks.onUnattributableFailure?.('upstream_empty_response')
-    return jsonError(
-      502,
-      '上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）。'
-        + '这通常意味着上游临时拒绝或该模型不可用，请稍后重试。'
-        + (snippet === '' ? '' : `上游原文片段：${snippet}`),
-      'upstream_error',
-    )
+    const snippet = redactErrorText(raw.trim().slice(0, 200))
+    const message = '上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）。'
+      + '这通常意味着上游临时拒绝或该模型不可用，请稍后重试。'
+      + (snippet === '' ? '' : `上游原文片段：${snippet}`)
+    // 无法归因：记失败但不罚号
+    sendTerminal({
+      status: 'error',
+      error: message,
+      decision: { rotate: false, punish: false, dimension: 'soft', clientStatus: 502, acceptedUnknown: true },
+    })
+    return jsonError(502, message, 'upstream_error')
   }
 
-  hooks.onFirstChunk()
-  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
-  hooks.onFinish?.(
-    usage === undefined
-      ? undefined
-      : { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 },
-  )
+  hooks.onFirstContent()
+  sendTerminal({ status: 'success', ...(usage === undefined ? {} : { usage }) })
   return new Response(JSON.stringify(completion), {
     status: 200,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
@@ -2323,6 +2230,55 @@ async function nonStreamingResponse(
 }
 
 // ─────────────────────── 聚合 provider（跨渠道临期优先） ───────────────────────
+
+/**
+ * 聚合总时限（PR5）：目录 + 余额探测 + 候选派发尝试的总预算。
+ *
+ * ⚠️ 它约束的是「开始生成之前」的全部等待与切换，不掐已开始的流：
+ * 流式响应一旦返回就不再受它管（长生成由流空闲/总时长上限管）；
+ * 非流式若已完整生成成功，即使超过总时限也直接返回、不重跑。
+ */
+export const AGGREGATE_TOTAL_DEADLINE_MS = 120_000
+/** 目录阶段预算（并行限并发后 15s 足够；单家上限 8s）。 */
+export const AGGREGATE_CATALOG_BUDGET_MS = 15_000
+/** 余额探测阶段预算（单家上限 5s）。 */
+export const AGGREGATE_BALANCE_BUDGET_MS = 10_000
+/** 聚合探测并发上限（Workers 出站连接与上游风控的平衡）。 */
+export const AGGREGATE_PROBE_CONCURRENCY = 3
+/** 目录短 TTL 缓存（按 realm+provider+uid，不串账号）。 */
+export const AGGREGATE_CATALOG_TTL_MS = 60_000
+/** 余额短 TTL 缓存（临期排序不需要秒级新鲜，30s 内复用）。 */
+export const AGGREGATE_BALANCE_TTL_MS = 30_000
+
+interface AggregateCacheEntry<T> { expiresAt: number; value: T }
+const aggregateCatalogCache = new Map<string, AggregateCacheEntry<import('../providers/types.js').ProviderModel[]>>()
+const aggregateBalanceCache = new Map<string, AggregateCacheEntry<number>>()
+
+/** 测试用：清聚合缓存（避免跨用例串扰）。 */
+export function clearAggregateCachesForTest(): void {
+  aggregateCatalogCache.clear()
+  aggregateBalanceCache.clear()
+}
+
+/** 限并发 map（保持输入顺序输出）。 */
+export async function runWithConcurrencyLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    for (;;) {
+      const i = next
+      next += 1
+      if (i >= items.length) return
+      out[i] = await fn(items[i] as T, i)
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
 
 /**
  * 聚合请求的派发。
@@ -2341,13 +2297,11 @@ async function nonStreamingResponse(
  * 只有**还没开始输出内容就失败**（HTTP ≥ 400）时才换下一个候选。
  * 一旦开始流式输出就不再切换 —— 那会把半截回答换成另一个模型的回答。
  *
- * ## 为什么不缓存目录/到期时刻
+ * ## 缓存（PR5）
  *
- * 参考实现缓存 60 秒。我们**先不缓存**，理由：Workers 的 isolate 随时被回收，
- * 模块级缓存在多 isolate 下命中率低、且会引入「缓存新旧不一致」这类难查问题；
- * 而「临期优先」的正确性恰恰依赖到期时刻够新。代价是每次聚合请求多几次
- * 上游调用 —— 对**本人自用**的规模可接受，且刻意优先正确性。
- * 若将来发现开销明显，再加缓存（届时必须带 TTL 与 `force` 旁路）。
+ * 目录 60s / 余额 30s 短 TTL、按 realm+provider+uid 分键：同 isolate 内
+ * 连续聚合请求不再串行重拉全部渠道；换账号/换 realm 不串缓存。
+ * isolate 被回收只是缓存冷启动，不影响正确性。
  */
 async function handleAggregateChat(input: {
   model: string
@@ -2362,8 +2316,32 @@ async function handleAggregateChat(input: {
   subkey?: SubkeyContext
 }): Promise<GatewayResult> {
   const { model, rawBody, request, env, realm, ctx, sessionKey, subkey } = input
+  const aggregateStartedAt = Date.now()
+  const aggregateDeadlineAt = aggregateStartedAt + AGGREGATE_TOTAL_DEADLINE_MS
+  const deadlineExceeded = (): boolean => Date.now() > aggregateDeadlineAt
+  const deadlineResponse = (): GatewayResult => ({
+    response: jsonError(
+      504,
+      `聚合路由超过总时限（${Math.round(AGGREGATE_TOTAL_DEADLINE_MS / 1000)} 秒），已停止切换渠道。请稍后重试。`,
+      'aggregate_deadline_exceeded',
+      { retryAfterMs: 5_000 },
+    ),
+    decision: { rotate: false, punish: false, dimension: 'soft', clientStatus: 504, acceptedUnknown: true },
+    errorKind: 'aggregate_deadline_exceeded',
+  })
 
-  const virtuals = await loadAggregateCatalog(env, realm)
+  let virtuals: ReturnType<typeof buildVirtualModels>
+  try {
+    virtuals = await loadAggregateCatalog(
+      env, realm, request.signal,
+      Math.min(aggregateStartedAt + AGGREGATE_CATALOG_BUDGET_MS, aggregateDeadlineAt),
+    )
+  } catch (error) {
+    if (request.signal.aborted) {
+      return { response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request') }
+    }
+    throw error
+  }
   if (virtuals.length === 0) {
     return {
       response: jsonError(
@@ -2464,9 +2442,24 @@ async function handleAggregateChat(input: {
     }
   }
 
-  // 探测到期时刻并做临期优先排序。
-  const expiry = await probeExpiries(env, realm, routed, request.signal)
-  const ranked = rankCandidates(routed, (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+  // 探测到期时刻并做临期优先排序（带余额阶段预算与客户端取消）。
+  let probes: Map<string, AggregateProbe>
+  try {
+    probes = await probeExpiries(
+      env, realm, routed, request.signal,
+      Math.min(Date.now() + AGGREGATE_BALANCE_BUDGET_MS, aggregateDeadlineAt),
+      sessionKey,
+    )
+  } catch (error) {
+    if (request.signal.aborted) {
+      return { response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request') }
+    }
+    throw error
+  }
+  const ranked = rankCandidates(
+    routed,
+    (c) => probes.get(`${c.provider}\u0000${c.realId}`)?.expiry ?? EXPIRY_UNUSABLE,
+  )
 
   if (ranked.length === 0) {
     // ⚠️ 如实区分「查不到额度」与「没有候选」—— 用户的下一步动作不同。
@@ -2481,9 +2474,13 @@ async function handleAggregateChat(input: {
   }
 
   // 逐个候选试。**只在「还没输出内容就失败」时换下一个**。
-  let lastError: { status: number; message: string } | undefined
+  let lastError: { status: number; message: string; decision?: ErrorDecision } | undefined
   const tried: string[] = []
   for (const c of ranked) {
+    if (request.signal.aborted) {
+      return { response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request') }
+    }
+    if (deadlineExceeded()) return deadlineResponse()
     // ⚠️ 把请求体里的 `model` 换成**该渠道的真实 id**再派发。
     // 不换会让上游收到规范键（它不认识）⇒ 404 / 落到默认模型。
     const body = rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
@@ -2504,11 +2501,16 @@ async function handleAggregateChat(input: {
         ...(subkey !== undefined ? { subkey } : {}),
         tried: [],
         sessionKey,
+        // PR5：探测时选定的账号就是实际首选账号（探测/选号一致）
+        ...((probes.get(`${c.provider}\u0000${c.realId}`)?.uid ?? '') === ''
+          ? {}
+          : { preferredUid: probes.get(`${c.provider}\u0000${c.realId}`)?.uid }),
       })
     } catch (error) {
       lastError = {
         status: 502,
-        message: `聚合候选「${c.provider}」异常：${error instanceof Error ? error.message : String(error)}`,
+        message: redactErrorText(`聚合候选「${c.provider}」异常：${error instanceof Error ? error.message : String(error)}`),
+        decision: decideError({ kind: 'server' }),
       }
       tried.push(c.provider)
       continue
@@ -2524,12 +2526,23 @@ async function handleAggregateChat(input: {
     // 错误响应：读出正文用于「所有候选都失败」时的说明（可安全读，非流式体）。
     let message = `http=${result.response.status}`
     try {
-      message = (await result.response.clone().text()).slice(0, 200)
+      message = (await readTextCapped(result.response.clone().body, UPSTREAM_ERROR_MAX_BYTES)).slice(0, 200)
     } catch {
       // 读不到就用状态码兜底（不静默）
     }
-    lastError = { status: result.response.status, message }
+    lastError = {
+      status: result.response.status,
+      message: redactErrorText(message),
+      ...(result.decision === undefined ? {} : { decision: result.decision }),
+    }
     tried.push(c.provider)
+    // 确定性错误（参数/上下文/审查/可能已受理超时）不换渠道，直接返回原响应。
+    // acceptedUnknown=true 表示上游可能已受理并生成，换渠道重跑会重复计费。
+    const rotate = result.decision === undefined
+      ? (result.response.status !== 499 && result.response.status !== 400)
+      : result.decision.rotate && !result.decision.acceptedUnknown
+    if (!rotate) return result
+    if (deadlineExceeded()) return deadlineResponse()
   }
 
   const detail = lastError === undefined ? '没有候选' : lastError.message
@@ -2538,49 +2551,66 @@ async function handleAggregateChat(input: {
       lastError?.status ?? 503,
       `聚合模型「${model}」的全部候选都失败了（已试：${tried.join('、')}）。最后一次：${detail}`,
       'provider_error',
+      {
+        ...(lastError?.decision?.retryAfterMs === undefined
+          ? {}
+          : { retryAfterMs: lastError.decision.retryAfterMs }),
+      },
     ),
+    ...(lastError?.decision === undefined ? {} : { decision: lastError.decision }),
   }
 }
 
 /**
- * 拉一份跨渠道目录并归成虚拟模型。
+ * 拉一份跨渠道目录并归成虚拟模型（PR5：限并发并行 + 阶段预算 + 短 TTL 缓存）。
  *
- * ⚠️ 逐家**串行**：Workers 同时出站连接上限 6，且并行打上游更容易触发风控
- * （与 `/v1/models` 同一条纪律）。
- *
- * ⚠️ 单家失败**只跳过它**（记日志），不让整个聚合不可用 ——
- * 一家凭据过期不该让「用哪家更划算」这件事整个失效。
+ * ⚠️ 单家失败**只跳过它**（记日志），不让整个聚合不可用；
+ * 客户端取消则原样抛出（不吞成「目录为空」）。
  */
-async function loadAggregateCatalog(env: Env, realm: string): Promise<ReturnType<typeof buildVirtualModels>> {
-  const catalogs: ProviderCatalog[] = []
-  for (const providerId of providerIds()) {
-    if (providerId === AGGREGATE_PROVIDER_ID) continue
+async function loadAggregateCatalog(
+  env: Env,
+  realm: string,
+  signal: AbortSignal,
+  deadlineAt: number,
+): Promise<ReturnType<typeof buildVirtualModels>> {
+  const providerList = providerIds().filter((providerId) => {
+    if (providerId === AGGREGATE_PROVIDER_ID) return false
     const provider = findProvider(providerId)
-    if (provider === undefined || !provider.capabilities.listModels) continue
-    try {
-      const models = await listModelsForProvider(env, realm, providerId)
-      if (models.length > 0) catalogs.push({ provider: providerId, models })
-    } catch (error) {
-      console.warn(
-        `[aggregate] 跳过 ${providerId} 的目录：`,
-        error instanceof Error ? error.message : String(error),
-      )
-    }
-  }
-  return buildVirtualModels(catalogs)
+    return provider !== undefined && provider.capabilities.listModels
+  })
+  const catalogs = await runWithConcurrencyLimit(
+    providerList,
+    AGGREGATE_PROBE_CONCURRENCY,
+    async (providerId): Promise<ProviderCatalog | undefined> => {
+      if (signal.aborted) throw new Error('请求已被客户端取消')
+      if (Date.now() > deadlineAt) return undefined
+      try {
+        const models = await listModelsForProvider(env, realm, providerId, signal, deadlineAt)
+        return models.length > 0 ? { provider: providerId, models } : undefined
+      } catch (error) {
+        if (signal.aborted) throw error
+        console.warn(
+          `[aggregate] 跳过 ${providerId} 的目录：`,
+          error instanceof Error ? error.message : String(error),
+        )
+        return undefined
+      }
+    },
+  )
+  return buildVirtualModels(catalogs.filter((c): c is ProviderCatalog => c !== undefined))
 }
 
 /**
- * 取某家在**某 realm** 下一个可用账号的模型目录。
+ * 取某家在**某 realm** 下一个可用账号的模型目录（带短 TTL 缓存）。
  *
- * ⚠️ 走**续期重试**（与 `/v1/models` 同一条路径）：过期令牌不该让整家
- * 从聚合目录里消失。也**同样跳过用户已关闭的供应商** ——
- * 否则「我关了它」在聚合路径上失效。
+ * 缓存键含 uid：换账号不串目录。用户关闭的家不读缓存、直接跳过。
  */
 async function listModelsForProvider(
   env: Env,
   realm: string,
   providerId: string,
+  signal: AbortSignal,
+  deadlineAt: number,
 ): Promise<import('../providers/types.js').ProviderModel[]> {
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
   const accounts = await pool.listAccounts(realm, Date.now())
@@ -2589,25 +2619,28 @@ async function listModelsForProvider(
 
   const provider = findProvider(providerId)
   if (provider === undefined) return []
-
-  // ⚠️ 用户关闭的家在聚合路径上也要跳过（关闭 = 彻底关掉）
   if (await isProviderClosedByUser(env, providerId)) return []
 
   const account = usable[0] as (typeof usable)[number]
+  const cacheKey = `${realm}\u0000${providerId}\u0000${account.uid}`
+  const cached = aggregateCatalogCache.get(cacheKey)
+  if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value
+
   const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
   if (credential === undefined) return []
 
+  const remaining = deadlineAt - Date.now()
+  if (remaining <= 0) return []
   const bound = providerForCall(providerId, provider, () => bindBuddy(env))
-  try {
-    return await bound.listModels(credential, AbortSignal.timeout(20_000))
-  } catch (error) {
-    // ⚠️ 目录拉取失败时**不在这里续期**：续期需要 `putCredential` 回写，
-    // 而那套逻辑在 `index.ts` 的 `withRefreshRetry` 里（私有的）。
-    // 这里**如实抛出**，由 `loadAggregateCatalog` 逐家兜错跳过 ——
-    // 一个令牌过期的家不该让整个聚合目录消失，但也不该在这里假装成功。
-    //（正常路径上令牌由 cron 的主动续期与网关的 401 兜底维护，很少走到这里。）
-    throw error
-  }
+  const models = await bound.listModels(
+    credential,
+    AbortSignal.any([signal, AbortSignal.timeout(Math.min(8_000, remaining))]),
+  )
+  aggregateCatalogCache.set(cacheKey, {
+    expiresAt: Date.now() + AGGREGATE_CATALOG_TTL_MS,
+    value: models,
+  })
+  return models
 }
 
 /**
@@ -2646,84 +2679,114 @@ async function filterDisabledCandidates(
   return candidates.filter((c) => !(off.get(c.provider)?.has(c.realId) ?? false))
 }
 
+/** 聚合探测结果：到期时刻 + 探测时选定的账号（实际派发首选它）。 */
+export interface AggregateProbe {
+  expiry: number
+  uid: string
+}
+
 /**
- * 为每个候选探测「积分最早作废时刻」。
+ * 为每个候选探测「积分最早作废时刻」（PR5：限并发 + 阶段预算 + 短 TTL 缓存）。
  *
- * ⚠️ 用我们既有的 `ProviderBalance.earliestExpiry` —— 它本来就存在
- * （10/12 家已实现），故这里**不需要**参考实现那套 590 行的分渠道折算：
- * 各家的 `balance()` 已经把它算好了。这正是「复用既有能力」的好处。
- *
- * ⚠️ 探测失败 ⇒ `EXPIRY_UNUSABLE`（**不是**「长期」）——
- * 我们**不知道**那个渠道能不能用，不能把流量发过去。
- *
- * ⚠️ 每个供应商**只探一次**（同一家的多个模型共享一份余额）。
- * ⚠️ 逐家串行 + 超时：探测是**额外开销**，必须受限，不能让它拖垮请求。
+ * - 每家只探一次，限并发并行；探测账号用 pool.pick 选（带粘性优先），
+ *   实际派发把同一 uid 作为 preferredUid 传下去，探测/选号一致；
+ * - 余额缓存按 realm+provider+uid 分键 30s；
+ * - 探测失败/不支持查余额 ⇒ EXPIRY_UNUSABLE（保守剔除，口径不变）；
+ * - 客户端取消原样抛出。
  */
 async function probeExpiries(
   env: Env,
   realm: string,
   candidates: readonly AggregateCandidate[],
   signal: AbortSignal,
-): Promise<Map<string, number>> {
-  const out = new Map<string, number>()
-  const seenProviders = new Set<string>()
-
+  deadlineAt: number,
+  sessionKey: string,
+): Promise<Map<string, AggregateProbe>> {
+  const out = new Map<string, AggregateProbe>()
+  const byProvider = new Map<string, AggregateCandidate[]>()
   for (const c of candidates) {
-    const key = `${c.provider}\u0000${c.realId}`
-    if (seenProviders.has(c.provider)) {
-      // 同一家已探过：复用那家的结果（按 provider 记一份）
-      out.set(key, out.get(`${c.provider}\u0000*`) ?? EXPIRY_UNUSABLE)
-      continue
-    }
-    seenProviders.add(c.provider)
-
-    const provider = findProvider(c.provider)
-    if (provider === undefined || provider.balance === undefined) {
-      // 不支持查余额 ⇒ 查不到（不是「长期」）
-      out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-      out.set(key, EXPIRY_UNUSABLE)
-      continue
-    }
-
-    let expiry = EXPIRY_UNUSABLE
-    try {
-      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      const accounts = await pool.listAccounts(realm, Date.now())
-      const account = accounts.find((a) => (a.provider ?? LEGACY_PROVIDER) === c.provider && !a.disabled)
-      if (account === undefined) {
-        out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-        out.set(key, EXPIRY_UNUSABLE)
-        continue
-      }
-      const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
-      if (credential === undefined) {
-        out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-        out.set(key, EXPIRY_UNUSABLE)
-        continue
-      }
-      const bound = providerForCall(c.provider, provider, () => bindBuddy(env))
-      const balanceFn = bound.balance
-      if (balanceFn === undefined) {
-        out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-        out.set(key, EXPIRY_UNUSABLE)
-        continue
-      }
-      const balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
-      // ⚠️ `earliestExpiry` 是**绝对 epoch ms**；`0` = 未知（不是「已过期」）。
-      // 未知 ⇒ 用「长期」还是「查不到」？本项目取**查不到**（保守）：
-      // 我们没能确定它的临期情况，就不该假装它长期有效而去优先烧别家。
-      expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
-    } catch (error) {
-      // ⚠️ 客户端取消必须原样抛出（本项目既有纪律），不能吞成「查不到」
-      if (signal.aborted) throw error
-      expiry = EXPIRY_UNUSABLE
-      console.warn(
-        `[aggregate] 探测 ${c.provider} 的到期时刻失败：`,
-        error instanceof Error ? error.message : String(error),
-      )
-    }
-    out.set(`${c.provider}\u0000*`, expiry)
-    out.set(key, expiry)
+    const list = byProvider.get(c.provider) ?? []
+    list.push(c)
+    byProvider.set(c.provider, list)
   }
+
+  await runWithConcurrencyLimit(
+    [...byProvider.entries()],
+    AGGREGATE_PROBE_CONCURRENCY,
+    async ([providerId, group]): Promise<void> => {
+      const setAll = (probe: AggregateProbe): void => {
+        for (const c of group) out.set(`${c.provider}\u0000${c.realId}`, probe)
+      }
+      if (signal.aborted) throw new Error('请求已被客户端取消')
+      const provider = findProvider(providerId)
+      if (provider === undefined || provider.balance === undefined || Date.now() > deadlineAt) {
+        setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+        return
+      }
+      try {
+        const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+        const now = Date.now()
+        const scoped = sessionKeyForProvider(sessionKey, providerId)
+        const stickyUid = scoped === '' ? '' : (await pool.getSession(scoped, now)) ?? ''
+        const first = group[0] as AggregateCandidate
+        const picked = await pool.pick({
+          realm,
+          provider: providerId,
+          model: first.realId,
+          exclude: [],
+          now,
+          ...(stickyUid === '' ? {} : { preferred: stickyUid }),
+        })
+        if (picked === undefined) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const cacheKey = `${realm}\u0000${providerId}\u0000${picked.uid}`
+        const cached = aggregateBalanceCache.get(cacheKey)
+        if (cached !== undefined && cached.expiresAt > Date.now()) {
+          setAll({ expiry: cached.value, uid: picked.uid })
+          return
+        }
+        const credential = (await pool.getCredential(picked.uid)) as ProviderCredential | undefined
+        if (credential === undefined) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const remaining = deadlineAt - Date.now()
+        if (remaining <= 0) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const bound = providerForCall(providerId, provider, () => bindBuddy(env))
+        const balanceFn = bound.balance
+        if (balanceFn === undefined) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const balance = await balanceFn.call(
+          bound,
+          credential,
+          AbortSignal.any([signal, AbortSignal.timeout(Math.min(5_000, remaining))]),
+        )
+        // PR6 credits 接线：真实余额写回积分快照，选号加权不再恒等权。
+        await pool.noteCredits(picked.uid, balance.total, balance.expiring, balance.earliestExpiry, Date.now()).catch(() => {})
+        const expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
+        if (expiry !== EXPIRY_UNUSABLE) {
+          aggregateBalanceCache.set(cacheKey, {
+            expiresAt: Date.now() + AGGREGATE_BALANCE_TTL_MS,
+            value: expiry,
+          })
+        }
+        setAll({ expiry, uid: picked.uid })
+      } catch (error) {
+        if (signal.aborted) throw error
+        console.warn(
+          `[aggregate] 探测 ${providerId} 的到期时刻失败：`,
+          error instanceof Error ? error.message : String(error),
+        )
+        setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+      }
+    },
+  )
   return out
 }

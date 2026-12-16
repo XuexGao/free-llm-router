@@ -22,20 +22,167 @@ function apiKey() {
  * 统一的鉴权请求封装。
  * 401 时不抛错，而是返回 `{status:401}` 让调用方决定怎么提示。
  */
+const requestSeqByKey = new Map()
+function nextRequestToken(key) {
+  const next = (requestSeqByKey.get(key) ?? 0) + 1
+  requestSeqByKey.set(key, next)
+  return next
+}
+function isLatestRequest(key, token) {
+  return requestSeqByKey.get(key) === token
+}
+
+function combineAbortSignals(externalSignal, timeoutMs) {
+  const timeoutSignal = typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined
+  if (externalSignal === undefined && timeoutSignal !== undefined) {
+    return { signal: timeoutSignal, cleanup: () => {} }
+  }
+  if (externalSignal !== undefined && timeoutSignal !== undefined
+    && typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([externalSignal, timeoutSignal]), cleanup: () => {} }
+  }
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(externalSignal?.reason)
+  if (externalSignal?.aborted) controller.abort(externalSignal.reason)
+  else if (externalSignal !== undefined) {
+    externalSignal.addEventListener('abort', onAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    const error = new Error('请求超时')
+    error.name = 'TimeoutError'
+    controller.abort(error)
+  }, timeoutMs)
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer)
+      if (externalSignal !== undefined) externalSignal.removeEventListener('abort', onAbort)
+    },
+  }
+}
+
+function errorMessage(response) {
+  if (response === undefined || response === null) return '请求失败'
+  if (typeof response.error === 'string' && response.error !== '') return response.error
+  const body = response.body
+  if (body !== null && typeof body === 'object') {
+    const nested = body.error
+    if (typeof nested === 'string' && nested !== '') return nested
+    if (nested !== null && typeof nested === 'object' && typeof nested.message === 'string') {
+      return nested.message
+    }
+    if (typeof body.message === 'string' && body.message !== '') return body.message
+    if (typeof body.error_description === 'string' && body.error_description !== '') {
+      return body.error_description
+    }
+  }
+  if (typeof body === 'string' && body !== '' && body.length <= 300) return body
+  return response.status > 0 ? `请求失败（HTTP ${response.status}）` : '网络请求失败'
+}
+
+function showError(prefix, response) {
+  const message = `${prefix}：${errorMessage(response)}`
+  const detail = response?.body
+  if (detail === undefined || detail === null || detail === '') {
+    window.alert(message)
+    return
+  }
+  const nodes = []
+  const p = document.createElement('p')
+  p.textContent = message
+  nodes.push(p)
+  const details = document.createElement('details')
+  const summary = document.createElement('summary')
+  summary.textContent = '查看详情'
+  const pre = document.createElement('pre')
+  pre.textContent = typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2)
+  details.appendChild(summary)
+  details.appendChild(pre)
+  nodes.push(details)
+  openInfo('操作失败', nodes)
+}
+
+const realmWarnings = new Map()
+function reportRealmFailures(context, failures) {
+  if (failures.length === 0) realmWarnings.delete(context)
+  else {
+    realmWarnings.set(context, failures.map((f) => `${f.realm}：${errorMessage(f.response)}`).join('；'))
+  }
+  const box = $('realm-warning')
+  if (box === null) return
+  if (realmWarnings.size === 0) {
+    box.hidden = true
+    box.textContent = ''
+    return
+  }
+  const detail = [...realmWarnings.entries()]
+    .map(([name, text]) => `${name} 的 ${text}`)
+    .join('；')
+  box.hidden = false
+  box.textContent = `部分数据加载失败，当前数字可能不完整（不是数据丢失）：${detail}`
+}
+
+function safeHttpsUrl(value) {
+  if (typeof value !== 'string' || value.trim() === '') return ''
+  try {
+    const url = new URL(value.trim())
+    if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') return ''
+    return url.href
+  } catch {
+    return ''
+  }
+}
+
+function safeImageDataUrl(value) {
+  if (typeof value !== 'string') return ''
+  return /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/.test(value)
+    ? value
+    : ''
+}
+
 async function api(path, options) {
   const opts = Object.assign({}, options)
+  const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 60_000
+  delete opts.timeoutMs
   opts.headers = Object.assign({}, opts.headers, { authorization: 'Bearer ' + apiKey() })
-  let res
+  const combined = combineAbortSignals(opts.signal, timeoutMs)
+  opts.signal = combined.signal
   try {
-    res = await fetch(path, opts)
-  } catch (e) {
-    return { status: 0, ok: false, body: '网络错误：' + e.message }
+    const res = await fetch(path, opts)
+    let text
+    try {
+      text = await res.text()
+    } catch (error) {
+      return {
+        status: res.status, ok: false, body: undefined,
+        error: `读取响应失败：${error instanceof Error ? error.message : String(error)}`,
+        retryAfter: res.headers?.get?.('retry-after') ?? undefined,
+      }
+    }
+    let body
+    try { body = JSON.parse(text) } catch { body = text }
+    if (res.status === 401) setAuth('密钥无效或未设置', false)
+    return {
+      status: res.status,
+      ok: res.ok,
+      body,
+      error: res.ok ? undefined : errorMessage({ status: res.status, body }),
+      retryAfter: res.headers?.get?.('retry-after') ?? undefined,
+    }
+  } catch (error) {
+    const timedOut = error?.name === 'TimeoutError'
+      || combined.signal.reason?.name === 'TimeoutError'
+    return {
+      status: 0,
+      ok: false,
+      body: undefined,
+      error: timedOut ? '请求超时，请稍后重试' : `网络错误：${error instanceof Error ? error.message : String(error)}`,
+    }
+  } finally {
+    combined.cleanup()
   }
-  const text = await res.text()
-  let body
-  try { body = JSON.parse(text) } catch { body = text }
-  if (res.status === 401) setAuth('密钥无效或未设置', false)
-  return { status: res.status, ok: res.ok, body: body }
 }
 
 /**
@@ -75,17 +222,55 @@ function clear(el) { while (el.firstChild) el.removeChild(el.firstChild) }
  *   计数本身说明不了问题：看到「冷却中 3」但不知道是哪 3 个，等于没信息。
  */
 function countBlock(label, value, onClick) {
-  const d = document.createElement('div')
+  const d = document.createElement(onClick ? 'button' : 'div')
+  if (onClick) d.type = 'button'
   d.className = onClick ? 'count clickable' : 'count'
   const b = document.createElement('b'); b.textContent = String(value)
   const s = document.createElement('span'); s.textContent = label
   d.appendChild(b); d.appendChild(s)
   if (onClick) {
     d.title = '点击查看明细'
+    d.setAttribute('aria-label', `${label} ${value}，查看明细`)
     d.onclick = onClick
   }
   return d
 }
+
+const modalReturnFocus = new WeakMap()
+function focusableIn(root) {
+  return [...root.querySelectorAll(
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )].filter((node) => !node.hidden && node.offsetParent !== null)
+}
+function openPanelModal(modal, focusTarget) {
+  if (modal.hidden) modalReturnFocus.set(modal, document.activeElement)
+  modal.hidden = false
+  syncScrollLock()
+  const target = focusTarget ?? focusableIn(modal)[0]
+  if (target) target.focus()
+}
+function closePanelModal(modal) {
+  modal.hidden = true
+  syncScrollLock()
+  const previous = modalReturnFocus.get(modal)
+  modalReturnFocus.delete(modal)
+  if (previous && previous.isConnected && typeof previous.focus === 'function') previous.focus()
+}
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Tab') return
+  const open = [$('info-modal'), $('modal')].filter((m) => m !== null && !m.hidden)
+  const modal = open[0]
+  if (modal === undefined) return
+  const items = focusableIn(modal)
+  if (items.length === 0) { event.preventDefault(); return }
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault(); last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault(); first.focus()
+  }
+})
 
 /** 打开通用信息弹窗。 */
 function openInfo(title, nodes) {
@@ -96,8 +281,7 @@ function openInfo(title, nodes) {
     const p = document.createElement('p'); p.className = 'hint'; p.textContent = '（无）'
     body.appendChild(p)
   } else for (const n of nodes) body.appendChild(n)
-  $('info-modal').hidden = false
-  syncScrollLock()
+  openPanelModal($('info-modal'), $('info-close'))
 }
 
 /** 把毫秒剩余时长说成人话。 */
@@ -142,11 +326,11 @@ function buildTable(cols, rows, numericFrom) {
         // 什么都不写 ⇒ 空单元格（见上方说明）
       } else if (rich) {
         td.appendChild(cell.node)
-        if (cell.title !== undefined) td.title = String(cell.title)
+        if (cell.title !== undefined) { td.title = String(cell.title); td.setAttribute('aria-label', String(cell.title)) }
       } else {
         const text = Array.isArray(cell) ? cell[0] : cell
         td.textContent = String(text)
-        if (Array.isArray(cell) && cell[1]) td.title = String(cell[1])
+        if (Array.isArray(cell) && cell[1]) { td.title = String(cell[1]); td.setAttribute('aria-label', String(cell[1])) }
       }
       if (numericFrom !== undefined && i >= numericFrom) td.className = 'num'
       tr.appendChild(td)
@@ -200,19 +384,34 @@ const VIEW_LOADERS = {
  * 历史上出现过「视图名不存在 → 加载器是 undefined → 页面空白」，
  * 而空白页面极难归因（用户只会说「坏了」）。宁可显示一个默认视图。
  */
-function switchView(name) {
-  if (!Object.prototype.hasOwnProperty.call(VIEW_LOADERS, name)) {
-    name = 'providers'
-  }
+let viewLoadSeq = 0
+async function switchView(name) {
+  if (!Object.prototype.hasOwnProperty.call(VIEW_LOADERS, name)) name = 'providers'
+  const token = ++viewLoadSeq
   for (const btn of document.querySelectorAll('.nav-item')) {
     btn.classList.toggle('active', btn.dataset.view === name)
+    btn.setAttribute('aria-current', btn.dataset.view === name ? 'page' : 'false')
   }
+  let activeSection = null
   for (const sec of document.querySelectorAll('section.view')) {
     sec.hidden = sec.id !== 'view-' + name
+    if (!sec.hidden) activeSection = sec
   }
   localStorage.setItem('wb_view', name)
   const loader = VIEW_LOADERS[name]
-  if (loader && apiKey() !== '') loader()
+  if (!loader || apiKey() === '') return
+  if (activeSection !== null) activeSection.setAttribute('aria-busy', 'true')
+  try {
+    await loader()
+  } catch (error) {
+    if (token === viewLoadSeq) {
+      showError('加载失败', { status: 0, body: undefined, error: error instanceof Error ? error.message : String(error) })
+    }
+  } finally {
+    if (activeSection !== null && token === viewLoadSeq) {
+      activeSection.setAttribute('aria-busy', 'false')
+    }
+  }
 }
 
 // ─────────────────────────── 账号池 ───────────────────────────
@@ -354,14 +553,15 @@ function shortUid(uid) {
  *（否则每次渲染顺序可能变，用户会以为列表在跳）。
  */
 async function fetchAccounts() {
-  const realms = ['cn', 'global']
   const all = []
-  for (const realm of realms) {
+  const failures = []
+  for (const realm of ['cn', 'global']) {
     const res = await api(`/admin/accounts?realm=${realm}`)
     if (res.ok && res.body && Array.isArray(res.body.accounts)) {
       for (const a of res.body.accounts) all.push({ ...a, realm })
-    }
+    } else failures.push({ realm, response: res })
   }
+  reportRealmFailures('账号列表', failures)
   return all
 }
 
@@ -373,11 +573,16 @@ async function fetchAccounts() {
  */
 async function fetchPoolCounts() {
   const total = { total: 0, healthy: 0, cooling: 0, modelExempt: 0, disabled: 0 }
+  const failures = []
   for (const realm of ['cn', 'global']) {
     const res = await api(`/admin/pool?realm=${realm}`)
-    if (!res.ok || !res.body || !res.body.counts) continue
+    if (!res.ok || !res.body || !res.body.counts) {
+      failures.push({ realm, response: res })
+      continue
+    }
     for (const k of Object.keys(total)) total[k] += res.body.counts[k] || 0
   }
+  reportRealmFailures('账号池计数', failures)
   return total
 }
 
@@ -419,12 +624,14 @@ async function fetchPackages(force) {
 
 async function fetchPackagesUncached() {
   const accounts = []
+  const failures = []
   for (const realm of ['cn', 'global']) {
-    const res = await api(`/admin/packages?realm=${realm}`)
+    const res = await api(`/admin/packages?realm=${realm}`, { timeoutMs: 120_000 })
     if (res.ok && res.body && Array.isArray(res.body.accounts)) {
       for (const a of res.body.accounts) accounts.push({ ...a, realm })
-    }
+    } else failures.push({ realm, response: res })
   }
+  reportRealmFailures('积分查询', failures)
   return accounts
 }
 
@@ -536,9 +743,10 @@ function renderLoginPrompt(el, body, providerId) {
     const url = typeof body.verificationUriComplete === 'string' && body.verificationUriComplete !== ''
       ? body.verificationUriComplete
       : (typeof body.verificationUri === 'string' ? body.verificationUri : '')
-    if (url !== '') {
+    const safeUrl = safeHttpsUrl(url)
+    if (safeUrl !== '') {
       const a = document.createElement('a')
-      a.href = url; a.target = '_blank'; a.rel = 'noreferrer noopener'
+      a.href = safeUrl; a.target = '_blank'; a.rel = 'noreferrer noopener'
       a.textContent = '打开授权页面'
       el.appendChild(a)
       const hint = document.createElement('div')
@@ -559,26 +767,24 @@ function renderLoginPrompt(el, body, providerId) {
   //
   // ⚠️ 这条路径**不需要用户打开任何链接**：掏出微信扫一下即可。
   // 与「打开浏览器 → 登录 → 等回跳」的家相比省掉一整步。
-  // ⚠️ **`qrImageUrl` 与 `qrSvg` 是两种不同形态**，都要支持：
+  // ⚠️ **`qrImageDataUrl` 与 `qrSvg` 是两种不同形态**，都要支持：
   //   · `qrSvg`（raccoon）—— 服务端**渲染好的 SVG 字符串**，插进 DOM；
-  //   · `qrImageUrl`（loomy 微信）—— 微信官方图片端点的 **URL**，
-  //     用 `<img src>` 显示（服务端不自己画二维码）。
+  //   · `qrImageDataUrl`（loomy 微信）—— 服务端代理后的 **data URL**，
+  //     用 `<img src>` 显示（不放宽 CSP 到外链）。
   // 只支持其中一种会让另一家显示空白（本文件上方记过同类缺陷：
   // 「商汤登录显示 undefined」）。
-  if (typeof body.qrImageUrl === 'string' && body.qrImageUrl !== '') {
+  if (safeImageDataUrl(body.qrImageDataUrl) !== '') {
     const tip = document.createElement('div')
     tip.textContent = '请用微信扫描下方二维码完成授权：'
     el.appendChild(tip)
     const box = document.createElement('div')
     box.className = 'qr-box'
     const img = document.createElement('img')
-    // ⚠️ 图片来自微信官方端点；`alt` 必须有（图挂了也要能看出是什么）
-    img.src = body.qrImageUrl
+    // ⚠️ 图片由服务端代理为 data URL；`alt` 必须有
+    img.src = safeImageDataUrl(body.qrImageDataUrl)
     img.alt = '微信登录二维码'
     img.width = 180
     img.height = 180
-    // ⚠️ 只带 referrerpolicy，**不带** crossorigin：微信该端点无 CORS 头，
-    // 加 crossorigin 会让图片加载失败（而它不需要被 canvas 读取）。
     img.referrerPolicy = 'no-referrer'
     box.appendChild(img)
     el.appendChild(box)
@@ -609,9 +815,10 @@ function renderLoginPrompt(el, body, providerId) {
     // 轮询时只更新这段状态文字 —— 二维码必须留在页面上，不能被文字覆盖掉
     el._loginStatus = status
 
-    if (typeof body.qrUrl === 'string' && body.qrUrl !== '') {
+    const safeQrUrl = safeHttpsUrl(body.qrUrl)
+    if (safeQrUrl !== '') {
       const a = document.createElement('a')
-      a.href = body.qrUrl; a.target = '_blank'; a.rel = 'noreferrer noopener'
+      a.href = safeQrUrl; a.target = '_blank'; a.rel = 'noreferrer noopener'
       a.textContent = '（打不开二维码时点此）'
       el.appendChild(document.createElement('br'))
       el.appendChild(a)
@@ -654,10 +861,18 @@ function renderLoginPrompt(el, body, providerId) {
   urlBox.textContent = authUrl
   el.appendChild(urlBox)
 
-  const a = document.createElement('a')
-  a.href = authUrl; a.target = '_blank'; a.rel = 'noreferrer noopener'
-  a.textContent = '打开授权页面'
-  el.appendChild(a)
+  const safeAuthUrl = safeHttpsUrl(authUrl)
+  if (safeAuthUrl !== '') {
+    const a = document.createElement('a')
+    a.href = safeAuthUrl; a.target = '_blank'; a.rel = 'noreferrer noopener'
+    a.textContent = '打开授权页面'
+    el.appendChild(a)
+  } else {
+    const warn = document.createElement('div')
+    warn.className = 'hint'
+    warn.textContent = '上游返回的授权链接不是安全的 HTTPS 地址，已阻止直接打开；请核对上方文本。'
+    el.appendChild(warn)
+  }
 
   const status = document.createElement('div')
   status.className = 'login-status'
@@ -730,6 +945,8 @@ function renderManualCallbackInput(el, providerId) {
   input.placeholder = MANUAL_CALLBACK_PLACEHOLDERS[providerId]
     || 'http://127.0.0.1:端口/回调?凭证参数=…'
   input.spellcheck = false
+  input.required = true
+  input.setAttribute('aria-label', '粘贴回调链接')
   wrap.appendChild(input)
 
   const btn = document.createElement('button')
@@ -737,9 +954,11 @@ function renderManualCallbackInput(el, providerId) {
   const status = document.createElement('div')
   status.className = 'hint'
 
+  btn.type = 'button'
   btn.onclick = async () => {
     const value = input.value.trim()
-    if (value === '') { status.textContent = '请先粘贴链接'; return }
+    if (value === '') { status.textContent = '请先粘贴链接'; input.focus(); return }
+    btn.disabled = true
     // ⚠️ `state` 必须用**本次登录**的那个（本地变量由调用方闭包持有）。
     const r = await api('/admin/providers/login/submit-callback', {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -747,15 +966,11 @@ function renderManualCallbackInput(el, providerId) {
     })
     if (r.ok && r.body && r.body.ok) {
       status.textContent = '已收到回调材料，正在换取凭据…（不需要再点别的，等本页自动完成）'
-      btn.disabled = true
       input.disabled = true
       return
     }
-    // ⚠️ 失败要**如实显示服务端原因**（常见：链接粘错、会话过期、上游换了流程）
-    const msg = r.body && r.body.error && r.body.error.message
-      ? r.body.error.message
-      : (r.body && r.body.message) || '提交失败'
-    status.textContent = msg
+    btn.disabled = false
+    status.textContent = '提交失败：' + errorMessage(r)
   }
 
   wrap.appendChild(btn)
@@ -773,12 +988,13 @@ function renderManualCallbackInput(el, providerId) {
  * 万一将来国际版也接了任务表就不用再改这里）。
  */
 async function loadTaskUids() {
-  const res = { ok: true, body: { accounts: await fetchAccounts() } }
+  const token = nextRequestToken('task-uids')
+  const accounts = await fetchAccounts()
+  if (!isLatestRequest('task-uids', token)) return
   const sel = $('task-uid')
   if (!sel) return
   clear(sel)
-  if (!res.ok) return
-  const mine = (res.body.accounts || []).filter((a) => (a.provider || 'buddy') === 'buddy' && !a.disabled)
+  const mine = accounts.filter((a) => (a.provider || 'buddy') === 'buddy' && !a.disabled)
   for (const a of mine) {
     const o = document.createElement('option')
     o.value = a.uid
@@ -819,7 +1035,7 @@ async function runCheckinAll() {
     body: JSON.stringify({ realm: 'cn' }),
   })
   btn.disabled = false
-  if (!res.ok) { show('task-result', res.body); return }
+  if (!res.ok) { show('task-result', '操作失败：' + errorMessage(res)); return }
 
   const d = res.body
   const lines = ['成功 ' + d.ok + ' · 跳过 ' + d.skipped + ' · 失败 ' + d.failed + '（共 ' + d.total + '）', '']
@@ -847,7 +1063,7 @@ async function runDailyAll() {
     body: JSON.stringify({ realm: 'cn' }),
   })
   btn.disabled = false
-  if (!res.ok) { show('task-result', res.body); return }
+  if (!res.ok) { show('task-result', '操作失败：' + errorMessage(res)); return }
 
   const lines = []
   for (const st of res.body.started) {
@@ -869,7 +1085,7 @@ async function loadTaskStatus(continuePolling) {
   const uid = $('task-uid').value
   if (!uid) return
   const res = await api('/admin/tasks/status?uid=' + encodeURIComponent(uid))
-  if (!res.ok) { show('task-status', res.body); return }
+  if (!res.ok) { show('task-status', '加载失败：' + errorMessage(res)); return }
   const status = res.body && res.body.status
   if (!status) { show('task-status', '还没有运行记录'); return }
 
@@ -1054,6 +1270,7 @@ function renderUsageRanges() {
     b.type = 'button'
     b.className = 'seg-item' + (r.key === usageRangeKey ? ' active' : '')
     b.textContent = r.label
+    b.setAttribute('aria-pressed', r.key === usageRangeKey ? 'true' : 'false')
     b.onclick = () => {
       if (usageRangeKey === r.key) return
       usageRangeKey = r.key
@@ -1115,6 +1332,8 @@ function renderUsageTrend(byDay, windowDays) {
     col.className = 'trend-col'
     col.title = `${b.day}\n请求 ${fmtNum(b.count)}（失败 ${fmtNum(b.failed)}）\n`
       + `输入 ${fmtNum(b.input)} · 输出 ${fmtNum(b.output)}`
+    col.tabIndex = 0
+    col.setAttribute('aria-label', col.title.replace(/\n/g, '，'))
 
     const val = document.createElement('span'); val.className = 'trend-val'
     val.textContent = b.tokens > 0 ? fmtTokensShort(b.tokens) : ''
@@ -1186,6 +1405,8 @@ function renderUsageHours(byHour, windowDays) {
     val.title = `${h.hour}：${fmtNum(h.count)} 次请求`
       + (h.failed ? `，失败 ${fmtNum(h.failed)} 次` : '')
       + `\n输入 ${fmtNum(h.input ?? 0)} tokens · 输出 ${fmtNum(h.output ?? 0)} tokens`
+    row.tabIndex = 0
+    row.setAttribute('aria-label', val.title.replace(/\n/g, '，'))
     // 该小时的 token 量单独一列（原来完全没有，用户不知道每小时花了多少）
     const tok = document.createElement('span'); tok.className = 'bar-tokens'
     const tot = (h.input ?? 0) + (h.output ?? 0)
@@ -1214,20 +1435,25 @@ function renderUsageHours(byHour, windowDays) {
  * 否则用户会拿「明细列表只有 12 行」去质疑「总数 300」。
  */
 async function loadUsage() {
+  const token = nextRequestToken('usage')
   renderUsageRanges()
   const days = usageDays()
 
   // ⚠️ 两个 realm 都查并**相加**：只查 cn 会漏掉国际版（workbuddy）的用量。
   // 串行请求（同时出站连接上限 6，且并行没有收益）。
   const parts = []
+  const failures = []
   for (const realm of ['cn', 'global']) {
     const res = await api(`/admin/usage?realm=${realm}&days=${days}`)
-    if (res.ok) parts.push(res.body)
+    if (res.ok && res.body) parts.push(res.body)
+    else failures.push({ realm, response: res })
   }
+  if (!isLatestRequest('usage', token)) return
+  reportRealmFailures('用量统计', failures)
   if (parts.length === 0) {
     const box = $('usage-summary'); clear(box)
     const p = document.createElement('p'); p.className = 'hint'
-    p.textContent = '加载失败（密钥或网络问题）。'
+    p.textContent = '用量加载失败：' + failures.map((f) => `${f.realm} ${errorMessage(f.response)}`).join('；')
     box.appendChild(p)
     return
   }
@@ -1261,8 +1487,9 @@ async function loadUsage() {
   const byHourMap = new Map()
   for (const p of parts) {
     for (const h of (p.byHour || [])) {
-      const cur = byHourMap.get(h.hour) || { hour: h.hour, count: 0, failed: 0 }
+      const cur = byHourMap.get(h.hour) || { hour: h.hour, count: 0, failed: 0, input: 0, output: 0 }
       cur.count += h.count; cur.failed += h.failed
+      cur.input += h.input ?? 0; cur.output += h.output ?? 0
       byHourMap.set(h.hour, cur)
     }
   }
@@ -1378,6 +1605,8 @@ function renderUsageRanking(box, rows, key, labelOf) {
   rows.forEach((r, i) => {
     const row = document.createElement('div'); row.className = 'rank-row'
     row.title = `${labelOf(r)}\n请求 ${fmtNum(r.count)} 次`
+    row.tabIndex = 0
+    row.setAttribute('aria-label', row.title.replace(/\n/g, '，'))
       + `\n输入 ${fmtNum(r.input)} tokens · 输出 ${fmtNum(r.output)} tokens`
       + (r.failed > 0 ? `\n失败 ${fmtNum(r.failed)} 次` : '')
 
@@ -1464,16 +1693,18 @@ function priceBadge(factor) {
  * 按钮语义随之改成「刷新目录」—— 它现在是「重新拉一次」而不是「首次加载」。
  */
 async function loadModels() {
+  const token = nextRequestToken('models')
   const box = $('models')
   clear(box)
   const p = document.createElement('p'); p.className = 'hint'; p.textContent = '加载中…'
   box.appendChild(p)
 
-  const res = await api('/v1/models')
+  const res = await api('/v1/models', { timeoutMs: 120_000 })
+  if (!isLatestRequest('models', token)) return
   clear(box)
   if (!res.ok) {
     const e = document.createElement('p'); e.className = 'hint'
-    e.textContent = '加载失败（密钥或网络问题）'
+    e.textContent = '加载失败：' + errorMessage(res)
     box.appendChild(e)
     return
   }
@@ -1608,7 +1839,9 @@ let creditsLoaded = false
 let accountCounts = {}
 
 async function loadProviderCredits() {
+  const token = nextRequestToken('provider-credits')
   const accounts = await fetchPackages()
+  if (!isLatestRequest('provider-credits', token)) return
   const res = { ok: true, body: { accounts } }
   if (!res.ok || !res.body || !Array.isArray(res.body.accounts)) return
   const byProvider = {}
@@ -1627,6 +1860,7 @@ async function loadProviderCredits() {
 }
 
 async function loadProviders() {
+  const token = nextRequestToken('providers')
   // ⚠️⚠️ **`loadPool()` 不能在这里调**（见下方它的新位置）。
   //
   // ## 🔴 为什么（实测缺陷：「供应商」计数首屏恒为 0）
@@ -1647,7 +1881,9 @@ async function loadProviders() {
   accountCounts = {}
   // ⚠️ 必须合并两个 realm：国际版账号在 global，
   // 只数 cn 会让卡片显示「0 个账号」，从而误判成「这家没登录」。
-  for (const a of await fetchAccounts()) {
+  const accounts = await fetchAccounts()
+  if (!isLatestRequest('providers', token)) return
+  for (const a of accounts) {
     const pid = a.provider || 'buddy'
     accountCounts[pid] = (accountCounts[pid] || 0) + 1
   }
@@ -1655,6 +1891,7 @@ async function loadProviders() {
   //（之前只在点「刷新」时才拉 —— 用户看到的就是「有账号也不显示余额」）。
   if (!creditsLoaded) void loadProviderCredits()
   const res = await api('/admin/providers')
+  if (!isLatestRequest('providers', token)) return
   const box = $('providers')
   clear(box)
   if (!res.ok) {
@@ -1693,7 +1930,16 @@ async function loadProviders() {
     // 而不是以为它坏了（它只是**按你的选择**不参与）。
     card.className = 'prov-card' + (providerDisabled.has(prov.id) ? ' off' : '')
     card.dataset.provider = prov.id
+    card.tabIndex = 0
+    card.setAttribute('role', 'button')
+    card.setAttribute('aria-label', `打开 ${prov.name} 的账号与模型管理`)
     card.onclick = () => openProviderModal(prov.id)
+    card.onkeydown = (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        openProviderModal(prov.id)
+      }
+    }
 
     // 右上角：该供应商的剩余总积分（无账号时不显示）
     const credits = document.createElement('span')
@@ -1706,6 +1952,7 @@ async function loadProviders() {
       // 用户不知道这个数字是什么（实测反馈）。
       credits.textContent = creditCache[prov.id].toLocaleString('zh-CN') + ' 积分'
       credits.title = '该供应商全部账号的剩余积分合计（实时查上游）'
+      credits.setAttribute('aria-label', credits.textContent + '，该供应商全部账号的剩余积分合计')
     }
     card.appendChild(credits)
 
@@ -1777,12 +2024,20 @@ function openProviderManager() {
 
   const list = document.createElement('div')
 
-  const save = async () => {
+  const save = async (previousOrdered, previousDisabled) => {
     const r = await api('/admin/providers/settings', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ order: ordered.map((p) => p.id), disabled: [...providerDisabled] }),
     })
-    if (!r.ok) { alert('保存失败：' + JSON.stringify(r.body)); return false }
+    if (!r.ok) {
+      if (previousOrdered !== undefined) {
+        ordered.splice(0, ordered.length, ...previousOrdered)
+      }
+      if (previousDisabled !== undefined) providerDisabled = new Set(previousDisabled)
+      showError('保存失败，已恢复原设置', r)
+      render()
+      return false
+    }
     providerOrder = r.body.order || []
     providerDisabled = new Set(r.body.disabled || [])
     return true
@@ -1850,9 +2105,15 @@ function openProviderManager() {
       // 落位：把被拖的那条移到目标位置（`targetIdx` 由 move 阶段实时存下）
       const to = commit
       if (to !== fromIdx) {
+        const previousOrdered = ordered.slice()
+        const previousDisabled = new Set(providerDisabled)
         const moved = ordered.splice(fromIdx, 1)[0]
         ordered.splice(to, 0, moved)
-        void (async () => { if (await save()) { render(); void loadProviders() } })()
+        render()
+        void (async () => {
+          if (await save(previousOrdered, previousDisabled)) void loadProviders()
+        })()
+        return
       }
     }
     render() // 无论成功与否都重画，清掉临时类名
@@ -1867,10 +2128,12 @@ function openProviderManager() {
       // ⚠️ **不再设 `row.draggable`** —— 整行可拖会让按钮点不中，
       // 而且 iOS 上它只会触发文字选择（见上方说明）。
 
-      const handle = document.createElement('span')
+      const handle = document.createElement('button')
+      handle.type = 'button'
       handle.className = 'drag-handle'
       handle.textContent = '≡'
-      handle.title = '按住拖动调整顺序'
+      handle.title = '按住拖动，或用方向键调整顺序'
+      handle.setAttribute('aria-label', `调整 ${prov.name} 的顺序，当前第 ${idx + 1} 位；用上下方向键移动`)
       // ⚠️ `touch-action: none` 由 CSS 设在这个手柄上 —— 那是阻止 iOS
       // 把长按解释成**文字选择**的关键，缺了它就还是「只会选择文字」。
       handle.addEventListener('pointerdown', (e) => {
@@ -1912,6 +2175,30 @@ function openProviderManager() {
       // ⚠️ `pointercancel`（系统中断、来电等）**不提交** —— 原样回退，
       // 免得留下一个用户没意图的排序。
       handle.addEventListener('pointercancel', () => endDrag(false))
+      handle.addEventListener('keydown', (event) => {
+        let to = idx
+        if (event.key === 'ArrowUp') to = Math.max(0, idx - 1)
+        else if (event.key === 'ArrowDown') to = Math.min(ordered.length - 1, idx + 1)
+        else if (event.key === 'Home') to = 0
+        else if (event.key === 'End') to = ordered.length - 1
+        else return
+        event.preventDefault()
+        if (to === idx) return
+        const previousOrdered = ordered.slice()
+        const previousDisabled = new Set(providerDisabled)
+        const moved = ordered.splice(idx, 1)[0]
+        ordered.splice(to, 0, moved)
+        render()
+        const nextHandle = list.querySelectorAll('.drag-handle')[to]
+        if (nextHandle) nextHandle.focus()
+        void (async () => {
+          if (await save(previousOrdered, previousDisabled)) void loadProviders()
+          else {
+            const restoredHandle = list.querySelectorAll('.drag-handle')[idx]
+            if (restoredHandle) restoredHandle.focus()
+          }
+        })()
+      })
       row.appendChild(handle)
 
       const nm = document.createElement('div'); nm.className = 'grow'
@@ -1934,15 +2221,22 @@ function openProviderManager() {
       const off = providerDisabled.has(prov.id)
       const sw = document.createElement('button')
       sw.className = (off ? 'ghost' : 'danger') + ' prov-sw' + (off ? ' is-off' : '')
+      sw.type = 'button'
       sw.textContent = off ? '启用' : '关闭'
+      sw.setAttribute('aria-pressed', off ? 'false' : 'true')
+      sw.setAttribute('aria-label', `${off ? '启用' : '关闭'}供应商 ${prov.name}`)
       // ⚠️ 纯图标/单选类控件要暴露状态；这个按钮是「操作型」
       // （文案已说明会做什么），故用 `title` 补充**当前状态**供悬停查看。
       sw.title = off ? '该家已关闭（不参与 API），点击重新启用' : '该家已启用，点击关闭'
       sw.onclick = async () => {
         if (!off && !confirm('关闭「' + prov.name + '」？\n\n它的模型会从 /v1/models 消失，'
           + '并且调用它会返回 403。账号与凭据都保留，随时可以重新启用。')) return
+        const previousOrdered = ordered.slice()
+        const previousDisabled = new Set(providerDisabled)
         if (off) providerDisabled.delete(prov.id); else providerDisabled.add(prov.id)
-        if (await save()) { render(); void loadProviders() }
+        sw.disabled = true
+        render()
+        if (await save(previousOrdered, previousDisabled)) { render(); void loadProviders() }
       }
       row.appendChild(sw)
       list.appendChild(row)
@@ -1961,6 +2255,7 @@ function openProviderManager() {
 let modalProviderId = ''
 
 async function openProviderModal(providerId) {
+  stopLoginPolling()
   modalProviderId = providerId
   const prov = providerCache.find((p) => p.id === providerId)
   $('modal-title').textContent = prov ? `${prov.name}（${prov.id}）` : providerId
@@ -1968,13 +2263,16 @@ async function openProviderModal(providerId) {
   // 这里也把标签条恢复回来 —— 「看不见标签」比「多显示一次」糟糕得多。
   const tabs = document.querySelector('.modal-tabs')
   if (tabs) tabs.style.display = ''
-  $('modal').hidden = false
-  syncScrollLock()
+  openPanelModal($('modal'), $('modal-close'))
   switchModalTab('accounts')
 }
 
 function switchModalTab(name) {
-  for (const b of document.querySelectorAll('.mtab')) b.classList.toggle('active', b.dataset.mtab === name)
+  if (name !== 'add') stopLoginPolling()
+  for (const b of document.querySelectorAll('.mtab')) {
+    b.classList.toggle('active', b.dataset.mtab === name)
+    b.setAttribute('aria-selected', b.dataset.mtab === name ? 'true' : 'false')
+  }
   for (const p of document.querySelectorAll('.mtab-panel')) p.hidden = p.id !== 'modal-' + name
   if (name === 'accounts') loadModalAccounts()
   if (name === 'models') loadModalModels()
@@ -2014,9 +2312,10 @@ async function loadModalAccounts() {
   // ⚠️ 积分数据源仍是 `/admin/packages`（**不是** `a.credits` —— 那个字段
   // 只在 `AccountPoolDO.revive()` 里被写，平时恒为 0，是个废弃字段）。
   // ⚠️ 合并两个 realm —— 否则国际版（global）的账号弹窗永远显示「还没有账号」。
-  const res = { ok: true, body: { accounts: await fetchAccounts() } }
-  if (!res.ok) { box.textContent = '加载失败'; return }
-  const mine = (res.body.accounts || []).filter((a) => (a.provider || 'buddy') === modalProviderId)
+  const providerId = modalProviderId
+  const accounts = await fetchAccounts()
+  if (loadSeq !== modalAccountsSeq || providerId !== modalProviderId) return
+  const mine = accounts.filter((a) => (a.provider || 'buddy') === providerId)
   if (mine.length === 0) {
     const p = document.createElement('p'); p.className = 'hint'
     p.textContent = '该供应商下还没有账号。'
@@ -2061,11 +2360,13 @@ async function loadModalAccounts() {
       ? '重新启用该账号（会同时清掉它的冷却/熔断，否则「启用了仍选不到」）'
       : '停用该账号（保留凭据与积分，随时可再启用）'
     tog.onclick = async () => {
+      tog.disabled = true
       const r = await api('/admin/accounts/toggle', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ uid: a.uid, realm: a.realm || 'cn', disabled: !a.disabled }),
       })
-      if (!r.ok) { alert('操作失败：' + JSON.stringify(r.body)); return }
+      tog.disabled = false
+      if (!r.ok) { showError('操作失败', r); return }
       loadModalAccounts(); loadAccounts(); loadPool()
     }
     card.appendChild(tog)
@@ -2073,11 +2374,13 @@ async function loadModalAccounts() {
     const del = document.createElement('button'); del.className = 'danger'; del.textContent = '删除'
     del.onclick = async () => {
       if (!confirm('删除账号 ' + a.uid + '（含凭据）？不可恢复。')) return
+      del.disabled = true
       const r = await api('/admin/accounts/remove', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ uid: a.uid, realm: 'cn', confirm: true }),
+        body: JSON.stringify({ uid: a.uid, realm: a.realm || 'cn', confirm: true }),
       })
-      if (!r.ok) alert('删除失败：' + JSON.stringify(r.body))
+      del.disabled = false
+      if (!r.ok) { showError('删除失败', r); return }
       loadModalAccounts(); loadAccounts(); loadPool()
     }
     card.appendChild(del)
@@ -2135,15 +2438,18 @@ async function loadModalAccounts() {
 
 /** 弹窗「模型」页：只列该供应商的模型（带 provider/ 前缀去重）。 */
 async function loadModalModels() {
+  const providerId = modalProviderId
+  const token = nextRequestToken('modal-models')
   const box = $('modal-models')
   clear(box)
   const p = document.createElement('p'); p.className = 'hint'; p.textContent = '加载中…'
   box.appendChild(p)
-  const res = await api('/admin/providers/models?provider=' + encodeURIComponent(modalProviderId))
+  const res = await api('/admin/providers/models?provider=' + encodeURIComponent(providerId), { timeoutMs: 120_000 })
+  if (!isLatestRequest('modal-models', token) || providerId !== modalProviderId) return
   clear(box)
   if (!res.ok) {
     const e = document.createElement('p'); e.className = 'hint'
-    e.textContent = (res.body && res.body.error && res.body.error.message) || '加载失败'
+    e.textContent = '加载失败：' + errorMessage(res)
     box.appendChild(e); return
   }
   const models = res.body.models || []
@@ -2172,6 +2478,9 @@ async function loadModalModels() {
   const applySwitchVisual = (btn, disabled) => {
     btn.className = 'switch' + (disabled ? '' : ' on')
     btn.title = disabled ? '已关闭，点击打开' : '已打开，点击关闭'
+    btn.setAttribute('role', 'switch')
+    btn.setAttribute('aria-checked', disabled ? 'false' : 'true')
+    btn.setAttribute('aria-label', `${btn.dataset.modelId || '模型'}：${disabled ? '已关闭' : '已打开'}`)
     // ## 🔴 必须**同时**更新所在行的 `off` 类（用户报「关闭后模型名没被划掉」）
     //
     // 划掉样式（`text-decoration: line-through`）挂在 `.model-row.off` 上，
@@ -2208,10 +2517,10 @@ async function loadModalModels() {
     const before = models.map((m) => m.disabled)
     const r = await api('/admin/providers/models/bulk', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ provider: modalProviderId, models: models.map((m) => m.id), enabled }),
+      body: JSON.stringify({ provider: providerId, models: models.map((m) => m.id), enabled }),
     })
     if (!r.ok) {
-      alert('操作失败：' + JSON.stringify(r.body))
+      showError('操作失败，已恢复原状态', r)
       // 回滚（正常情况下 models 一行都没改，这里只是防御）
       models.forEach((m, i) => { m.disabled = before[i] })
       applyAllSwitchVisuals()
@@ -2267,14 +2576,14 @@ async function loadModalModels() {
       sw.disabled = true
       const r = await api('/admin/providers/models/toggle', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ provider: modalProviderId, model: m.id, enabled: nextEnabled }),
+        body: JSON.stringify({ provider: providerId, model: m.id, enabled: nextEnabled }),
       })
       sw.disabled = false
       if (!r.ok) {
         // ⚠️ 回滚到请求前的真实状态（不是「翻转回来」—— 中途可能被批量操作改过）
         m.disabled = before
         applySwitchVisual(sw, before)
-        alert('切换失败：' + JSON.stringify(r.body))
+        showError('切换失败，已恢复原状态', r)
         return
       }
       refreshModelCountHint()
@@ -2362,9 +2671,10 @@ function renderModalAdd() {
   const imp = document.createElement('button'); imp.textContent = '导入'
   imp.onclick = async () => {
     const raw = ta.value.trim()
-    if (raw === '') { alert('请先粘贴凭据'); return }
+    if (raw === '') { window.alert('请先粘贴凭据'); ta.focus(); return }
     let payload
-    try { payload = JSON.parse(raw) } catch (e) { alert('JSON 解析失败：' + e.message); return }
+    try { payload = JSON.parse(raw) } catch (e) { window.alert('JSON 解析失败：' + e.message); return }
+    imp.disabled = true
     // ⚠️ 显式声明供应商，避免被别家按形状抢走
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
       payload = Object.assign({}, payload, { provider: modalProviderId })
@@ -2372,8 +2682,10 @@ function renderModalAdd() {
     const r = await api('/admin/import', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
     })
-    alert(r.ok ? '导入成功' : '导入失败：' + JSON.stringify(r.body))
-    if (r.ok) { ta.value = ''; loadModalAccounts(); loadAccounts(); loadPool() }
+    imp.disabled = false
+    if (!r.ok) { showError('导入失败', r); return }
+    window.alert('导入成功')
+    ta.value = ''; loadModalAccounts(); loadAccounts(); loadPool()
   }
   importBox.appendChild(imp)
   // ## ⚠️ 这里**故意不挂载** `importBox`（用户要求「全部隐藏，只保留代码功能」）
@@ -2386,6 +2698,32 @@ function renderModalAdd() {
 }
 
 let modalLoginTimer = null
+let loginPollingGeneration = 0
+function stopLoginPolling() {
+  loginPollingGeneration += 1
+  if (modalLoginTimer !== null) clearInterval(modalLoginTimer)
+  modalLoginTimer = null
+  if (loginTimer !== null) clearInterval(loginTimer)
+  loginTimer = null
+}
+function startLoginPolling(callback, intervalMs = 3000) {
+  stopLoginPolling()
+  const generation = loginPollingGeneration
+  let inFlight = false
+  modalLoginTimer = setInterval(async () => {
+    if (generation !== loginPollingGeneration || inFlight) return
+    inFlight = true
+    try {
+      const keepGoing = await callback()
+      if (keepGoing === false && generation === loginPollingGeneration) stopLoginPolling()
+    } catch {
+      // 单次轮询异常不终止整个登录；下一轮继续，终态由回调返回 false。
+    } finally {
+      inFlight = false
+    }
+  }, intervalMs)
+  return generation
+}
 
 /**
  * loomy（讯飞）**短信验证码**登录：两步，不是轮询。
@@ -2440,41 +2778,33 @@ async function startLoomyWechatLogin(out) {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ provider: 'loomy', realm: 'cn', mode: 'wechat' }),
   })
-  if (!res.ok) { out.textContent = JSON.stringify(res.body, null, 2); return }
+  if (!res.ok) { out.textContent = '发起登录失败：' + errorMessage(res); return }
   const state = res.body.state
   clear(out)
   renderLoginPrompt(out, res.body, 'loomy')
-  if (modalLoginTimer) clearInterval(modalLoginTimer)
   let tries = 0
-  modalLoginTimer = setInterval(async () => {
+  startLoginPolling(async () => {
     tries += 1
     if (tries > 100) {
-      clearInterval(modalLoginTimer)
-      // ⚠️ 不能 `out.textContent +=` —— 那会**清空子元素**（链接与输入框），
-      // 与轮询兜底是同一个坑（见下方那段说明）。
       if (out._loginStatus) out._loginStatus.textContent = '授权超时，请重新发起登录。'
       else out.textContent = '授权超时，请重新发起登录。'
-      return
+      return false
     }
     const r = await api('/admin/providers/login/poll?state=' + encodeURIComponent(state))
-    if (!r.ok) return
+    if (!r.ok) return true
     const status = out._loginStatus
     if (r.body && r.body.done) {
-      clearInterval(modalLoginTimer)
-      alert('登录成功')
+      window.alert('登录成功')
       loadModalAccounts(); loadAccounts(); loadPool()
-      return
+      return false
     }
-    // ⚠️ 需要补绑手机号：轮询停掉，转到绑定表单
     if (r.body && r.body.status === 'need_phone') {
-      clearInterval(modalLoginTimer)
       void renderLoomyBindForm(out, state, r.body.nickname)
-      return
+      return false
     }
-    if (status) {
-      status.textContent = r.body && r.body.message ? r.body.message : '等待扫码…'
-    }
-  }, 3000)
+    if (status) status.textContent = r.body && r.body.message ? r.body.message : '等待扫码…'
+    return true
+  })
 }
 
 /**
@@ -2494,6 +2824,9 @@ async function renderLoomyBindForm(out, state, nickname) {
   const phoneInput = document.createElement('input')
   phoneInput.type = 'tel'
   phoneInput.placeholder = '11 位手机号'
+  phoneInput.maxLength = 11
+  phoneInput.required = true
+  phoneInput.setAttribute('aria-label', '手机号')
   const sendBtn = document.createElement('button')
   sendBtn.textContent = '发送验证码'
   const row1 = document.createElement('div')
@@ -2505,6 +2838,9 @@ async function renderLoomyBindForm(out, state, nickname) {
   const codeInput = document.createElement('input')
   codeInput.type = 'text'
   codeInput.placeholder = '短信验证码'
+  codeInput.maxLength = 8
+  codeInput.required = true
+  codeInput.setAttribute('aria-label', '短信验证码')
   const checkBtn = document.createElement('button')
   checkBtn.textContent = '完成绑定'
   const row2 = document.createElement('div')
@@ -2518,22 +2854,30 @@ async function renderLoomyBindForm(out, state, nickname) {
   out.appendChild(msg)
 
   sendBtn.onclick = async () => {
+    const phone = phoneInput.value.trim()
+    if (!/^1\d{10}$/.test(phone)) { msg.textContent = '请输入 11 位手机号'; phoneInput.focus(); return }
+    sendBtn.disabled = true
     const r = await api('/admin/providers/login/loomy/bind', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ state, action: 'send', phone: phoneInput.value.trim(), realm: 'cn' }),
+      body: JSON.stringify({ state, action: 'send', phone, realm: 'cn' }),
     })
-    msg.textContent = r.ok ? '验证码已发送' : '发送失败：' + JSON.stringify(r.body)
+    sendBtn.disabled = false
+    msg.textContent = r.ok ? '验证码已发送' : '发送失败：' + errorMessage(r)
   }
   checkBtn.onclick = async () => {
+    const code = codeInput.value.trim()
+    if (code === '') { msg.textContent = '请输入短信验证码'; codeInput.focus(); return }
+    checkBtn.disabled = true
     const r = await api('/admin/providers/login/loomy/bind', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ state, action: 'check', code: codeInput.value.trim(), realm: 'cn' }),
+      body: JSON.stringify({ state, action: 'check', code, realm: 'cn' }),
     })
+    checkBtn.disabled = false
     if (r.ok) {
-      alert('登录成功')
+      window.alert('登录成功')
       loadModalAccounts(); loadAccounts(); loadPool()
     } else {
-      msg.textContent = '绑定失败：' + JSON.stringify(r.body)
+      msg.textContent = '绑定失败：' + errorMessage(r)
     }
   }
 }
@@ -2546,7 +2890,7 @@ async function renderLoomySmsForm(out) {
 
   const row = document.createElement('div'); row.className = 'row'
   const phone = document.createElement('input')
-  phone.type = 'tel'; phone.placeholder = '11 位手机号'; phone.maxLength = 11
+  phone.type = 'tel'; phone.placeholder = '11 位手机号'; phone.maxLength = 11; phone.required = true; phone.setAttribute('aria-label', '手机号')
   row.appendChild(phone)
   const send = document.createElement('button'); send.textContent = '发送验证码'
   row.appendChild(send)
@@ -2557,13 +2901,16 @@ async function renderLoomySmsForm(out) {
 
   send.onclick = async () => {
     const value = phone.value.trim()
+    if (!/^1\d{10}$/.test(value)) { status.textContent = '请输入 11 位手机号'; phone.focus(); return }
+    send.disabled = true
     status.textContent = '发送中…'
     const r = await api('/admin/providers/login/start', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ provider: 'loomy', phone: value, realm: 'cn' }),
     })
     if (!r.ok) {
-      status.textContent = (r.body && r.body.error && r.body.error.message) || '发送失败'
+      send.disabled = false
+      status.textContent = '发送失败：' + errorMessage(r)
       return
     }
     // 第二步：填验证码 → 提交
@@ -2571,7 +2918,7 @@ async function renderLoomySmsForm(out) {
     phone.disabled = true; send.disabled = true
     const codeRow = document.createElement('div'); codeRow.className = 'row'
     const code = document.createElement('input')
-    code.type = 'text'; code.placeholder = '收到的验证码'; code.maxLength = 8
+    code.type = 'text'; code.placeholder = '收到的验证码'; code.maxLength = 8; code.required = true; code.setAttribute('aria-label', '短信验证码')
     codeRow.appendChild(code)
     const submit = document.createElement('button'); submit.textContent = '登录'
     codeRow.appendChild(submit)
@@ -2580,6 +2927,8 @@ async function renderLoomySmsForm(out) {
     out.appendChild(msg)
 
     submit.onclick = async () => {
+      if (code.value.trim() === '') { msg.textContent = '请输入短信验证码'; code.focus(); return }
+      submit.disabled = true
       msg.textContent = '校验中…'
       const r2 = await api('/admin/providers/login/loomy/sms', {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -2592,7 +2941,7 @@ async function renderLoomySmsForm(out) {
       }
       // ⚠️ 失败文案里已含「请重新获取验证码」（服务端加的）——
       // 验证码是一次性的，失败后**必须重新发码**，不能让用户反复重试同一个码。
-      msg.textContent = (r2.body && r2.body.error && r2.body.error.message) || '登录失败'
+      msg.textContent = '登录失败：' + errorMessage(r2)
       codeRow.remove()
       phone.disabled = false; send.disabled = false
       status.textContent = '请重新点「发送验证码」获取新验证码。'
@@ -2661,13 +3010,13 @@ function startApiKeyLogin(providerId, out) {
       return
     }
     // ⚠️ 失败时**不要清空输入**：用户改一个字符就能重试，清空只会让人重打一遍。
-    status.textContent = (r.body && r.body.error && r.body.error.message) || '登录失败'
+    status.textContent = '登录失败：' + errorMessage(r)
     submit.disabled = false
   }
 }
 
 async function startModalLogin(providerId, out) {
-  if (modalLoginTimer) clearInterval(modalLoginTimer)
+  stopLoginPolling()
   // ⚠️ loomy 是**短信**流程、opencode 是**API 密钥表单**流程 —— 都需要用户输入，
   // 与「设备码/扫码 + 轮询」完全不同，故在这里就分派走，不进入下面的轮询逻辑。
   if (providerId === 'loomy') { await startLoomySmsLogin(out); return }
@@ -2683,7 +3032,7 @@ async function startModalLogin(providerId, out) {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ realm: 'cn', provider: providerId }),
   })
-  if (!res.ok) { out.textContent = JSON.stringify(res.body, null, 2); return }
+  if (!res.ok) { out.textContent = '发起登录失败：' + errorMessage(res); return }
   const state = res.body.state
   clear(out)
   // ⚠️ 「手动粘贴回调链接」那条 UI 需要拿到本次登录的 `state` —— 它把回调材料
@@ -2695,26 +3044,24 @@ async function startModalLogin(providerId, out) {
   renderLoginPrompt(out, res.body, providerId)
 
   let tries = 0
-  modalLoginTimer = setInterval(async () => {
+  startLoginPolling(async () => {
     tries += 1
     if (tries > 100) {
-      clearInterval(modalLoginTimer)
       // ⚠️ 不能 `out.textContent +=` —— 那会**清空子元素**（链接与输入框），
       // 与轮询兜底是同一个坑（见下方那段说明）。
       if (out._loginStatus) out._loginStatus.textContent = '授权超时，请重新发起登录。'
       else out.textContent = '授权超时，请重新发起登录。'
-      return
+      return false
     }
     const pollPath = providerId === 'buddy' ? '/admin/login/poll' : '/admin/providers/login/poll'
     const r = await api(pollPath + '?state=' + encodeURIComponent(state))
     if (r.ok && r.body && r.body.done) {
-      clearInterval(modalLoginTimer)
       out.textContent = '授权成功：' + (r.body.nickname || r.body.uid)
       loadModalAccounts(); loadAccounts(); loadPool()
+      return false
     } else if (r.ok && r.body && (r.body.status === 'failed' || r.body.status === 'canceled')) {
-      // 终态：停下并如实显示（继续轮询只会得到同一答案）
-      clearInterval(modalLoginTimer)
       out.textContent = (r.body.message || '登录失败') + '\n请稍后重试。'
+      return false
     } else if (r.ok && r.body && r.body.message) {
       // 扫码流程只更新状态文字（二维码必须留在页面上，不能被文字覆盖掉）
       //
@@ -2737,7 +3084,8 @@ async function startModalLogin(providerId, out) {
       }
       out._loginStatus.textContent = r.body.message
     }
-  }, 3000)
+    return true
+  })
 }
 
 /**
@@ -2769,19 +3117,19 @@ function syncScrollLock() {
 }
 
 function closeModal() {
-  $('modal').hidden = true
+  stopLoginPolling()
+  closePanelModal($('modal'))
   // 恢复标签条（API Key 编辑时被隐藏）+ 回到「账号」页
   const tabs = document.querySelector('.modal-tabs')
   if (tabs) tabs.style.display = ''
   $('modal-accounts').hidden = false
   $('modal-models').hidden = true
   $('modal-add').hidden = true
-  syncScrollLock()
 }
 $('modal-close').onclick = closeModal
-$('info-close').onclick = () => { $('info-modal').hidden = true; syncScrollLock() }
+$('info-close').onclick = () => closePanelModal($('info-modal'))
 $('info-modal').onclick = (e) => {
-  if (e.target === $('info-modal')) { $('info-modal').hidden = true; syncScrollLock() }
+  if (e.target === $('info-modal')) closePanelModal($('info-modal'))
 }
 $('modal').onclick = (e) => { if (e.target === $('modal')) closeModal() }
 for (const b of document.querySelectorAll('.mtab')) b.onclick = () => switchModalTab(b.dataset.mtab)
@@ -2806,7 +3154,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return
   const info = $('info-modal')
   const main = $('modal')
-  if (info && !info.hidden) { info.hidden = true; syncScrollLock(); return }
+  if (info && !info.hidden) { closePanelModal(info); return }
   // ⚠️ 走 closeModal()（不是直接 `hidden = true`）——它还要恢复标签条，
   // 否则 Esc 关闭 API Key 编辑后，供应商弹窗的标签页会一直失踪。
   if (main && !main.hidden) closeModal()
@@ -2879,12 +3227,14 @@ function kvRow(label, value) {
 }
 
 async function loadApiKeys() {
+  const token = nextRequestToken('apikeys')
   const box = $('apikeys')
   if (!box) return
   clear(box)
   const res = await api('/admin/apikeys')
+  if (!isLatestRequest('apikeys', token)) return
   if (!res.ok) {
-    const p = document.createElement('p'); p.className = 'hint'; p.textContent = '加载失败'
+    const p = document.createElement('p'); p.className = 'hint'; p.textContent = '加载失败：' + errorMessage(res)
     box.appendChild(p)
     return
   }
@@ -3026,6 +3376,17 @@ async function revealKey(plaintext, title, note) {
   try { $('apikey-reveal').scrollIntoView({ block: 'nearest' }) } catch { /* 忽略 */ }
 }
 
+function clearRevealKey() {
+  const box = $('apikey-reveal')
+  if (box !== null) box.hidden = true
+  const value = $('apikey-reveal-value')
+  if (value !== null) value.textContent = ''
+  const title = $('apikey-reveal-title')
+  if (title !== null) title.textContent = ''
+  const note = $('apikey-reveal-note')
+  if (note !== null) note.textContent = ''
+}
+
 /** 复制明文到剪贴板（带降级与明确反馈）。 */
 async function copyReveal() {
   const text = $('apikey-reveal-value').textContent || ''
@@ -3144,14 +3505,35 @@ function openKeyEditor(existing) {
   submit.textContent = isNew ? '创建' : '保存'
   submit.onclick = async () => {
     const lines = (el) => el.value.split('\n').map((x) => x.trim()).filter((x) => x !== '')
+    const parseNonNegativeInt = (input, label) => {
+      if (input.value.trim() === '') return 0
+      const value = Number(input.value)
+      if (!Number.isInteger(value) || value < 0) {
+        window.alert(`${label}必须是非负整数`)
+        input.focus()
+        return null
+      }
+      return value
+    }
+    const maxRequests = parseNonNegativeInt(req.input, '请求数上限')
+    if (maxRequests === null) return
+    const maxTokens = parseNonNegativeInt(tok.input, 'Token 上限')
+    if (maxTokens === null) return
+    const windowHours = parseNonNegativeInt(win.input, '统计窗口')
+    if (windowHours === null) return
+    const expiresAt = expInput.value === '' ? 0 : new Date(expInput.value).getTime()
+    if (!Number.isFinite(expiresAt) || expiresAt < 0) {
+      window.alert('过期时间无效')
+      expInput.focus()
+      return
+    }
     const limits = {
-      maxRequests: Number(req.input.value) || 0,
-      maxTokens: Number(tok.input.value) || 0,
-      // ⚠️ 窗口 0 是合法值（累计不重置）—— 不能用 `|| 24` 吃掉它
-      windowHours: req.input.value === '' && win.input.value === '' ? 24 : Math.max(0, Number(win.input.value) || 0),
+      maxRequests,
+      maxTokens,
+      windowHours,
       models: lines(modelsArea),
       allowedIps: lines(ipsArea),
-      expiresAt: expInput.value === '' ? 0 : new Date(expInput.value).getTime(),
+      expiresAt,
     }
     const name = nameInput.value.trim() || '未命名'
 
@@ -3162,7 +3544,7 @@ function openKeyEditor(existing) {
         body: JSON.stringify({ name, limits }),
       })
       submit.disabled = false
-      if (!r.ok) { alert('创建失败：' + JSON.stringify(r.body)); return }
+      if (!r.ok) { showError('创建失败', r); return }
       closeModal()
       await loadApiKeys()
       await revealKey(r.body.key, '密钥已生成（' + name + '）',
@@ -3173,7 +3555,7 @@ function openKeyEditor(existing) {
         body: JSON.stringify({ id: existing.id, name, limits }),
       })
       submit.disabled = false
-      if (!r.ok) { alert('保存失败：' + JSON.stringify(r.body)); return }
+      if (!r.ok) { showError('保存失败', r); return }
       closeModal()
       await loadApiKeys()
     }
@@ -3187,7 +3569,7 @@ function openKeyEditor(existing) {
   const host = $('modal-add-body')
   clear(host)
   host.appendChild(panel)
-  $('modal').hidden = false
+  openPanelModal($('modal'), nameInput)
   // ⚠️ 复用主弹窗时要**藏掉三个无关标签页**（它们是供应商维度的），
   // 否则用户会看到「账号/模型/添加账号」而不知道自己在编辑密钥。
   // 关闭时由 `closeModal()` 统一恢复（不能只在这里藏、在关闭按钮里恢复）。
@@ -3195,7 +3577,6 @@ function openKeyEditor(existing) {
   $('modal-models').hidden = true
   $('modal-add').hidden = false
   document.querySelector('.modal-tabs').style.display = 'none'
-  nameInput.focus()
 }
 
 /** 重置密钥（重新生成材料）。 */
@@ -3205,7 +3586,7 @@ async function resetKey(k) {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: k.id }),
   })
-  if (!r.ok) { alert('重置失败：' + JSON.stringify(r.body)); return }
+  if (!r.ok) { showError('重置失败', r); return }
   await loadApiKeys()
   await revealKey(r.body.key, '已重置（' + k.name + '）',
     '旧密钥已立即失效。请把新密钥更新到使用它的客户端。')
@@ -3218,7 +3599,7 @@ async function resetKeyUsage(k) {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: k.id }),
   })
-  if (!r.ok) { alert('重置失败：' + JSON.stringify(r.body)); return }
+  if (!r.ok) { showError('重置失败', r); return }
   loadApiKeys()
 }
 
@@ -3228,7 +3609,7 @@ async function toggleKey(k) {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: k.id, enabled: !k.enabled }),
   })
-  if (!r.ok) { alert('操作失败：' + JSON.stringify(r.body)); return }
+  if (!r.ok) { showError('操作失败', r); return }
   loadApiKeys()
 }
 
@@ -3239,13 +3620,14 @@ async function removeKey(k) {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: k.id }),
   })
-  if (!r.ok) { alert('删除失败：' + JSON.stringify(r.body)); return }
+  if (!r.ok) { showError('删除失败', r); return }
   loadApiKeys()
 }
 
 // ─────────────────────────── 配置 ───────────────────────────
 
 async function loadConfig() {
+  const token = nextRequestToken('config')
   const box = $('config')
   clear(box)
   const pairs = []
@@ -3266,6 +3648,7 @@ async function loadConfig() {
   }
 
   const cred = await api('/admin/credentials?realm=cn')
+  if (!isLatestRequest('config', token)) return
   // ⚠️ 「已存凭据数」与「账号总数」口径**不同**（前者是凭据存储里的条数，
   // 后者是账号池里能被选中的账号数），可能相差 1~2。
   // 并排展示会让人怀疑有脏数据 ⇒ 把口径写进**值**里说明清楚。
@@ -3289,10 +3672,12 @@ async function loadConfig() {
 // ─────────────────────────── 日志 ───────────────────────────
 
 async function loadLogs() {
+  const token = nextRequestToken('logs')
   const box = $('logs')
   clear(box)
   const res = await api('/admin/logs?realm=cn&limit=100')
-  if (!res.ok) { box.textContent = '加载失败'; return }
+  if (!isLatestRequest('logs', token)) return
+  if (!res.ok) { box.textContent = '加载失败：' + errorMessage(res); return }
   const logs = (res.body && res.body.logs) || []
   if (logs.length === 0) {
     box.textContent = '暂无日志。\n\n提示：Worker 运行日志也可用 `npx wrangler tail` 实时查看（本页只显示面板侧记录的操作）。'
@@ -3382,7 +3767,22 @@ function setSvg(el, svg) {
     const doc = new DOMParser().parseFromString(withNs, 'image/svg+xml')
     const node = doc.documentElement
     if (node && node.nodeName.toLowerCase() === 'svg' && node.namespaceURI) {
-      el.appendChild(document.importNode(node, true))
+      const imported = document.importNode(node, true)
+      for (const bad of imported.querySelectorAll('script, foreignObject, iframe, object, embed, link, meta, image, use')) {
+        bad.remove()
+      }
+      for (const element of [imported, ...imported.querySelectorAll('*')]) {
+        for (const attr of [...element.attributes]) {
+          const name = attr.name.toLowerCase()
+          const value = attr.value.trim().toLowerCase()
+          if (name.startsWith('on')
+            || ((name === 'href' || name === 'xlink:href') && !value.startsWith('#'))
+            || (name === 'style' && (value.includes('url(') || value.includes('javascript:') || value.includes('expression(')))) {
+            element.removeAttribute(attr.name)
+          }
+        }
+      }
+      el.appendChild(imported)
     }
   } catch {
     // 解析失败：留空（图标缺失不影响功能）
@@ -3406,6 +3806,8 @@ function applyTheme(theme) {
 }
 
 $('logout').onclick = () => {
+  stopLoginPolling()
+  clearRevealKey()
   localStorage.removeItem('wb_api_key')
   location.href = '/login'
 }
@@ -3426,12 +3828,15 @@ $('refresh-status').onclick = () => { loadTaskStatus(false); invalidateCredits()
 $('refresh-usage').onclick = loadUsage
 $('load-models').onclick = loadModels
 $('refresh-logs').onclick = loadLogs
-$('refresh-apikeys').onclick = () => { $('apikey-reveal').hidden = true; loadApiKeys() }
+$('refresh-apikeys').onclick = () => { clearRevealKey(); loadApiKeys() }
 $('create-apikey').onclick = createApiKey
 $('apikey-copy').onclick = copyReveal
+const revealClose = $('apikey-reveal-close')
+if (revealClose !== null) revealClose.onclick = clearRevealKey
 $('clear-logs').onclick = async () => {
   if (!confirm('清空日志？')) return
-  await api('/admin/logs/clear', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  const r = await api('/admin/logs/clear', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  if (!r.ok) { showError('清空日志失败', r); return }
   loadLogs()
 }
 $('clear-waf').onclick = async () => {
@@ -3439,7 +3844,8 @@ $('clear-waf').onclick = async () => {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ realm: 'cn' }),
   })
-  alert(r.ok ? '已解除' : '解除失败：' + JSON.stringify(r.body))
+  if (r.ok) window.alert('已解除')
+  else showError('解除失败', r)
   loadWaf()
 }
 for (const btn of document.querySelectorAll('.nav-item')) {
@@ -3453,6 +3859,8 @@ for (const btn of document.querySelectorAll('.nav-item')) {
  * 用户以为坏了。现在显式区分三种状态：未填密钥 / 密钥无效 / 正常。
  */
 async function bootstrap() {
+  const boot = $('boot-loading')
+  if (boot !== null) boot.hidden = true
   const key = apiKey()
 
   if (key === '') {

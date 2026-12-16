@@ -5,19 +5,22 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>登录 · free-llm-router</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzAwNzFFMyIvPjxnIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIyIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxjaXJjbGUgY3g9IjYiIGN5PSIxOSIgcj0iMiIvPjxjaXJjbGUgY3g9IjE4IiBjeT0iNSIgcj0iMiIvPjxwYXRoIGQ9Ik04IDE5aDZhNCA0IDAgMCAwIDAtOEgxMGE0IDQgMCAwIDEgMC04aDYiLz48L2c+PC9zdmc+">
+<style>html{color-scheme:light dark}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#111827;color:#f9fafb}@media(prefers-color-scheme:light){body{background:#fff;color:#111827}}.boot-loading{padding:24px;text-align:center}</style>
 <link rel="stylesheet" href="/panel/style.css">
 </head>
 <body class="login-body">
+<noscript><p class="boot-loading">登录需要启用 JavaScript 才能运行，请开启后刷新。</p></noscript>
 <div class="login-card">
   <h1>free-llm-router</h1>
   <p class="hint">请输入 API 密钥以进入管理面板。</p>
 
   <form id="login-form" autocomplete="off">
-    <input id="apikey" type="password" placeholder="API 密钥" autocomplete="current-password" autofocus>
+    <label for="apikey">API 密钥</label>
+    <input id="apikey" type="password" placeholder="API 密钥" autocomplete="current-password" required aria-describedby="login-msg" autofocus>
     <button type="submit" id="login-btn">登录</button>
   </form>
 
-  <p id="login-msg" class="login-msg"></p>
+  <p id="login-msg" class="login-msg" role="alert" aria-live="polite"></p>
 
   <p class="hint login-foot">
     密钥在部署时通过 <code>wrangler secret put API_KEY</code> 设置。<br>

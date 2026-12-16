@@ -13,3 +13,8 @@ real_cred*.json
 
 # ZCode 客户端本地生成的文件（不含敏感内容，但属本地状态）
 .zcodeignore
+artifacts/
+coverage/
+*.tgz
+do-export*.json
+do-export*.enc

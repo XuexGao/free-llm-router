@@ -51,8 +51,6 @@
  */
 
 import { anthropicSseToOpenAiSse } from './anthropic.js'
-// ⚠️ 跨供应商共享的续期闸门（同一套纪律不该只对 minimax 生效）。
-import { withRefreshGate } from './refresh-gate.js'
 import {
   ProviderError,
   type ChatRequest,
@@ -62,6 +60,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { credentialFetch, guardedFetcher } from './outbound.js'
 
 // ─────────────────────────── 协议常量 ───────────────────────────
 
@@ -141,6 +140,15 @@ const SITE_INTL: MinimaxSite = {
   accountHost: 'https://account.minimax.io',
   region: 'en',
   buildEnv: 'prod',
+}
+
+/**
+ * 本站允许带凭据跟随重定向的主机（api + account 双域）。
+ * ⚠️ 只限本站：地理分流 307 若跳到另一站/任意主机，凭据不跟随
+ * （见 outbound.ts 的凭据边界），由调用方按失败处理。
+ */
+function minimaxAllowedHosts(site: MinimaxSite): string[] {
+  return [new URL(site.apiHost).hostname, new URL(site.accountHost).hostname]
 }
 
 /** 单次续期超时（对齐参考实现 `MINIMAX_OAUTH_TIMEOUT_MS`）。 */
@@ -593,7 +601,7 @@ export async function startMinimaxLogin(
     code_challenge_method: 'S256',
   })
 
-  const res = await fetcher(`${site.accountHost}${DEVICE_CODE_PATH}`, {
+  const res = await guardedFetcher(fetcher)(`${site.accountHost}${DEVICE_CODE_PATH}`, {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
@@ -663,7 +671,7 @@ export async function pollMinimaxLoginOnce(
 
   let res: Response
   try {
-    res = await fetcher(`${site.accountHost}${TOKEN_PATH}`, {
+    res = await guardedFetcher(fetcher)(`${site.accountHost}${TOKEN_PATH}`, {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
@@ -1060,23 +1068,24 @@ async function listModels(
   let remote: MinimaxModel[] = []
   try {
     const headers = businessHeaders(token, site)
-    let res = await fetch(url.toString(), {
+    // ⚠️ credentialFetch 手动跟随 307 并守凭据边界：默认跟随会在跨
+    // origin 时剥掉 Authorization；无校验手动跟随则会把凭据送往任意主机。
+    const res = await credentialFetch(url.toString(), {
       method: 'GET',
       headers,
-      // ⚠️ 手动跟随 307：默认跟随会在跨 origin 时剥掉 Authorization
-      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
-    })
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location')
-      if (location !== null && location !== '') {
-        res = await fetch(new URL(location, url.toString()).toString(), {
-          method: 'GET', headers, redirect: 'manual',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+    }, { allowedHosts: minimaxAllowedHosts(site) })
+    if (!res.ok) {
+      // PR6：401/403 是鉴权失败，必须如实暴露，不能用兜底目录掩盖成
+      // 「账号正常只是目录来自兜底」——那会让失效凭据一直被当健康号。
+      if (res.status === 401 || res.status === 403) {
+        throw new ProviderError({
+          provider: ID,
+          httpStatus: res.status,
+          message: `MiniMax 凭据已失效（HTTP ${res.status}），请重新登录。`,
+          retryable: true,
         })
       }
-    }
-    if (!res.ok) {
       console.warn(`[minimax] 模型目录请求失败（http=${res.status}），已回退内嵌兜底表`)
     } else {
       remote = parseRemoteModels(await res.json())
@@ -1085,6 +1094,7 @@ async function listModels(
       }
     }
   } catch (error) {
+    if (error instanceof ProviderError) throw error
     console.warn(
       `[minimax] 模型目录获取异常，已回退内嵌兜底表：${error instanceof Error ? error.message : String(error)}`,
     )
@@ -1530,36 +1540,18 @@ async function chat(
   }
 
   /*
-   * ⚠️ `redirect: 'manual'` + 手动跟随，而不是默认的自动跟随。
-   *
-   * 默认跟随会在**跨 origin** 时剥掉 `Authorization`（Fetch 规范的凭据规则），
-   * 于是第二跳变成无凭据请求 ⇒ 401，且报错完全看不出是「被重定向过」。
-   * 国际站因为地理分流偶尔仍会 307（即使带了 XFF），必须自己搬着凭据走。
-   *
-   * 只跟随**一层**：足够覆盖 307，且避免恶意重定向链。
+   * ⚠️ 用 credentialFetch 而不是默认跟随：默认跟随会在**跨 origin** 时
+   * 剥掉 `Authorization`，第二跳变无凭据请求 ⇒ 401 且看不出被重定向过。
+   * 国际站地理分流偶尔 307（即使带 XFF），需要在**本站白名单内**
+   * 搬着凭据走；跳往白名单外/HTTP 则拒绝跟随，凭据与 prompt 不外发。
    */
   const requestHeaders = inferHeaders(token, site)
-  let res = await fetch(`${site.apiHost}${INFER_PATH}`, {
+  const res = await credentialFetch(`${site.apiHost}${INFER_PATH}`, {
     method: 'POST',
     headers: requestHeaders,
     body: JSON.stringify(payload),
-    redirect: 'manual',
     signal: request.signal,
-  })
-  if (res.status >= 300 && res.status < 400) {
-    const location = res.headers.get('location')
-    if (location !== null && location !== '') {
-      const target = new URL(location, site.apiHost).toString()
-      res = await fetch(target, {
-        method: 'POST',
-        // ⚠️ **把 Authorization 一起带过去**（这正是默认跟随会丢的东西）
-        headers: requestHeaders,
-        body: JSON.stringify(payload),
-        redirect: 'manual',
-        signal: request.signal,
-      })
-    }
-  }
+  }, { allowedHosts: minimaxAllowedHosts(site) })
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
@@ -1644,20 +1636,11 @@ async function lookupModel(
     url.searchParams.set('region', site.region)
     url.searchParams.set('buildEnv', site.buildEnv)
     const headers = businessHeaders(token, site)
-    let res = await fetch(url.toString(), {
+    const res = await credentialFetch(url.toString(), {
       method: 'GET',
       headers,
-      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
-    })
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location')
-      if (location === null || location === '') return undefined
-      res = await fetch(new URL(location, url.toString()).toString(), {
-        method: 'GET', headers, redirect: 'manual',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
-      })
-    }
+    }, { allowedHosts: minimaxAllowedHosts(site) })
     if (!res.ok) return undefined
     return parseRemoteModels(await res.json()).find((item) => item.id === model)
   } catch {
@@ -1716,26 +1699,12 @@ async function requestEnvelope(
   let res: Response
   try {
     const headers = businessHeaders(accessToken, site)
-    res = await fetch(url, {
+    res = await credentialFetch(url, {
       method: init.method,
       headers,
       ...(init.body === undefined ? {} : { body: init.body }),
-      // ⚠️ 手动跟随 307：默认跟随会在跨 origin 时剥掉 Authorization
-      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
-    })
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location')
-      if (location !== null && location !== '') {
-        res = await fetch(new URL(location, url).toString(), {
-          method: init.method,
-          headers,
-          ...(init.body === undefined ? {} : { body: init.body }),
-          redirect: 'manual',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
-        })
-      }
-    }
+    }, { allowedHosts: minimaxAllowedHosts(site) })
   } catch (error) {
     return { ok: false, code: -1, message: error instanceof Error ? error.message : String(error) }
   }
@@ -1845,8 +1814,8 @@ async function requestEnvelope(
  * 但那时两边本来就各有各的凭据副本，且 `putCredential` 是最后写入者胜；
  * 真正要防的是同一 isolate 内的高频并发（同一批请求进来），这已覆盖。
  */
-// ⚠️ 改用**跨供应商共享**的闸门（`refresh-gate.ts`）：同一套纪律不该只对
-// minimax 生效 —— raccoon / codearts / trae / gemini 的 RT 同样一次性轮换。
+// ⚠️ 单飞纪律已收口到 `refresh-service.ts` 的统一入口（闸门 + 重读 + DO 租约），
+// 本文件不再自带闸门 —— 内外两层同 key 会自死锁。
 
 async function refresh(
   credential: ProviderCredential,
@@ -1855,19 +1824,19 @@ async function refresh(
   fetcher: typeof fetch = fetch,
 ): Promise<ProviderCredential> {
   /*
-   * ⚠️ 走**共享**闸门（`refresh-gate.ts`），而不是本文件私有的 Map ——
-   * 这样 minimax 与其它一次性轮换的家遵循同一条纪律，也便于统一测试。
+   * ⚠️ 这里**不再套单飞闸门**（PR2）：续期统一入口 `refreshAndPersist`
+   * 已在外层做单飞 + 锁内重读 + DO 租约。内层再套同一把闸门会自死锁
+   * （等自己那次续期完成），套不同 key 的闸门则口径分叉。
+   * 直接调用本函数的并发保护由统一入口负责，新增调用点必须走它。
    */
-  return withRefreshGate(site.id, credential.uid, () =>
-    refreshOnce(credential, signal, site, fetcher),
-  )
+  return refreshOnce(credential, signal, site, fetcher)
 }
 
 /**
- * 续期（供单测直接调用，验证单飞语义）。
+ * 续期（供单测直接调用）。
  *
- * ⚠️ 只导出**测试用**的窄入口，不把 `refreshOnce` 暴露出去 ——
- * 后者绕过闸门，谁误用谁就重新制造那个并发竞态。
+ * ⚠️ 只导出**测试用**的窄入口。并发单飞由统一入口 `refreshAndPersist`
+ * 负责（见 {@link refresh} 的说明），本入口本身不做单飞。
  */
 export function refreshMinimax(
   credential: ProviderCredential,
@@ -1897,7 +1866,7 @@ async function refreshOnce(
 
   let res: Response
   try {
-    res = await fetcher(`${site.accountHost}${TOKEN_PATH}`, {
+    res = await guardedFetcher(fetcher)(`${site.accountHost}${TOKEN_PATH}`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -2274,24 +2243,11 @@ export async function fetchMinimaxIdentity(
       // ⚠️ 国际站必须带 XFF（否则可能按国别 307 → 丢 Authorization → 401）
       ...(site.id === SITE_INTL.id ? { 'X-Forwarded-For': MINIMAX_INTL_XFF } : {}),
     }
-    let res = await fetcher(`${site.apiHost}${USERINFO_PATH}${USERINFO_QUERY}`, {
+    const res = await credentialFetch(`${site.apiHost}${USERINFO_PATH}${USERINFO_QUERY}`, {
       method: 'GET',
       headers,
-      // ⚠️ 手动跟随：默认跟随会在**跨 origin** 时剥掉 Authorization
-      redirect: 'manual',
       signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-    })
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location')
-      if (location === null || location === '') return undefined
-      res = await fetcher(new URL(location, site.apiHost).toString(), {
-        method: 'GET',
-        // ⚠️ 搬着 Authorization 走（这正是默认跟随会丢的东西）
-        headers,
-        redirect: 'manual',
-        signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-      })
-    }
+    }, { fetcher, allowedHosts: minimaxAllowedHosts(site) })
     if (!res.ok) return undefined
     const payload = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined
     if (payload === undefined) return undefined

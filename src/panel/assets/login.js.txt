@@ -30,12 +30,20 @@ function setMsg(text, ok) {
  */
 async function verify(key) {
   let res
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 15_000)
   try {
     res = await fetch('/admin/pool?realm=cn', {
       headers: { authorization: 'Bearer ' + key },
+      signal: typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(15_000)
+        : controller.signal,
     })
+    try { await res.text() } catch { return 'network' }
   } catch {
     return 'network'
+  } finally {
+    clearTimeout(timer)
   }
   if (res.ok) return 'ok'
   // ⚠️ 只有 401/403 才是「密钥不对」；5xx 是**服务端**的问题，
@@ -52,8 +60,14 @@ $('login-form').onsubmit = async (e) => {
   btn.disabled = true
   setMsg('验证中…', true)
 
-  const verdict = await verify(key)
-  btn.disabled = false
+  let verdict
+  try {
+    verdict = await verify(key)
+  } catch {
+    verdict = 'network'
+  } finally {
+    btn.disabled = false
+  }
 
   // ⚠️ 必须**分开**报告：把网络/服务端错误说成「密钥无效」会让用户
   // 去改一个完全正确的密钥（实测踩到过这一类误报）。

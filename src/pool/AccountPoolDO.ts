@@ -35,10 +35,17 @@ import {
   nicknameWorthUpdating,
   normalizeAccountState,
   pruneExpired,
+  clampResetAt,
 } from './state.js'
 import {
   deleteAccount,
+  exportBackupSnapshot,
+  importBackupSnapshot,
+  type BackupSnapshot,
   deleteSession,
+  deleteSessionIfUid,
+  releaseSessionLease,
+  tryAcquireSessionLease,
   listAccounts,
   listCredentialUids,
   migrate,
@@ -46,30 +53,50 @@ import {
   pruneSessions,
   readAccount,
   readCredential,
-  readLoginSession,
+  releaseRefreshLease,
+  tryAcquireRefreshLease,
   readSession,
+  readSessionRow,
   writeAccount,
   writeCredential,
-  writeLoginSession,
+  writeCredentialCas,
   writeSession,
   deleteCredential,
-  deleteLoginSession,
+  adjustApiKeyTokensRow,
+  checkAuthFailureRate,
+  clearAuthFailures,
+  deleteApiKeyUsageRows,
+  listApiKeyUsageRows,
+  readApiKeyUsageRow,
+  recordApiKeyRejected,
+  recordAuthFailure,
+  releaseApiKeyReservation,
+  reserveApiKeyQuota,
+  seedApiKeyUsageRow,
+  settleApiKeyReservation,
+  type AuthFailureVerdict,
+  type ReserveQuotaResult,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
+import {
+  consumeLoginSessionDecrypted,
+  getLoginSessionDecrypted,
+  removeLoginSessionBoth,
+  saveLoginSessionEncrypted,
+} from '../store/login-session.js'
 import {
   type ApiKeyLimits,
   type ApiKeyRecord,
   type ApiKeyUsage,
   defaultApiKeyLimits,
   emptyApiKeyUsage,
-  isWindowExpired,
   newApiKeyId,
   normalizeApiKeyLimits,
   normalizeApiKeyRecord,
-  resetUsageWindow,
 } from '../store/apikeys.js'
 import { cstDay } from '../upstream/travel.js'
 import {
+  compactUsageState,
   emptyUsageState,
   migrateUsageState,
   pruneUsageDays,
@@ -117,6 +144,7 @@ function normalizeApiKeyUsage(raw: unknown): ApiKeyUsage | undefined {
     requests: num(o.requests),
     inputTokens: num(o.inputTokens),
     outputTokens: num(o.outputTokens),
+    reservedTokens: num(o.reservedTokens),
     rejected: num(o.rejected),
     lastAt: num(o.lastAt),
     lastIp: typeof o.lastIp === 'string' ? o.lastIp : '',
@@ -218,14 +246,41 @@ export interface PickResult {
   state: AccountState
 }
 
+/** 安全解析账号行：坏 JSON/坏形状返回 undefined，单条损坏不打挂整表（PR6）。 */
+function parseAccountRaw(raw: string | undefined): AccountState | undefined {
+  if (raw === undefined) return undefined
+  try {
+    return normalizeAccountState(JSON.parse(raw) as unknown)
+  } catch {
+    return undefined
+  }
+}
+
 /** 账号池的对外 RPC 面（Worker 通过 stub 调用）。 */
 export class AccountPoolDO extends DurableObject<Env> {
+  /** 高频观测写缓冲（PR6 合并写）：用量/日志/成功计数先攒批再落盘。 */
+  private pendingUsage: UsageRecord[] = []
+  private pendingLogs: Array<Record<string, unknown>> = []
+  private pendingSuccess = new Map<string, { count: number; input: number; output: number; lastAt: number }>()
+  private pendingSince = 0
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     // 建表必须完成后再放行任何请求，否则首次调用会撞上不存在的表。
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql)
     })
+  }
+
+  /** 导出备份快照（账号状态 + 凭据密文，PR8）。仅管理面调用。 */
+  async exportBackup(now: number): Promise<BackupSnapshot> {
+    await this.flushPendingWrites()
+    return exportBackupSnapshot(this.ctx.storage.sql, now)
+  }
+
+  /** 恢复备份快照（upsert，PR8）。仅管理面调用。 */
+  async importBackup(snap: BackupSnapshot): Promise<{ accounts: number; credentials: number }> {
+    return importBackupSnapshot(this.ctx.storage.sql, snap)
   }
 
   /** 写入 / 覆盖一个账号的完整状态。 */
@@ -235,8 +290,9 @@ export class AccountPoolDO extends DurableObject<Env> {
 
   /** 读取一个账号。 */
   async getAccount(uid: string): Promise<AccountState | undefined> {
+    await this.flushPendingWrites()
     const raw = readAccount(this.ctx.storage.sql, uid)
-    return raw === undefined ? undefined : normalizeAccountState(JSON.parse(raw))
+    return parseAccountRaw(raw)
   }
 
   /**
@@ -253,12 +309,17 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 判据：`provider === 'workbuddy'` **且**凭据里的 domain 不含 `workbuddy.ai`。
    * 幂等：跑第二次时已经是 `buddy`，不再命中。
    */
-  private async migrateBuddyIds(realm: string, now: number): Promise<number> {
+  private async migrateBuddyIds(realm: string, now: number): Promise<{ migrated: number; complete: boolean }> {
     const raws = listAccounts(this.ctx.storage.sql, realm)
     let migrated = 0
+    let complete = true
     for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
-      if (state === undefined || state.provider !== 'workbuddy') continue
+      const state = parseAccountRaw(raw)
+      if (state === undefined) { complete = false; continue }
+      if (state.provider !== 'workbuddy') continue
+      // PR6：按账号实际 realm 判定。global 分片的 workbuddy 是国际版，
+      // 绝不能因为先被 cn 访问/缺 domain 就迁成 buddy。
+      if (state.realm === 'global' || realm === 'global') continue
 
       // 读凭据看 domain —— 国际版凭据的 domain 含 workbuddy.ai
       const stored = readCredential(this.ctx.storage.sql, state.uid)
@@ -269,7 +330,9 @@ export class AccountPoolDO extends DurableObject<Env> {
           const cred = (await decryptCredential(key, stored)) as { extras?: { domain?: string } } | undefined
           domain = cred?.extras?.domain ?? ''
         } catch {
-          // 凭据解不开（如换了 CREDENTIAL_KEY）→ 不猜，保持原样
+          // 凭据解不开（如换了 CREDENTIAL_KEY）→ 不猜，保持原样；
+          // 且本次迁移不算完成，失败不落成功标志，下次可重试（PR6）。
+          complete = false
           continue
         }
       }
@@ -280,7 +343,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
       migrated += 1
     }
-    return migrated
+    return { migrated, complete }
   }
 
   /** 列出某 realm 的全部账号（惰性剪枝过期条目）。 */
@@ -288,16 +351,20 @@ export class AccountPoolDO extends DurableObject<Env> {
     // ⚠️ 惰性跑一次 id 迁移（幂等 + 用 storage 标志保证只跑一次）。
     // 放在这里而不是启动钩子：DO 没有可靠的「启动」时机，而 listAccounts
     // 是所有读路径的必经之处，天然覆盖「老数据第一次被访问」。
-    const migrated = await this.ctx.storage.get<boolean>('buddyIdMigrated')
+    // PR6：标志按 realm 分开，失败不落标志。旧全局标志先到先得会让
+    // 另一个 realm 永不迁移；迁移抛错也曾照样落标志，存量账号恒 401。
+    const flagKey = `buddyIdMigrated:${realm}`
+    const migrated = await this.ctx.storage.get<boolean>(flagKey)
     if (migrated !== true) {
-      await this.migrateBuddyIds(realm, now).catch(() => 0)
-      await this.ctx.storage.put('buddyIdMigrated', true)
+      const result = await this.migrateBuddyIds(realm, now).catch(() => ({ migrated: 0, complete: false }))
+      if (result.complete) await this.ctx.storage.put(flagKey, true)
     }
+    await this.flushPendingWrites()
 
     const raws = listAccounts(this.ctx.storage.sql, realm)
     const out: AccountState[] = []
     for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
+      const state = parseAccountRaw(raw)
       // ⚠️ 解析失败（数据损坏）时跳过该条，而不是让整个列表 500
       if (state === undefined) continue
       // 供应商不匹配的直接跳过（不同家的凭据/协议完全不同）
@@ -337,12 +404,12 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     // ⚠️ IP 级拦截激活期内**直接放弃**，连一个号都不试。
     // 理由见 WAF_IP_WINDOW_MS 的注释：继续轮转只会把一次请求放大成 N 次撞墙。
-    if (await this.wafGateActive(now)) return undefined
+    if (await this.wafGateActive(now, wantProvider)) return undefined
 
     const raws = listAccounts(this.ctx.storage.sql, realm)
     const candidates: AccountState[] = []
     for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
+      const state = parseAccountRaw(raw)
       // ⚠️ 解析失败（数据损坏）时跳过该条，而不是让整个列表 500
       if (state === undefined) continue
       // 供应商不匹配的直接跳过（不同家的凭据/协议完全不同）
@@ -397,7 +464,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const fresh = candidates.filter((s) => now - this.notePickedAt(s.uid) >= SPREAD_WINDOW_MS)
     const pool = fresh.length > 0 ? fresh : candidates
 
-    const weights = pool.map((s) => 1 + Math.max(0, s.credits) / 100)
+    const weights = pool.map((s) => 1 + Math.min(1000, Math.max(0, s.credits)) / 100)
     const total = weights.reduce((a, b) => a + b, 0)
     let roll = Math.random() * total
     for (let i = 0; i < pool.length; i += 1) {
@@ -476,6 +543,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     cooling: number
     modelExempt: number
   }> {
+    await this.flushPendingWrites()
     const raws = listAccounts(this.ctx.storage.sql, realm)
     let healthyCount = 0
     let disabled = 0
@@ -483,7 +551,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     let exempt = 0
 
     for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
+      const state = parseAccountRaw(raw)
       // ⚠️ 解析失败（数据损坏）时跳过该条，而不是让整个列表 500
       if (state === undefined) continue
       // 供应商不匹配的直接跳过（不同家的凭据/协议完全不同）
@@ -520,12 +588,30 @@ export class AccountPoolDO extends DurableObject<Env> {
 
   /** 写会话粘性绑定（滚动续期）。 */
   async bindSession(key: string, uid: string, now: number, ttlMs = DEFAULT_SESSION_TTL_MS): Promise<void> {
+    // PR6 写合并：同账号绑定且剩余 TTL 过半时不重写行（每请求续绑是高频写）。
+    const existing = readSessionRow(this.ctx.storage.sql, key)
+    if (existing !== undefined && existing.uid === uid && existing.expiresAt > now + ttlMs / 2) return
     writeSession(this.ctx.storage.sql, key, uid, now + ttlMs)
   }
 
   /** 解绑会话（绑定的账号失败时调用）。 */
   async unbindSession(key: string): Promise<void> {
     deleteSession(this.ctx.storage.sql, key)
+  }
+
+  /** 条件解绑：只删仍指向失败账号的绑定，不误删并发请求的新绑定。 */
+  async unbindSessionIf(key: string, uid: string): Promise<boolean> {
+    return deleteSessionIfUid(this.ctx.storage.sql, key, uid)
+  }
+
+  /** 抢会话在途租约（同会话并发时只有持有者可用粘性优先）。 */
+  async acquireSessionLease(key: string, owner: string, now: number, ttlMs = 10 * 60_000): Promise<boolean> {
+    return tryAcquireSessionLease(this.ctx.storage.sql, key, owner, now + ttlMs, now)
+  }
+
+  /** 释放会话在途租约。 */
+  async releaseSessionLease(key: string, owner: string): Promise<void> {
+    releaseSessionLease(this.ctx.storage.sql, key, owner)
   }
 
   /** 清理过期会话。 */
@@ -551,7 +637,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   }): Promise<{ disabled: boolean }> {
     const raw = readAccount(this.ctx.storage.sql, input.uid)
     if (raw === undefined) return { disabled: false }
-    const state = normalizeAccountState(JSON.parse(raw))
+    const state = parseAccountRaw(raw)
     if (state === undefined) return { disabled: false }
     const { now } = input
 
@@ -567,8 +653,9 @@ export class AccountPoolDO extends DurableObject<Env> {
         state.coolKind = 'soft'
         state.reason = input.reason ?? 'rate limited'
         // 有上游重置墙钟就对齐它，否则按连续次数指数退避（封顶 2h）。
-        if (input.resetAt !== undefined && input.resetAt > now) {
-          state.until = input.resetAt
+        const clampedReset = clampResetAt(input.resetAt, now)
+        if (clampedReset > 0) {
+          state.until = clampedReset
         } else if (!isActive(state.until, now)) {
           state.softStreak += 1
           const backoff = Math.min(600_000 * 2 ** (state.softStreak - 1), 2 * 60 * 60 * 1000)
@@ -602,7 +689,8 @@ export class AccountPoolDO extends DurableObject<Env> {
         if (state.sessionDeadFails >= 3) {
           state.sessionDeadFails = 0
           state.disabled = true
-          state.reason = 'session dead (12153 ×3)'
+          state.disabledOrigin = 'auto'
+          state.reason = 'session_dead: session dead (12153 ×3)'
         }
         break
       }
@@ -612,13 +700,14 @@ export class AccountPoolDO extends DurableObject<Env> {
         const prev = state.modelCooldowns[model]
         const hits = (prev?.hits ?? 0) + 1
         // 6004：对齐上游重置墙钟。11102：6h 起指数退避，封顶 24h。
+        const clampedReset = clampResetAt(input.resetAt, now)
         const until =
-          input.resetAt !== undefined && input.resetAt > now
-            ? input.resetAt
+          clampedReset > 0
+            ? clampedReset
             : now + Math.min(6 * 60 * 60 * 1000 * 2 ** Math.min(hits - 1, 2), 24 * 60 * 60 * 1000)
         state.modelCooldowns[model] = {
           until,
-          resetAt: input.resetAt ?? 0,
+          resetAt: clampedReset,
           reason: input.reason ?? 'model cooldown',
           hits,
           auditOnly: false,
@@ -642,7 +731,25 @@ export class AccountPoolDO extends DurableObject<Env> {
   async noteSuccess(uid: string, now: number, usage?: { input: number; output: number }): Promise<void> {
     const raw = readAccount(this.ctx.storage.sql, uid)
     if (raw === undefined) return
-    const state = JSON.parse(raw) as AccountState
+    const state = parseAccountRaw(raw)
+    if (state === undefined) return
+
+    // PR6 写合并：状态本就干净时，成功计数/token 用量先攒批（alarm 或
+    // 读取前 flush），不再每请求整行重写账号状态。带惩罚态时立即写，
+    // 保证熔断/降权清零立刻生效于选号。
+    const dirty = state.reason !== '' || state.fails !== 0 || state.retryCount !== 0
+      || state.breakerUntil !== 0 || state.softStreak !== 0 || state.sessionDeadFails !== 0
+      || state.consecutiveFails !== 0 || state.degradeUntil !== 0
+    if (!dirty) {
+      const pending = this.pendingSuccess.get(uid) ?? { count: 0, input: 0, output: 0, lastAt: now }
+      pending.count += 1
+      pending.input += usage?.input ?? 0
+      pending.output += usage?.output ?? 0
+      pending.lastAt = now
+      this.pendingSuccess.set(uid, pending)
+      await this.schedulePendingFlush(now)
+      return
+    }
 
     state.successCount += 1
     state.lastSuccess = now
@@ -682,11 +789,12 @@ export class AccountPoolDO extends DurableObject<Env> {
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
   }
 
-  /** 解冻账号（面板「解冻」/ 签到后余额恢复）。清全部惩罚态，但不动 `disabled`。 */
-  async revive(uid: string, now: number, credits?: number): Promise<boolean> {
+  /** 解冻账号。清惩罚态；`clearAutoDisabled` 时一并清自动禁用（重登路径），人工禁用不动。 */
+  async revive(uid: string, now: number, credits?: number, clearAutoDisabled = false): Promise<boolean> {
     const raw = readAccount(this.ctx.storage.sql, uid)
     if (raw === undefined) return false
-    const state = JSON.parse(raw) as AccountState
+    const state = parseAccountRaw(raw)
+    if (state === undefined) return false
 
     state.until = 0
     state.coolKind = ''
@@ -699,10 +807,36 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.consecutiveFails = 0
     state.sessionDeadFails = 0
     state.modelCooldowns = {}
-    if (credits !== undefined) state.credits = credits
+    // PR6：重登成功清除**自动**禁用；人工禁用保留（用户显式决定优先）。
+    if (clearAutoDisabled && state.disabled && state.disabledOrigin === 'auto') {
+      state.disabled = false
+      state.disabledOrigin = ''
+    }
+    if (credits !== undefined && Number.isFinite(credits)) state.credits = Math.max(0, credits)
 
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
     return true
+  }
+
+  /**
+   * 写入积分快照（PR6 credits 接线）：余额查询/聚合探测拿到真实余额时调用，
+   * 让选号的积分加权不再恒为等权。值未变不写，避免观测路径放大写预算。
+   */
+  async noteCredits(uid: string, total: number, expiring: number, earliestExpiry: number, now: number): Promise<void> {
+    if (!Number.isFinite(total)) return
+    const raw = readAccount(this.ctx.storage.sql, uid)
+    if (raw === undefined) return
+    const state = parseAccountRaw(raw)
+    if (state === undefined) return
+    const nextTotal = Math.max(0, total)
+    const nextExpiring = Math.min(nextTotal, Math.max(0, Number.isFinite(expiring) ? expiring : 0))
+    const nextExpiry = Number.isFinite(earliestExpiry) && earliestExpiry > 0 ? earliestExpiry : 0
+    if (state.credits === nextTotal && state.creditsExpiring === nextExpiring
+      && state.creditsEarliestExpiry === nextExpiry) return
+    state.credits = nextTotal
+    state.creditsExpiring = nextExpiring
+    state.creditsEarliestExpiry = nextExpiry
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
   }
 
   /**
@@ -727,7 +861,8 @@ export class AccountPoolDO extends DurableObject<Env> {
   async noteCheckinDone(uid: string, now: number): Promise<void> {
     const raw = readAccount(this.ctx.storage.sql, uid)
     if (raw === undefined) return
-    const state = JSON.parse(raw) as AccountState
+    const state = parseAccountRaw(raw)
+    if (state === undefined) return
     state.lastCheckinDay = cstDay(now)
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
   }
@@ -755,9 +890,10 @@ export class AccountPoolDO extends DurableObject<Env> {
   async setAccountDisabled(uid: string, disabled: boolean, now: number): Promise<boolean> {
     const raw = readAccount(this.ctx.storage.sql, uid)
     if (raw === undefined) return false
-    const state = normalizeAccountState(JSON.parse(raw))
+    const state = parseAccountRaw(raw)
     if (state === undefined) return false
     state.disabled = disabled
+    state.disabledOrigin = disabled ? 'manual' : ''
     if (disabled) {
       state.reason = '已被手动停用'
     } else {
@@ -781,8 +917,10 @@ export class AccountPoolDO extends DurableObject<Env> {
   async disable(uid: string, reason: string, now: number): Promise<void> {
     const raw = readAccount(this.ctx.storage.sql, uid)
     if (raw === undefined) return
-    const state = JSON.parse(raw) as AccountState
+    const state = parseAccountRaw(raw)
+    if (state === undefined) return
     state.disabled = true
+    state.disabledOrigin = 'auto'
     state.reason = reason
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
   }
@@ -808,7 +946,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   async setNickname(uid: string, nickname: string, now: number): Promise<boolean> {
     const raw = readAccount(this.ctx.storage.sql, uid)
     if (raw === undefined) return false
-    const state = normalizeAccountState(JSON.parse(raw))
+    const state = parseAccountRaw(raw)
     if (state === undefined) return false
     const trimmed = nickname.trim()
     if (trimmed === '' || trimmed === state.nickname) return false
@@ -845,7 +983,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   ): Promise<AccountState> {
     const existing = readAccount(this.ctx.storage.sql, input.uid)
     if (existing !== undefined) {
-      const parsed = normalizeAccountState(JSON.parse(existing))
+      const parsed = parseAccountRaw(existing)
       if (parsed !== undefined) {
         // ⚠️ 只在「现有昵称没信息量」时补 —— 否则用户在面板上改过的名字
         // 会被下一次导入悄悄冲掉。
@@ -869,10 +1007,40 @@ export class AccountPoolDO extends DurableObject<Env> {
    * ⚠️ 未配置 `CREDENTIAL_KEY` 时**抛错**，不静默明文落盘（AGENTS.md §7.1）。
    * 静默降级是最糟的选择 —— 用户会以为已经加密了。
    */
-  async putCredential(uid: string, credential: unknown, now: number): Promise<void> {
+  /**
+   * 写入凭据（CAS，PR6）。
+   *
+   * `expectedCredential` 给出时（续期路径）：现存凭据的令牌与期望不一致
+   * 说明期间已有更新者（重登/另一续期）写入，拒绝覆盖并返回 false。
+   * 未给出时（登录/导入的显式覆盖）：仍以加密前快照做 CAS，冲突则
+   * 重读快照重试一次，避免加密 await 期间的写被撕裂。
+   */
+  async putCredential(uid: string, credential: unknown, now: number, expectedCredential?: unknown): Promise<boolean> {
     const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
+    if (expectedCredential !== undefined) {
+      const currentCiphertext = readCredential(this.ctx.storage.sql, uid)
+      if (currentCiphertext !== undefined) {
+        const current = (await decryptCredential(key, currentCiphertext)) as {
+          accessToken?: unknown; refreshToken?: unknown
+        } | undefined
+        const expected = expectedCredential as { accessToken?: unknown; refreshToken?: unknown }
+        if (current?.accessToken !== expected.accessToken
+          || current?.refreshToken !== expected.refreshToken) {
+          return false
+        }
+      }
+      const ciphertext = await encryptCredential(key, credential)
+      return writeCredentialCas(this.ctx.storage.sql, uid, ciphertext, now, currentCiphertext)
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const snapshot = readCredential(this.ctx.storage.sql, uid)
+      const ciphertext = await encryptCredential(key, credential)
+      if (writeCredentialCas(this.ctx.storage.sql, uid, ciphertext, now, snapshot)) return true
+    }
+    // 连续冲突：显式登录/导入以最新快照无条件落盘（调用方意图是覆盖）。
     const ciphertext = await encryptCredential(key, credential)
     writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
+    return true
   }
 
   /**
@@ -947,35 +1115,50 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   // ─────────────────────── 登录会话（设备码） ───────────────────────
+  // 存储形态（加密 + state 哈希 + 单次消费）见 store/login-session.ts，
+  // 这里只做委托。必须持久化：isolate 随时被回收，「发起」与「轮询」
+  // 会落到不同 isolate，放内存会表现为「state 永远未知」。
 
-  /**
-   * 保存登录会话。
-   *
-   * ⚠️ 必须持久化：isolate 随时可能被回收，「发起登录」与「轮询结果」
-   * 会落到不同 isolate。放内存会表现为「state 永远未知」。
-   */
+  /** 保存登录会话（加密落库，state 只存哈希）。未配密钥抛错。 */
   async saveLoginSession(state: string, payload: unknown, expiresAt: number): Promise<void> {
-    writeLoginSession(this.ctx.storage.sql, state, JSON.stringify(payload), expiresAt)
+    await saveLoginSessionEncrypted(
+      this.ctx.storage.sql, this.env.CREDENTIAL_KEY, state, payload, expiresAt,
+    )
   }
 
-  /**
-   * 读登录会话（已过期视为不存在）。
-   *
-   * ⚠️ 同 `getCredential`：返回 `unknown`，泛型不透传 DO RPC。
-   */
+  /** 读登录会话（已过期视为不存在；存量明文会话读后就地升级）。 */
   async getLoginSession(state: string, now: number): Promise<unknown | undefined> {
-    const raw = readLoginSession(this.ctx.storage.sql, state, now)
-    return raw === undefined ? undefined : JSON.parse(raw)
+    return await getLoginSessionDecrypted(this.ctx.storage.sql, this.env.CREDENTIAL_KEY, state, now)
   }
 
-  /** 删除登录会话（完成或放弃后清理）。 */
+  /** 原子消费登录会话（读出即删，第二次必得 undefined）。 */
+  async consumeLoginSession(state: string, now: number): Promise<unknown | undefined> {
+    return await consumeLoginSessionDecrypted(this.ctx.storage.sql, this.env.CREDENTIAL_KEY, state, now)
+  }
+
+  /** 删除登录会话（完成或放弃后清理；新旧两种 key 都删）。 */
   async removeLoginSession(state: string): Promise<void> {
-    deleteLoginSession(this.ctx.storage.sql, state)
+    await removeLoginSessionBoth(this.ctx.storage.sql, state)
   }
 
   /** 清理过期登录会话。 */
   async pruneLoginSessions(now: number): Promise<number> {
     return pruneLoginSessions(this.ctx.storage.sql, now)
+  }
+
+  // ─────────────────────── 续期租约 ───────────────────────
+
+  /**
+   * 尝试获取续期租约（跨 isolate 互斥，见 store/db.ts 的说明）。
+   * @returns 是否抢到。抢不到说明别的 isolate 正在续期同一账号。
+   */
+  async tryAcquireRefreshLease(uid: string, owner: string, ttlMs: number, now: number): Promise<boolean> {
+    return tryAcquireRefreshLease(this.ctx.storage.sql, uid, owner, now + ttlMs, now)
+  }
+
+  /** 释放续期租约（只删自己那把）。 */
+  async releaseRefreshLease(uid: string, owner: string): Promise<void> {
+    releaseRefreshLease(this.ctx.storage.sql, uid, owner)
   }
 
   // ─────────────────────── 模型开关 ───────────────────────
@@ -1008,8 +1191,8 @@ export class AccountPoolDO extends DurableObject<Env> {
    */
   async clearCooldowns(realm: string, uid?: string): Promise<number> {
     const states: Array<AccountState | undefined> = uid === undefined
-      ? listAccounts(this.ctx.storage.sql, realm).map((r) => normalizeAccountState(JSON.parse(r)))
-      : [normalizeAccountState(JSON.parse(readAccount(this.ctx.storage.sql, uid) ?? 'null'))]
+      ? listAccounts(this.ctx.storage.sql, realm).map((r) => parseAccountRaw(r))
+      : [parseAccountRaw(readAccount(this.ctx.storage.sql, uid))]
     let n = 0
     for (const state of states) {
       if (state === undefined) continue
@@ -1039,6 +1222,61 @@ export class AccountPoolDO extends DurableObject<Env> {
     await this.ctx.storage.put('disabledModels', all)
   }
 
+  // ─────────────────────── 高频写合并（PR6） ───────────────────────
+
+  /** 攒批阈值：条数或时间任一达到即落盘；alarm 保证低流量时也及时 flush。 */
+  private async schedulePendingFlush(now: number): Promise<void> {
+    const total = this.pendingUsage.length + this.pendingLogs.length + this.pendingSuccess.size
+    if (total >= 20 || (this.pendingSince > 0 && now - this.pendingSince >= 5_000)) {
+      await this.flushPendingWrites()
+      return
+    }
+    if (this.pendingSince === 0) {
+      this.pendingSince = now
+      await this.ctx.storage.setAlarm(now + 5_000).catch(() => {})
+    }
+  }
+
+  /** 把攒批的用量/日志/成功计数一次落盘（每类一次写，而不是每请求一次）。 */
+  async flushPendingWrites(): Promise<void> {
+    if (this.pendingUsage.length === 0 && this.pendingLogs.length === 0 && this.pendingSuccess.size === 0) {
+      this.pendingSince = 0
+      return
+    }
+    const usageBatch = this.pendingUsage
+    const logBatch = this.pendingLogs
+    const successBatch = this.pendingSuccess
+    this.pendingUsage = []
+    this.pendingLogs = []
+    this.pendingSuccess = new Map()
+    this.pendingSince = 0
+    if (usageBatch.length > 0) {
+      const state = await this.loadUsageState()
+      for (const record of usageBatch) recordUsageInto(state, record, record.at)
+      compactUsageState(state)
+      await this.ctx.storage.put(USAGE_STATE_KEY, state)
+    }
+    if (logBatch.length > 0) {
+      const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
+      await this.ctx.storage.put('log:ring', [...ring, ...logBatch].slice(-200))
+    }
+    for (const [uid, pending] of successBatch) {
+      const raw = readAccount(this.ctx.storage.sql, uid)
+      const state = parseAccountRaw(raw)
+      if (state === undefined) continue
+      state.successCount += pending.count
+      state.lastSuccess = Math.max(state.lastSuccess, pending.lastAt)
+      state.tokenUsage.input += pending.input
+      state.tokenUsage.output += pending.output
+      writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), pending.lastAt)
+    }
+  }
+
+  /** alarm：flush 攒批观测写（DO 被回收前由平台保证触发）。 */
+  override async alarm(): Promise<void> {
+    await this.flushPendingWrites()
+  }
+
   // ─────────────────────── 用量统计 ───────────────────────
 
   /**
@@ -1051,11 +1289,10 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 单次读改写：DO 是单线程的，不存在并发写覆盖问题。
    */
   async recordUsage(record: UsageRecord): Promise<void> {
-    const state = await this.loadUsageState()
-    recordUsageInto(state, record, record.at)
-    // ⚠️ **一次写**（`ring` + `days` 同在一个 key）—— 见 `store/usage.ts` 文件头：
-    // 拆成两个 key 会让每笔请求写两次，白白翻倍 DO 行写入配额消耗。
-    await this.ctx.storage.put(USAGE_STATE_KEY, state)
+    // PR6：攒批合并写（20 条或 5 秒 flush，读取前强制 flush）。
+    // 用量是观测数据，短暂延迟可见性换写预算；总量不丢（alarm 兜底）。
+    this.pendingUsage.push(record)
+    await this.schedulePendingFlush(record.at)
   }
 
   /**
@@ -1064,6 +1301,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * @param windowDays - 1 = 今日；7 = 近 7 天；30 = 近 30 天；0 = 全部。
    */
   async usageSummary(windowDays = 0): Promise<UsageSummary> {
+    await this.flushPendingWrites()
     const state = await this.loadUsageState()
     return summarizeUsageState(state, windowDays, Date.now())
   }
@@ -1075,6 +1313,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 而用户刚点了「清空」—— 那是本项目反复警告的「状态看着对、行为不对」。
    */
   async clearUsage(): Promise<void> {
+    this.pendingUsage = []
     await this.ctx.storage.put(USAGE_STATE_KEY, emptyUsageState())
     // 顺带清掉旧 key，免得下次迁移又把旧数据搬回来。
     await this.ctx.storage.delete(LEGACY_USAGE_RING_KEY)
@@ -1092,7 +1331,9 @@ export class AccountPoolDO extends DurableObject<Env> {
    */
   private async loadUsageState(): Promise<UsageState> {
     const state = await this.ctx.storage.get<UsageState>(USAGE_STATE_KEY)
-    if (state !== undefined && Array.isArray(state.ring) && typeof state.days === 'object') {
+    if (state !== undefined && Array.isArray(state.ring) && typeof state.days === 'object' && state.days !== null) {
+      // PR6：存量膨胀维度就地压缩进 other（总量守恒、降级计数可见）。
+      compactUsageState(state)
       return state
     }
     const legacy = await this.ctx.storage.get<UsageRecord[]>(LEGACY_USAGE_RING_KEY)
@@ -1114,20 +1355,21 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 不应挤占用量统计的空间。上限更小（200 条）。
    */
   async appendLog(entry: Record<string, unknown>): Promise<void> {
-    const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
-    ring.push(entry)
-    // 只保留最近 200 条（按插入顺序，日志天然有序）
-    await this.ctx.storage.put('log:ring', ring.slice(-200))
+    this.pendingLogs.push(entry)
+    const at = typeof entry.at === 'number' ? entry.at : Date.now()
+    await this.schedulePendingFlush(at)
   }
 
   /** 读日志（最新的在前）。 */
   async readLogs(limit = 100): Promise<Array<Record<string, unknown>>> {
+    await this.flushPendingWrites()
     const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
     return ring.slice(-Math.max(1, Math.min(limit, 200))).reverse()
   }
 
   /** 清空日志。 */
   async clearLogs(): Promise<void> {
+    this.pendingLogs = []
     await this.ctx.storage.put('log:ring', [])
   }
 
@@ -1152,7 +1394,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (uid !== undefined) {
       const raw = readAccount(this.ctx.storage.sql, uid)
       if (raw === undefined) return 0
-      const state = normalizeAccountState(JSON.parse(raw))
+      const state = parseAccountRaw(raw)
       if (state === undefined) return 0
       const keys = model === undefined ? Object.keys(state.modelCooldowns) : (state.modelCooldowns[model] === undefined ? [] : [model])
       if (keys.length === 0) return 0
@@ -1164,7 +1406,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const raws = listAccounts(this.ctx.storage.sql, realm)
     let cleared = 0
     for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
+      const state = parseAccountRaw(raw)
       if (state === undefined) continue
       const keys = model === undefined ? Object.keys(state.modelCooldowns) : (state.modelCooldowns[model] === undefined ? [] : [model])
       if (keys.length === 0) continue
@@ -1189,8 +1431,8 @@ export class AccountPoolDO extends DurableObject<Env> {
    * - 不同 uid 数达阈值 → 激活到 `now + window`，并**清空判定窗**
    *   （解除后需要全新命中重新判定，不叠旧账）。
    */
-  async noteWaf(uid: string, now: number): Promise<boolean> {
-    const gate = await this.loadWafGate()
+  async noteWaf(uid: string, now: number, provider = ''): Promise<boolean> {
+    const gate = await this.loadWafGate(provider)
 
     if (gate.until > now) {
       // 激活期内：不续期、不记账
@@ -1206,7 +1448,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (Object.keys(gate.hits).length >= WAF_IP_THRESHOLD) {
       gate.until = now + WAF_IP_WINDOW_MS
       gate.hits = {} // 清空：解除后需全新命中重新判定
-      await this.saveWafGate(gate)
+      await this.saveWafGate(gate, provider)
       // 面板与日志都需要看到「这是 IP 级，不是账号级」
       console.warn(
         `[waf] IP 级拦截激活：${WAF_IP_WINDOW_MS / 1000}s 内 ${WAF_IP_THRESHOLD} 个不同账号命中 403，` +
@@ -1215,19 +1457,19 @@ export class AccountPoolDO extends DurableObject<Env> {
       return true
     }
 
-    await this.saveWafGate(gate)
+    await this.saveWafGate(gate, provider)
     return false
   }
 
   /** IP 级拦截是否激活（只读，不记账）。 */
-  async wafGateActive(now: number): Promise<boolean> {
-    const gate = await this.loadWafGate()
+  async wafGateActive(now: number, provider = ''): Promise<boolean> {
+    const gate = await this.loadWafGate(provider)
     return gate.until > now
   }
 
   /** 查询 gate 完整状态（供面板展示「是不是 IP 被拦了」）。 */
-  async wafGateStatus(now: number): Promise<{ active: boolean; until: number; recentUids: number }> {
-    const gate = await this.loadWafGate()
+  async wafGateStatus(now: number, provider = ''): Promise<{ active: boolean; until: number; recentUids: number }> {
+    const gate = await this.loadWafGate(provider)
     let recent = 0
     for (const t of Object.values(gate.hits)) {
       if (now - t <= WAF_IP_WINDOW_MS) recent += 1
@@ -1241,13 +1483,20 @@ export class AccountPoolDO extends DurableObject<Env> {
    * ⚠️ 刻意提供这个入口：gate 是**保守的推测**，接受人工纠正。
    * 若实际是账号级问题却被误判成 IP 级，用户需要能立刻恢复。
    */
-  async clearWafGate(): Promise<void> {
+  async clearWafGate(provider?: string): Promise<void> {
+    // PR6：gate 按 provider+realm（DO 分片即 realm）隔离，A 家 WAF 不误伤 B 家。
+    if (provider !== undefined) {
+      await this.ctx.storage.put(`wafGate:${provider}`, { until: 0, hits: {} })
+      return
+    }
+    const all = await this.ctx.storage.list({ prefix: 'wafGate' })
+    for (const key of all.keys()) await this.ctx.storage.put(key, { until: 0, hits: {} })
     await this.ctx.storage.put('wafGate', { until: 0, hits: {} })
   }
 
   /** 读 gate 状态（不存在时返回空表）。 */
-  private async loadWafGate(): Promise<{ until: number; hits: Record<string, number> }> {
-    const raw = await this.ctx.storage.get<{ until?: unknown; hits?: unknown }>('wafGate')
+  private async loadWafGate(provider = ''): Promise<{ until: number; hits: Record<string, number> }> {
+    const raw = await this.ctx.storage.get<{ until?: unknown; hits?: unknown }>(`wafGate:${provider}`)
     const until = typeof raw?.until === 'number' ? raw.until : 0
     const hits: Record<string, number> = {}
     if (raw?.hits !== null && typeof raw?.hits === 'object' && !Array.isArray(raw?.hits)) {
@@ -1259,8 +1508,8 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   /** 写 gate 状态（**必须持久化**：DO 随时可能被回收）。 */
-  private async saveWafGate(gate: { until: number; hits: Record<string, number> }): Promise<void> {
-    await this.ctx.storage.put('wafGate', gate)
+  private async saveWafGate(gate: { until: number; hits: Record<string, number> }, provider = ''): Promise<void> {
+    await this.ctx.storage.put(`wafGate:${provider}`, gate)
   }
 
   // ─────────────────────── 自定义 API Key ───────────────────────
@@ -1276,10 +1525,15 @@ export class AccountPoolDO extends DurableObject<Env> {
     const raw = await this.ctx.storage.get<unknown>(API_KEYS_KEY)
     if (!Array.isArray(raw)) return []
     const out: ApiKeyRecord[] = []
+    // PR6：lastUsedAt 以 SQL 用量行 last_at 为准合并，不再为更新它重写整表。
+    const usageRows = listApiKeyUsageRows(this.ctx.storage.sql)
     for (const item of raw) {
       const rec = normalizeApiKeyRecord(item)
       // 跳过损坏条目，而不是让整个列表 500
-      if (rec !== undefined) out.push(rec)
+      if (rec !== undefined) {
+        const lastAt = usageRows[rec.id]?.lastAt ?? 0
+        out.push(lastAt > rec.lastUsedAt ? { ...rec, lastUsedAt: lastAt } : rec)
+      }
     }
     return out
   }
@@ -1344,19 +1598,25 @@ export class AccountPoolDO extends DurableObject<Env> {
     return next
   }
 
-  /** 删除一把子密钥（连带清掉它的用量计数）。 */
+  /** 删除一把子密钥（连带清掉它的用量计数与未结算预留）。 */
   async removeApiKey(id: string): Promise<boolean> {
     const records = await this.listApiKeys()
     const next = records.filter((r) => r.id !== id)
     if (next.length === records.length) return false
     await this.saveApiKeys(next)
-    const usages = await this.loadApiKeyUsages()
+    deleteApiKeyUsageRows(this.ctx.storage.sql, id)
+    const usages = await this.loadLegacyApiKeyUsages()
     if (usages[id] !== undefined) { delete usages[id]; await this.ctx.storage.put(API_KEY_USAGE_KEY, usages) }
     return true
   }
 
-  /** 读全部用量计数（按 id 索引）。 */
-  private async loadApiKeyUsages(): Promise<Record<string, ApiKeyUsage>> {
+  /**
+   * 读存量 KV 用量（PR3 之前的整表形态）。
+   *
+   * ⚠️ 只用于**一次性迁移**：SQL 行一旦建立就以 SQL 为准，
+   * KV 里的旧值永不再读（否则会把已更新的计数打回去）。
+   */
+  private async loadLegacyApiKeyUsages(): Promise<Record<string, ApiKeyUsage>> {
     const raw = await this.ctx.storage.get<Record<string, unknown>>(API_KEY_USAGE_KEY)
     const out: Record<string, ApiKeyUsage> = {}
     if (raw === null || typeof raw !== 'object') return out
@@ -1367,27 +1627,98 @@ export class AccountPoolDO extends DurableObject<Env> {
     return out
   }
 
-  /** 读一把子密钥的用量计数（不存在时返回空）。 */
-  async getApiKeyUsage(id: string): Promise<ApiKeyUsage> {
-    const usages = await this.loadApiKeyUsages()
-    return usages[id] ?? emptyApiKeyUsage()
+  /**
+   * 确保某把钥匙的用量已从存量 KV 种入 SQL（无 SQL 行时才读 KV）。
+   *
+   * ⚠️ 种入用 INSERT OR IGNORE：并发首访时只有一份生效，
+   * 旧计数不会被清零、也不会被重复计算。
+   */
+  private async ensureApiKeyUsageSeeded(id: string): Promise<void> {
+    if (readApiKeyUsageRow(this.ctx.storage.sql, id) !== undefined) return
+    const legacy = (await this.loadLegacyApiKeyUsages())[id]
+    if (legacy !== undefined) seedApiKeyUsageRow(this.ctx.storage.sql, id, legacy)
   }
 
-  /** 读全部用量（面板一次拉完，避免 N 次往返）。 */
+  /** 读一把子密钥的用量计数（不存在时返回空）。 */
+  async getApiKeyUsage(id: string): Promise<ApiKeyUsage> {
+    const row = readApiKeyUsageRow(this.ctx.storage.sql, id)
+    if (row !== undefined) return row
+    return (await this.loadLegacyApiKeyUsages())[id] ?? emptyApiKeyUsage()
+  }
+
+  /** 读全部用量（面板一次拉完，避免 N 次往返）。SQL 行优先于存量 KV。 */
   async listApiKeyUsages(): Promise<Record<string, ApiKeyUsage>> {
-    return await this.loadApiKeyUsages()
+    const legacy = await this.loadLegacyApiKeyUsages()
+    return { ...legacy, ...listApiKeyUsageRows(this.ctx.storage.sql) }
   }
 
   /**
-   * 记一次子密钥用量（**在 `/v1/*` 的关键路径上**）。
+   * 原子预留一次请求配额（PR3：请求数 + token 估算占用）。
    *
-   * ## ⚠️ 为什么把「重置窗口 + 计数」放在**同一个方法**里
+   * 判定与占用在 db 层的同步段完成（见 `reserveApiKeyQuota`），
+   * 这里只负责：读权威 limits（防鉴权后被停用/改限额）、种入存量计数、
+   * 节流更新 `lastUsedAt`。钥匙不存在/已停用时拒绝预留。
+   */
+  async reserveApiKeyQuota(input: {
+    id: string
+    ip: string
+    model: string
+    estimatedTokens: number
+  }): Promise<ReserveQuotaResult | { ok: false; reason: 'missing' | 'disabled'; message: string }> {
+    const records = await this.listApiKeys()
+    const rec = records.find((r) => r.id === input.id)
+    if (rec === undefined) return { ok: false, reason: 'missing', message: 'API Key 不存在' }
+    if (!rec.enabled) return { ok: false, reason: 'disabled', message: '这把 API Key 已被停用' }
+    await this.ensureApiKeyUsageSeeded(input.id)
+    const now = Date.now()
+    const result = reserveApiKeyQuota(this.ctx.storage.sql, {
+      id: input.id,
+      limits: rec.limits,
+      ip: input.ip,
+      model: input.model,
+      estimatedTokens: input.estimatedTokens,
+      reservationId: crypto.randomUUID(),
+      now,
+      // 预留存活上限：长流式回答也够用；超时未结算由下次预留时回收
+      ttlMs: 30 * 60 * 1000,
+    })
+    // PR6：lastUsedAt 由 SQL 用量行 last_at 承载（预留时已更新），
+    // listApiKeys 合并展示；不再整表重写记录数组。
+    return result
+  }
+
+  /** 结算一次预留（退预留、加实际 token；幂等，绝不双记）。 */
+  async settleApiKeyReservation(input: {
+    reservationId: string
+    input: number
+    output: number
+    ip: string
+    model: string
+  }): Promise<boolean> {
+    return settleApiKeyReservation(this.ctx.storage.sql, { ...input, now: Date.now() })
+  }
+
+  /** 释放一次预留（失败/取消时退 token 占用；幂等）。 */
+  async releaseApiKeyReservation(reservationId: string): Promise<boolean> {
+    return releaseApiKeyReservation(this.ctx.storage.sql, { reservationId, now: Date.now() })
+  }
+
+  /** 记一次被拒（rejected+1；不消耗请求/token 配额）。 */
+  async recordApiKeyRejected(input: { id: string; ip: string; model: string }): Promise<void> {
+    const records = await this.listApiKeys()
+    const rec = records.find((r) => r.id === input.id)
+    if (rec === undefined) return
+    await this.ensureApiKeyUsageSeeded(input.id)
+    recordApiKeyRejected(this.ctx.storage.sql, {
+      id: input.id, limits: rec.limits, ip: input.ip, model: input.model, now: Date.now(),
+    })
+  }
+
+  /**
+   * 记一次子密钥用量（兼容旧调用方；新路径走预留/结算）。
    *
-   * 分成「先读、判断、再写」三步会有一个真实的竞态：同一把 Key 的两个
-   * 并发请求都读到旧计数、都判定「没超」，然后都放行 —— 配额被突破。
-   * DO 的串行保证让这个方法内部成为原子操作，把窗口重置与累加收口在一处，
-   * 就只剩「鉴权时的读」与「记账时的写」之间那一小段
-   *（那一段的偏差最多多放行并发中的几个请求，可接受且无法完全避免）。
+   * rejected 只记拒绝数；正常用量走「预留（不限额口径）+ 立即结算」，
+   * 保证与新路径同一套 SQL 计数，不再整表读-改-写。
    */
   async recordApiKeyUse(input: {
     id: string
@@ -1397,47 +1728,39 @@ export class AccountPoolDO extends DurableObject<Env> {
     output: number
     rejected?: boolean
   }): Promise<void> {
+    if (input.rejected === true) {
+      await this.recordApiKeyRejected({ id: input.id, ip: input.ip, model: input.model })
+      return
+    }
     const records = await this.listApiKeys()
     const rec = records.find((r) => r.id === input.id)
     if (rec === undefined) return
-
-    const usages = await this.loadApiKeyUsages()
+    await this.ensureApiKeyUsageSeeded(input.id)
     const now = Date.now()
-    let usage = usages[input.id] ?? emptyApiKeyUsage()
-    // ⚠️ 窗口过期时**先在本地重置再累加**，且必须把新起点写回去 ——
-    // 只清零不写起点会让下一次判定又认为「窗口没过期」而永久失效。
-    if (isWindowExpired(usage, rec.limits, now)) usage = resetUsageWindow(usage, now)
-    if (usage.windowStart === 0) usage = { ...usage, windowStart: now }
-
-    if (input.rejected === true) {
-      usage.rejected += 1
-    } else {
-      usage.requests += 1
-      usage.inputTokens += input.input
-      usage.outputTokens += input.output
-    }
-    usage.lastAt = now
-    usage.lastIp = input.ip
-    usage.lastModel = input.model
-    usages[input.id] = usage
-
-    await this.ctx.storage.put(API_KEY_USAGE_KEY, usages)
-    // 记录上的 `lastUsedAt` 也要更新（面板列表直接展示它，不必再读用量表）
-    const idx = records.findIndex((r) => r.id === input.id)
-    if (idx >= 0) {
-      records[idx] = { ...records[idx]!, lastUsedAt: now }
-      await this.saveApiKeys(records)
+    const reserved = reserveApiKeyQuota(this.ctx.storage.sql, {
+      id: input.id,
+      // 兼容路径的语义是「已经放行、如实记账」，不再二次判定上限
+      limits: { ...rec.limits, maxRequests: 0, maxTokens: 0 },
+      ip: input.ip,
+      model: input.model,
+      estimatedTokens: input.input + input.output,
+      reservationId: crypto.randomUUID(),
+      now,
+      ttlMs: 30 * 60 * 1000,
+    })
+    if (reserved.ok) {
+      settleApiKeyReservation(this.ctx.storage.sql, {
+        reservationId: reserved.reservationId,
+        input: input.input,
+        output: input.output,
+        ip: input.ip,
+        model: input.model,
+        now,
+      })
     }
   }
 
-  /**
-   * 只补录 token（**不动请求数**）。
-   *
-   * ⚠️ 与 `recordApiKeyUse` 分开是必要的：请求结束补 token 时若复用
-   * `recordApiKeyUse`，`requests` 会被**再加一次**（放行时已加过），
-   * 于是「请求数」直接翻倍 —— 面板上会看到「用了 100 次」而实际只有 50 次。
-   * 配额判定也会因此提前触发。
-   */
+  /** 只补录 token（不动请求数；无预留时的兜底路径）。 */
   async adjustApiKeyTokens(input: {
     id: string
     ip: string
@@ -1448,18 +1771,28 @@ export class AccountPoolDO extends DurableObject<Env> {
     const records = await this.listApiKeys()
     const rec = records.find((r) => r.id === input.id)
     if (rec === undefined) return
-    const usages = await this.loadApiKeyUsages()
-    let usage = usages[input.id] ?? emptyApiKeyUsage()
-    const now = Date.now()
-    if (isWindowExpired(usage, rec.limits, now)) usage = resetUsageWindow(usage, now)
-    if (usage.windowStart === 0) usage = { ...usage, windowStart: now }
-    usage.inputTokens += input.input
-    usage.outputTokens += input.output
-    usage.lastAt = now
-    if (input.ip !== '') usage.lastIp = input.ip
-    if (input.model !== '') usage.lastModel = input.model
-    usages[input.id] = usage
-    await this.ctx.storage.put(API_KEY_USAGE_KEY, usages)
+    await this.ensureApiKeyUsageSeeded(input.id)
+    adjustApiKeyTokensRow(this.ctx.storage.sql, {
+      id: input.id, limits: rec.limits, ip: input.ip, model: input.model,
+      input: input.input, output: input.output, now: Date.now(),
+    })
+  }
+
+  // ─────────────────────── 鉴权失败限速（PR3） ───────────────────────
+
+  /** 查某 IP 是否已被鉴权失败限速。 */
+  async checkAuthFailureRate(ip: string, windowMs: number, limit: number): Promise<AuthFailureVerdict> {
+    return checkAuthFailureRate(this.ctx.storage.sql, ip, Date.now(), windowMs, limit)
+  }
+
+  /** 记录一次鉴权失败（滑动窗口）并返回判定。 */
+  async recordAuthFailure(ip: string, windowMs: number, limit: number): Promise<AuthFailureVerdict> {
+    return recordAuthFailure(this.ctx.storage.sql, ip, Date.now(), windowMs, limit)
+  }
+
+  /** 鉴权成功后清掉该 IP 的失败计数。 */
+  async clearAuthFailures(ip: string): Promise<void> {
+    clearAuthFailures(this.ctx.storage.sql, ip)
   }
 
   /**
@@ -1485,13 +1818,14 @@ export class AccountPoolDO extends DurableObject<Env> {
    * ⚠️ 返回值语义是「密钥存在与否」，**不是**「用量条目存在与否」：
    * 一把从未用过的密钥没有用量条目，但重置它**完全合理**（用户就想把它
    * 归零），返回 404 会让面板报「找不到 API Key」—— 而它明明就在列表里。
+   * 未结算预留一并清掉，否则重置后旧预留结算会把 token 加回来。
    */
   async resetApiKeyUsage(id: string): Promise<boolean> {
     const records = await this.listApiKeys()
     if (!records.some((r) => r.id === id)) return false
-    const usages = await this.loadApiKeyUsages()
-    usages[id] = emptyApiKeyUsage()
-    await this.ctx.storage.put(API_KEY_USAGE_KEY, usages)
+    deleteApiKeyUsageRows(this.ctx.storage.sql, id)
+    const usages = await this.loadLegacyApiKeyUsages()
+    if (usages[id] !== undefined) { delete usages[id]; await this.ctx.storage.put(API_KEY_USAGE_KEY, usages) }
     return true
   }
 }

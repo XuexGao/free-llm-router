@@ -43,6 +43,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { credentialFetch } from './outbound.js'
 
 // ── 端点与常量（逐个对应源实现，勿凭空改） ──
 
@@ -178,7 +179,7 @@ export async function resolveClientVersion(signal: AbortSignal): Promise<string>
     return cachedClientVersion
   }
   try {
-    const res = await fetch(LOBSTERAI_CLIENT_VERSION_API, {
+    const res = await credentialFetch(LOBSTERAI_CLIENT_VERSION_API, {
       method: 'GET',
       headers: { Accept: 'application/json', 'User-Agent': LOBSTERAI_USER_AGENT },
       signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
@@ -506,7 +507,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
   let payload: unknown
   try {
-    const res = await fetch(url, {
+    const res = await credentialFetch(url, {
       method: 'GET',
       headers: {
         ...lobsteraiAuthHeaders(credential),
@@ -699,7 +700,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   let res: Response
   try {
-    res = await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_CHAT_PATH}`, {
+    res = await credentialFetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_CHAT_PATH}`, {
       method: 'POST',
       headers: lobsteraiChatHeaders(credential, clientVersion),
       body: JSON.stringify(body),
@@ -769,7 +770,7 @@ async function requestJson(
 ): Promise<PostResult> {
   let res: Response
   try {
-    res = await fetch(url, {
+    res = await credentialFetch(url, {
       method: init.method,
       headers: lobsteraiAuthHeaders(credential),
       ...(init.body === undefined ? {} : { body: init.body }),
@@ -860,7 +861,7 @@ async function refresh(credential: ProviderCredential, signal: AbortSignal): Pro
 
   let res: Response
   try {
-    res = await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_REFRESH_PATH}`, {
+    res = await credentialFetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_REFRESH_PATH}`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -1392,7 +1393,7 @@ export async function exchangeLobsteraiAuthCode(
 
   let response: Response
   try {
-    response = await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_EXCHANGE_PATH}`, {
+    response = await credentialFetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_EXCHANGE_PATH}`, {
       method: 'POST',
       headers: lobsteraiAnonymousHeaders(),
       body: JSON.stringify(body),

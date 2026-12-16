@@ -1,0 +1,13 @@
+# 依赖与 actions 更新（PR8）：actions 已 pin SHA，靠 dependabot 提 PR 更新
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

@@ -31,6 +31,8 @@ export interface ToolEnv {
   model: string
   /** 允许发起出站请求（`http_get` 用；测试里设 false）。 */
   allowNetwork: boolean
+  /** 本服务自身域名（http_get 禁止回打自身；由请求 Host 推导，不硬编码）。 */
+  selfHost?: string
 }
 
 /** 工具执行结果。 */
@@ -296,7 +298,10 @@ function isBlockedIpv6(host: string): { blocked: boolean; reason?: string } {
 }
 
 /** 校验一个 URL 是否允许被 `http_get` 访问。 */
-export function isAllowedFetchUrl(raw: string): { allowed: boolean; reason?: string } {
+export function isAllowedFetchUrl(
+  raw: string,
+  selfHost?: string,
+): { allowed: boolean; reason?: string } {
   let url: URL
   try {
     url = new URL(raw)
@@ -306,6 +311,20 @@ export function isAllowedFetchUrl(raw: string): { allowed: boolean; reason?: str
   // ⚠️ 只允许 http/https：`file:` / `data:` / `ftp:` 都不该由模型触发
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     return { allowed: false, reason: `只允许 http/https，收到 ${url.protocol}` }
+  }
+  // URL 里嵌凭据（userinfo）一律拒：它会进模型上下文/日志，且是 SSRF 混淆载体
+  if (url.username !== '' || url.password !== '') {
+    return { allowed: false, reason: '禁止在 URL 中携带用户名/密码（userinfo）' }
+  }
+  // 只允许标准端口：非标准端口是内网服务扫描的典型形态。
+  // URL 会把默认端口归一掉，故显式写 :443/:80 也能通过。
+  if (url.port !== '' && url.port !== '80' && url.port !== '443') {
+    return { allowed: false, reason: `只允许 80/443 端口，收到 ${url.port}` }
+  }
+  // 禁止回打自身域名（借工具打自己的管理面/网关）；域名由请求 Host 推导
+  const normalize = (h: string): string => h.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase()
+  if (selfHost !== undefined && selfHost !== '' && normalize(url.hostname) === normalize(selfHost)) {
+    return { allowed: false, reason: '禁止访问本服务自身域名' }
   }
   const verdict = isBlockedHost(url.hostname)
   if (verdict.blocked) return { allowed: false, reason: verdict.reason ?? '主机被禁止' }
@@ -499,7 +518,7 @@ async function httpGet(url: string, maxBytes: number, env: ToolEnv): Promise<Too
   }
   let current = url
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const verdict = isAllowedFetchUrl(current)
+    const verdict = isAllowedFetchUrl(current, env.selfHost)
     if (!verdict.allowed) {
       return { ok: false, content: `拒绝访问 ${current}：${verdict.reason ?? '被安全策略拦截'}` }
     }
@@ -534,19 +553,23 @@ async function httpGet(url: string, maxBytes: number, env: ToolEnv): Promise<Too
       } catch {
         return { ok: false, content: `重定向地址非法：${location.slice(0, 120)}` }
       }
+      // 取消重定向响应体，避免连接泄漏（下一跳已校验，见循环头）
+      try { await response.body?.cancel() } catch { /* 已关闭 */ }
       current = next
       continue
     }
 
-    // 读正文（有字节上限）
-    const bodyText = await readCapped(response, maxBytes)
+    // 读正文（有字节上限，逐块截断）
+    const capped = await readCapped(response, maxBytes)
     const contentType = response.headers.get('content-type') ?? '(未知)'
     const payload = clip(stringify({
       url: current,
       status: response.status,
       contentType,
-      bodyLength: bodyText.length,
-      body: bodyText,
+      bodyLength: capped.text.length,
+      bodyBytes: capped.bytes,
+      ...(capped.truncated ? { truncated: true } : {}),
+      body: capped.text,
     }))
     return {
       ok: response.ok,
@@ -557,21 +580,37 @@ async function httpGet(url: string, maxBytes: number, env: ToolEnv): Promise<Too
   return { ok: false, content: `重定向超过 ${MAX_REDIRECTS} 次，已放弃` }
 }
 
-/** 读响应体，最多 `limit` 字节。 */
-async function readCapped(response: Response, limit: number): Promise<string> {
-  if (response.body === null) return ''
+/**
+ * 读响应体，最多 `limit` 字节。
+ *
+ * ⚠️ 必须**追加前截断**：旧实现先整块 decode 追加、再判上限，
+ * 一个超大 chunk（上游可发数 MB 单帧）会先吃满内存才被发现。
+ */
+async function readCapped(
+  response: Response,
+  limit: number,
+): Promise<{ text: string; bytes: number; truncated: boolean }> {
+  if (response.body === null) return { text: '', bytes: 0, truncated: false }
   const reader = response.body.getReader()
   const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false })
   let out = ''
   let received = 0
+  let truncated = false
   try {
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
-      if (value === undefined) continue
-      received += value.length
-      out += decoder.decode(value, { stream: true })
-      if (received >= limit) break
+      if (value === undefined || value.length === 0) continue
+      const remaining = limit - received
+      if (remaining <= 0) { truncated = true; break }
+      const slice = value.length > remaining ? value.subarray(0, remaining) : value
+      if (slice.length < value.length) truncated = true
+      received += slice.length
+      out += decoder.decode(slice, { stream: true })
+      if (truncated || received >= limit) {
+        if (received >= limit) truncated = truncated || value.length > slice.length
+        break
+      }
     }
     out += decoder.decode()
   } catch {
@@ -580,7 +619,84 @@ async function readCapped(response: Response, limit: number): Promise<string> {
     // ⚠️ 只读了一部分时必须取消，否则连接泄漏
     try { await reader.cancel() } catch { /* 已关闭 */ }
   }
-  return out
+  return { text: out, bytes: received, truncated }
+}
+
+
+/**
+ * 正则灾难性回溯的**启发式**防护（PR3）。
+ *
+ * ⚠️ JS 正则在当前线程同步执行，**无法真中断**：一旦开始回溯，
+ * 任何超时机制都救不回来（Worker CPU 上限会整请求掐掉）。
+ * 故只能事前拦截明显病态的形状 + 限制文本长度，把爆炸半径压小；
+ * 这不是完备证明，残余风险如实保留（见 PR3 汇报）。
+ *
+ * 拦截形态：
+ * - 量词套量词：`(a+)+`、`(a*)*`、`(.*)+`、`([a-z]+)*` 等；
+ * - 量词组内含重叠分支：`(a|aa)+`、`(a|a)+`（分支互为前缀）；
+ * - 反向引用 `\1`（与量词组合是经典爆炸源，工具场景极少需要）。
+ */
+export function regexCatastropheRisk(pattern: string): string | undefined {
+  if (/\\[1-9]/.test(pattern)) return '禁止反向引用（\\1 等），它与量词组合会灾难性回溯'
+  // 逐个扫描括号组（处理转义与字符类），看组后是否跟量词
+  let i = 0
+  while (i < pattern.length) {
+    const ch = pattern[i] as string
+    if (ch === '\\') { i += 2; continue }
+    if (ch === '[') {
+      i += 1
+      while (i < pattern.length && pattern[i] !== ']') {
+        if (pattern[i] === '\\') i += 1
+        i += 1
+      }
+      i += 1
+      continue
+    }
+    if (ch !== '(') { i += 1; continue }
+    // 找匹配的右括号（嵌套计数，跳过转义/字符类）
+    let depth = 1
+    let j = i + 1
+    while (j < pattern.length && depth > 0) {
+      const c = pattern[j] as string
+      if (c === '\\') { j += 2; continue }
+      if (c === '[') {
+        j += 1
+        while (j < pattern.length && pattern[j] !== ']') {
+          if (pattern[j] === '\\') j += 1
+          j += 1
+        }
+      } else if (c === '(') depth += 1
+      else if (c === ')') depth -= 1
+      j += 1
+    }
+    if (depth !== 0) return undefined // 括号不匹配，交给 RegExp 构造报错
+    const inner = pattern.slice(i + 1, j - 1).replace(/^\?(?::|=|!|<=|<!|<[^>]+>)/, '')
+    const after = pattern.slice(j)
+    const quantified = /^[+*]/.test(after) || /^\{\d+,?\d*\}/.test(after)
+    if (quantified) {
+      // 组内（去掉转义与字符类后）还有量词 ⇒ 量词套量词
+      const stripped = inner.replace(/\\./g, '').replace(/\[[^\]]*\]/g, '')
+      if (/[+*]/.test(stripped) || /\{\d+,?\d*\}/.test(stripped)) {
+        return '禁止量词套量词的正则（如 (a+)+），它会灾难性回溯'
+      }
+      // 组内分支互为前缀 ⇒ 同一输入多条解析路径，指数回溯
+      if (stripped.includes('|')) {
+        const branches = stripped.split('|')
+        for (let a = 0; a < branches.length; a += 1) {
+          for (let b = 0; b < branches.length; b += 1) {
+            if (a === b) continue
+            const x = branches[a] ?? ''
+            const y = branches[b] ?? ''
+            if (x === '' || y.startsWith(x)) {
+              return '禁止量词组内含重叠分支的正则（如 (a|aa)+），它会灾难性回溯'
+            }
+          }
+        }
+      }
+    }
+    i = j
+  }
+  return undefined
 }
 
 /* ─────────────────────────── 工具表 ─────────────────────────── */
@@ -743,14 +859,37 @@ const TOOLS: readonly ServerTool[] = [
           const pattern = requireString(args, 'pattern', 200)
           const flags = typeof args.flags === 'string' && args.flags !== '' ? args.flags : 'g'
           // ⚠️ 只允许安全标志：`y`/`d` 会让 lastIndex 语义变复杂，`u` 与 `v` 互斥
-          if (!/^[gims]*$/.test(flags)) throw new Error('flags 只允许 g/i/m/s')
+          if (!/^[gims]*$/.test(flags) || new Set(flags).size !== flags.length) {
+            throw new Error('flags 只允许 g/i/m/s 且不得重复')
+          }
+          // 文本上限单独收紧：正则成本随文本长度超线性增长，
+          // 10 万字符的普通变换没问题，喂给用户正则就是回溯燃料。
+          if (text.length > 20_000) {
+            throw new Error(`regex_extract 的文本过长（上限 20000 字符，收到 ${text.length}）`)
+          }
+          const risk = regexCatastropheRisk(pattern)
+          if (risk !== undefined) throw new Error(risk)
           let regex: RegExp
           try { regex = new RegExp(pattern, flags) } catch (error) {
             throw new Error(`正则非法：${error instanceof Error ? error.message : String(error)}`)
           }
           if (flags.includes('g')) {
-            const matches = Array.from(text.matchAll(regex)).slice(0, 200).map((m) => m[0])
-            return { ok: true, content: clip(stringify({ count: matches.length, matches })) }
+            // 增量取匹配并设上限：旧实现 matchAll 全枚举再 slice，
+            // 百万级匹配先把内存/CPU 吃满才截断。
+            const matches: string[] = []
+            let truncated = false
+            for (;;) {
+              const m = regex.exec(text)
+              if (m === null) break
+              if (matches.length >= 200) { truncated = true; break }
+              matches.push(m[0])
+              // 零宽匹配必须手动推进 lastIndex，否则死循环
+              if (m[0] === '') regex.lastIndex += 1
+            }
+            return {
+              ok: true,
+              content: clip(stringify({ count: matches.length, matches, ...(truncated ? { truncated: true } : {}) })),
+            }
           }
           const single = regex.exec(text)
           return { ok: true, content: clip(stringify({ matched: single !== null, match: single?.[0] ?? null, groups: single?.slice(1) ?? [] })) }
@@ -957,4 +1096,33 @@ export async function runTool(
 /** 工具名清单（测试用）。 */
 export function toolNames(): string[] {
   return [...TOOL_TABLE.keys()]
+}
+
+/**
+ * 高成本工具的预算分级（PR3：限速权重 + 并发租约）。
+ *
+ * 普通工具只占总量桶 1 单位；python/http_get/正则额外占高成本桶
+ * 并受并发上限约束 —— 限速挡不住同一瞬间的并发洪泛，租约挡并发。
+ */
+export interface ToolBudget {
+  /** 高成本桶扣减单位。 */
+  cost: number
+  /** 并发租约桶名。 */
+  leaseBucket: string
+  /** 同一租户最大并发。 */
+  leaseLimit: number
+}
+
+export function toolBudget(name: string, rawArguments: string): ToolBudget | undefined {
+  if (name === 'run_python') return { cost: 3, leaseBucket: 'python', leaseLimit: 2 }
+  if (name === 'http_get') return { cost: 2, leaseBucket: 'http', leaseLimit: 3 }
+  if (name === 'text_transform') {
+    try {
+      const args = JSON.parse(rawArguments) as Record<string, unknown>
+      if (args.operation === 'regex_extract') return { cost: 2, leaseBucket: 'regex', leaseLimit: 2 }
+    } catch {
+      // 参数非法时 runTool 会报错，这里不按高成本计
+    }
+  }
+  return undefined
 }

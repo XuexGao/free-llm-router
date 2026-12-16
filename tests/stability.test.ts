@@ -120,11 +120,11 @@ function sliceFunction(source: string, marker: string): string {
 
   // catch 分支里必须把 `usage` 传下去（而不是硬编码 undefined）
   assert.ok(
-    /hooks\.onFinish\?\.\(usage\)/.test(block),
-    '🔴 catch 分支必须传 usage（否则成功的生成被记成 0 token ⇒ 子密钥配额失效）',
+    /usage === undefined \? \{\} : \{ usage \}/.test(block),
+    '🔴 PR4：终态必须携带已解析 usage（否则配额结算丢 token）',
   )
   assert.ok(
-    !/hooks\.onFinish\?\.\(undefined\)/.test(block),
+    !/onFinish\?\.\(undefined\)/.test(block),
     '🔴 不得在 catch 里硬编码 onFinish(undefined)',
   )
 })
@@ -401,10 +401,10 @@ test('🔴 加载更早消息必须钉住会话 id（否则 A 的历史拼进 B�
 
 test('🔴 切走之后不得再往当前界面 push 回答', () => {
   const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
-  assert.ok(/const stillHere = state\.currentId === conversationId/.test(src),
+  assert.ok(/const stillHere = state\.currentId === resolveConversationId\(conversationId\)/.test(src),
     '🔴 收尾必须判断「还在不在原会话」')
-  const pushIdx = src.indexOf('state.messages.push(assistantMessage)')
-  assert.ok(pushIdx > 0, '必须能找到 push')
+  const pushIdx = src.indexOf('appendMessageIfCurrent(conversationId, assistantMessage)')
+  assert.ok(pushIdx > 0, '必须通过会话核对入口写入回答')
   const before = src.slice(Math.max(0, pushIdx - 400), pushIdx)
   assert.ok(/if \(stillHere\)/.test(before), '🔴 push 必须被 stillHere 包住')
 })
@@ -413,7 +413,7 @@ test('🔴 助手消息的模型必须用本轮快照（不能用 state.model）
   const src = stripComments(readFileSync('src/panel/assets/chat-app.js.txt', 'utf8'))
   const block = sliceFunction(src, 'async function streamAssistant')
   assert.ok(block !== '', '必须能找到 streamAssistant')
-  assert.ok(/const runModel = state\.model/.test(block), '🔴 必须在开头快照模型')
+  assert.ok(/const runModel = options\.model \?\? state\.model/.test(block), '🔴 必须在开头使用发送时模型快照')
   // 收尾构造 assistantMessage 时必须用 runModel
   const aiIdx = block.indexOf('const assistantMessage = {')
   const modelIdx = block.indexOf('model: runModel', aiIdx)
@@ -427,7 +427,7 @@ test('⚠️ 刷新后必须能恢复上次会话（有存储键 + 恢复调用�
   assert.ok(/function forgetCurrentConversation/.test(src), '必须有清除函数')
   // enterApp 里必须真的尝试恢复
   const block = sliceFunction(src, 'async function enterApp')
-  assert.ok(/CURRENT_STORAGE/.test(block) && /openConversation\(rememberedConv\)/.test(block),
+  assert.ok(/localStorage\.getItem\(CURRENT_STORAGE\)/.test(block) && /openConversation\(rememberedConv/.test(block),
     '⚠️ enterApp 必须读存储并打开上次会话')
 })
 
@@ -452,7 +452,7 @@ test('🔴 流式渲染必须做帧合并（否则每个 delta 全量重建 = O(
   assert.ok(/requestAnimationFrame/.test(block), '🔴 必须用 rAF 合并帧')
   assert.ok(/cancelAnimationFrame/.test(block), '🔴 收尾要取消排队的帧')
   // 收尾必须同步画（否则最后一帧排在节点移除之后，文字永远不显示）
-  assert.ok(/if \(done === true\)[\s\S]{0,200}return/.test(block), '🔴 done 时必须走同步路径')
+  assert.ok(/if \(done === true\)[\s\S]{0,500}paintStreamingNow\(target, text, true\)/.test(block), '🔴 done 时必须走同步路径')
   // 真正的绘制必须拆到独立函数里（合并逻辑不能自己 clear）
   assert.ok(/function paintStreamingNow/.test(src), '绘制逻辑应拆成 paintStreamingNow')
   const nowBlock = sliceFunction(src, 'function paintStreamingNow')

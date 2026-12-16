@@ -95,8 +95,8 @@ test('system 必须被提到 messages 最前面（Chat 的语义要求）', () =
     'm',
   )
   const msgs = chat.messages as Array<{ role: string }>
-  assert.equal(msgs[0].role, 'system')
-  assert.equal(msgs[1].role, 'user')
+  assert.equal(msgs[0]?.role, 'system')
+  assert.equal(msgs[1]?.role, 'user')
 })
 
 // ─────────────────────── tool_result 顺序 ───────────────────────
@@ -119,9 +119,9 @@ test('🔴 tool_result 必须拆成独立的 tool 消息，且**先于**同轮 u
   ]) as Array<{ role: string; tool_call_id?: string }>
 
   assert.equal(msgs.length, 2)
-  assert.equal(msgs[0].role, 'tool', '⚠️ tool 必须在前')
-  assert.equal(msgs[0].tool_call_id, 'call_1')
-  assert.equal(msgs[1].role, 'user', '⚠️ 同轮文本必须在其后')
+  assert.equal(msgs[0]?.role, 'tool', '⚠️ tool 必须在前')
+  assert.equal(msgs[0]?.tool_call_id, 'call_1')
+  assert.equal(msgs[1]?.role, 'user', '⚠️ 同轮文本必须在其后')
 })
 
 test('纯 tool_result 轮次不产生空的 user 消息', () => {
@@ -129,7 +129,7 @@ test('纯 tool_result 轮次不产生空的 user 消息', () => {
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'x' }] },
   ]) as Array<{ role: string }>
   assert.equal(msgs.length, 1)
-  assert.equal(msgs[0].role, 'tool')
+  assert.equal(msgs[0]?.role, 'tool')
 })
 
 test('assistant 的 tool_use 必须提升成 tool_calls（arguments 是 JSON 字符串）', () => {
@@ -143,15 +143,15 @@ test('assistant 的 tool_use 必须提升成 tool_calls（arguments 是 JSON 字
     },
   ]) as Array<Record<string, unknown>>
 
-  const tc = msgs[0].tool_calls as Array<Record<string, unknown>>
+  const tc = msgs[0]?.tool_calls as Array<Record<string, unknown>>
   assert.equal(tc.length, 1)
-  const fn = tc[0].function as Record<string, unknown>
+  const fn = tc[0]?.function as Record<string, unknown>
   assert.equal(fn.name, 'get_weather')
   // ⚠️ Chat 要**字符串**；Anthropic 给的是对象
   assert.equal(typeof fn.arguments, 'string')
   assert.deepEqual(JSON.parse(String(fn.arguments)), { city: '北京' })
   // ⚠️ id 必须沿用（它是下一轮 tool_result.tool_use_id 的对应键）
-  assert.equal(tc[0].id, 'call_9')
+  assert.equal(tc[0]?.id, 'call_9')
 })
 
 // ─────────────────────── 工具与图片 ───────────────────────
@@ -165,7 +165,7 @@ test('tools：input_schema 映射到 parameters', () => {
     },
   ]) as Array<Record<string, unknown>>
   assert.equal(tools.length, 1)
-  const fn = tools[0].function as Record<string, unknown>
+  const fn = tools[0]?.function as Record<string, unknown>
   assert.equal(fn.name, 'get_weather')
   assert.deepEqual(fn.parameters, { type: 'object', properties: { city: { type: 'string' } } })
 })

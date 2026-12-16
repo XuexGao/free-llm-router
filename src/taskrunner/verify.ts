@@ -201,3 +201,21 @@ export async function verifyAndClaim(
   const claim = await claimTask(ctx, env, taskCode)
   return { verify, claim, detail: `${verify.detail}；${claim.detail}` }
 }
+
+
+/**
+ * 领奖闭环是否成功（PR6 修正判据）。
+ *
+ * 成功只有三种：此前已领取、领奖接口确认领取、领奖接口幂等命中已领取。
+ * 「进度达标但领奖失败」与「进度未达标」都不是成功 —— 旧判据
+ * `claim === undefined || claimed || verify.done` 会把这两种都报成成功。
+ */
+export function isClaimOutcomeOk(outcome: {
+  verify: VerifyOutcome
+  claim: ClaimOutcome | undefined
+}): boolean {
+  if (outcome.verify.task?.claimed === true) return true
+  if (outcome.claim === undefined) return false
+  if (outcome.claim.claimed) return true
+  return outcome.claim.detail.includes('此前已领取过')
+}

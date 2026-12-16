@@ -51,9 +51,25 @@
  * 3. **`tool_use.input` 必须是对象**（字典），而 Chat 的
  *    `tool_calls[].function.arguments` 是 **JSON 字符串** ⇒ 两个方向都要转，
  *    且 parse 失败时**不能抛**（那会让整轮对话失败）。
+ *
+ * ## 字段保真口径（PR5）：能映射就映射，不能映射就明确报错，不静默丢
+ *
+ * - `thinking` → Chat `reasoning_effort`（见 {@link thinkingToReasoningEffort}）；
+ *   历史 `thinking` 块文本 → assistant `reasoning_content`。
+ * - ⚠️ **`cache_control` 是唯一「有据降级」**：Chat 协议没有等价的缓存断点
+ *   提示，Claude Code 又几乎每个请求都带它 —— 回 400 会让主路径全灭。
+ *   故**剥离该字段、完整保留内容**，但必须说清：**缓存提示不生效**，
+ *   本网关不假装上游会按断点缓存（上游自有缓存仍可能命中，与此无关）。
+ *   形状非法的 `cache_control` 仍回 400（那是请求写错，不是能力缺失）。
+ * - `redacted_thinking` 无可读文本（加密数据）：降级为
+ *   `reasoning_content` 里的占位标记而非 400 —— 它会出现在 Claude Code
+ *   回放的历史里，400 会把整个会话砖掉；占位则不静默、也不伪造思考内容。
+ * - 其余无等价物的语义（服务端工具、`search_result`、base64/url 文档、
+ *   未知块/未知 `tool_choice` 等）一律 **400 明确拒绝**，不跳过、不假装。
  */
 
-import { aggregateSse, findUpstreamError, isContentless, sseHeaders, type AggregatedCompletion } from './stream.js'
+import { SseParser, aggregateSse, detectErrorFrame, findUpstreamError, isContentless, sseHeaders, type AggregatedCompletion, type SseEvent } from './stream.js'
+import { classify, decideError, readTextCapped, redactErrorText } from '../upstream/client.js'
 import { handleChatCompletions, readWithIdleTimeout } from './server.js'
 import { jsonError, readJsonCapped } from './http.js'
 import { resolveMaxRequestBytes, type Env } from '../env.js'
@@ -77,6 +93,10 @@ export interface MessagesRequest {
   tools?: unknown
   tool_choice?: unknown
   thinking?: unknown
+  /** `adaptive` 思考的档位载体（`{effort:'low'|'medium'|'high'|'max'}`）。 */
+  output_config?: unknown
+  /** 顶层缓存断点提示：Chat 无等价物，校验形状后剥离（见文件头）。 */
+  cache_control?: unknown
   metadata?: unknown
 }
 
@@ -104,6 +124,101 @@ function positiveInt(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : undefined
 }
 
+/**
+ * 校验某块/工具上的 `cache_control` 形状（校验后由调用方剥离）。
+ *
+ * ⚠️ **降级口径**（见文件头）：Chat 无缓存断点等价物，合法的
+ * `{type:'ephemeral', ttl?:'5m'|'1h'}` 只剥离字段、保留内容，
+ * 缓存提示不生效；形状非法（非对象、未知 type/ttl）说明请求本身写错，
+ * 回 400 而不是连内容一起含糊处理。
+ */
+export function validateCacheControl(owner: Record<string, unknown>, where: string): void {
+  if (!('cache_control' in owner) || owner.cache_control === undefined) return
+  const cc = owner.cache_control
+  if (!isObject(cc) || cc.type !== 'ephemeral') {
+    throw new MessagesError(
+      `${where}.cache_control 不合法：只支持 {type:'ephemeral', ttl?:'5m'|'1h'}`
+      + '（且本网关会剥离它、缓存提示不生效，内容完整保留）',
+    )
+  }
+  if (cc.ttl !== undefined && cc.ttl !== '5m' && cc.ttl !== '1h') {
+    throw new MessagesError(`${where}.cache_control.ttl 不合法：只支持 '5m' 或 '1h'`)
+  }
+}
+
+/**
+ * Anthropic `thinking` → Chat `reasoning_effort`。
+ *
+ * ## 分档（启发式，必须注释清楚）
+ *
+ * Anthropic 的 `budget_tokens` 是思考 token **上限**，Chat 的
+ * `reasoning_effort` 只是定性档位，两者没有精确换算。分档取
+ * 常见预算的量级：`<4096 → low`、`4096–16383 → medium`、
+ * `>=16384 → high`（Claude Code 常用 ~10k/32k 预算，分别落 medium/high）。
+ *
+ * - `disabled` → `'none'`：显式保留「关思考」意图（部分 provider 认
+ *   `none` 并翻成自家 disabled；不认的会忽略）。**不删除** —— 删除等于
+ *   让上游按默认开思考，与用户意图相反。
+ * - `adaptive` → 默认 `medium`；若同时给了 `output_config.effort`
+ *   则以它为准（`max`/`xhigh` 压到 Chat 的最高档 `high`）。
+ * - 未知 `type`、`budget_tokens` 缺失/非正整数、未知 `effort` ⇒ 400。
+ *
+ * ⚠️ **`budget_tokens >= max_tokens` 不回 400**：Anthropic 官方要求
+ * `max_tokens > budget_tokens`，但此前本网关忽略 `thinking` 时这类请求
+ * 是能跑的；现在为它新增 400 属于无谓打断。映射档位后由 Chat 的
+ * `max_tokens` 统一封顶总输出，语义近似但不假装精确（也不擅自抬高
+ * `max_tokens` —— 那会改变计费与长度预期）。
+ * 同理不强制官方的 budget 下限 1024，小预算映射 `low` 即可。
+ */
+export function thinkingToReasoningEffort(
+  thinking: unknown,
+  outputConfig?: unknown,
+): string | undefined {
+  // `output_config.effort` 可独立出现（adaptive 的档位载体）；先校验它。
+  let configEffort: string | undefined
+  if (outputConfig !== undefined && outputConfig !== null) {
+    if (!isObject(outputConfig)) {
+      throw new MessagesError('output_config 必须是对象')
+    }
+    if (outputConfig.effort !== undefined) {
+      const effort = outputConfig.effort
+      if (effort === 'low' || effort === 'medium' || effort === 'high') {
+        configEffort = effort
+      } else if (effort === 'max' || effort === 'xhigh') {
+        configEffort = 'high'
+      } else {
+        throw new MessagesError(
+          `output_config.effort 不支持：${JSON.stringify(effort)}`
+          + "（只支持 'low'|'medium'|'high'|'max'）",
+        )
+      }
+    }
+  }
+
+  if (thinking === undefined || thinking === null) return configEffort
+  if (!isObject(thinking)) {
+    throw new MessagesError("thinking 必须是对象，例如 {type:'enabled',budget_tokens:8192}")
+  }
+  const type = thinking.type
+  if (type === 'disabled') return 'none'
+  if (type === 'adaptive') return configEffort ?? 'medium'
+  if (type === 'enabled') {
+    const budget = thinking.budget_tokens
+    if (typeof budget !== 'number' || !Number.isInteger(budget) || budget <= 0) {
+      throw new MessagesError(
+        "thinking.budget_tokens 不合法：{type:'enabled'} 必须带正整数 budget_tokens",
+      )
+    }
+    if (budget < 4096) return 'low'
+    if (budget < 16384) return 'medium'
+    return 'high'
+  }
+  throw new MessagesError(
+    `thinking.type 不支持：${JSON.stringify(type)}`
+    + "（只支持 'enabled'|'disabled'|'adaptive'）",
+  )
+}
+
 // ─────────────────────────── 入站：Messages → Chat ───────────────────────────
 
 /**
@@ -114,13 +229,27 @@ function positiveInt(v: unknown): number | undefined {
  * —— 那是一条**看起来正常但内容全错**的 system 提示，比报错更难发现。
  */
 export function systemTextOf(system: unknown): string {
+  if (system === undefined || system === null) return ''
   if (typeof system === 'string') return system
-  if (!Array.isArray(system)) return ''
+  if (!Array.isArray(system)) {
+    throw new MessagesError('system 必须是字符串或 text 块数组')
+  }
   let out = ''
   for (const raw of system) {
-    if (!isObject(raw)) continue
-    // `type` 一般是 `text`；其余块类型（如未来的 cache_control 专用块）跳过
-    if (typeof raw.text === 'string') out += raw.text
+    if (!isObject(raw)) {
+      throw new MessagesError('system 块必须是对象，例如 {type:\'text\',text:\'…\'}')
+    }
+    // 合法 cache_control 只剥离、不丢文本（缓存提示不生效，见文件头）
+    validateCacheControl(raw, 'system[]')
+    if (raw.type !== 'text') {
+      throw new MessagesError(
+        `system 块类型不支持：${JSON.stringify(raw.type)}（system 只支持 text 块）`,
+      )
+    }
+    if (typeof raw.text !== 'string') {
+      throw new MessagesError('system text 块的 text 必须是字符串')
+    }
+    out += raw.text
   }
   return out
 }
@@ -137,26 +266,94 @@ export function systemTextOf(system: unknown): string {
  * ⚠️ 图片只接受 **base64 内联**（`source.type === 'base64'`）。
  * `source.type === 'url'` **绝不**由我们去下载 —— 那是 SSRF（能打环回与云元数据
  * 端点，见 AGENTS.md §7.1.3）。故这种块**跳过并计数**，由调用方如实告知用户。
+ *
+ * ## 其余块的口径（不静默丢）
+ *
+ * - `document`：纯文本来源（`source.type:'text'` 的 text/plain，或
+ *   `source.type:'content'` 的文本块）映射为文本；base64（PDF 等）/url/file
+ *   来源 Chat 无等价物 ⇒ **400**（url 绝不下载，同图片的 SSRF 红线）。
+ * - `thinking` / `redacted_thinking`：只允许出现在 assistant 历史里
+ *   （`allowThinking`），文本进返回值 `reasoningContent`（调用方放进
+ *   assistant 的 `reasoning_content`）；redacted 无可读文本，降级为
+ *   占位标记（取舍见文件头）。出现在 user/tool_result 里 ⇒ 400。
+ * - `search_result` 等未知语义块、放错位置的 `tool_use`/`tool_result`
+ *   ⇒ **400**，不再跳过假装没看见。
+ * - 合法 `cache_control` 只剥离、内容保留（缓存提示不生效，见文件头）。
  */
 export function contentToChat(
   content: unknown,
-): { content: unknown; skippedImages: number } {
-  if (typeof content === 'string') return { content, skippedImages: 0 }
-  if (!Array.isArray(content)) return { content: '', skippedImages: 0 }
+  options?: { allowThinking?: boolean },
+): { content: unknown; skippedImages: number; reasoningContent: string } {
+  if (typeof content === 'string') {
+    return { content, skippedImages: 0, reasoningContent: '' }
+  }
+  if (!Array.isArray(content)) {
+    throw new MessagesError('content 必须是字符串或内容块数组')
+  }
 
   let text = ''
   const parts: unknown[] = []
   let hasImage = false
   let skippedImages = 0
+  const reasoningParts: string[] = []
+
+  const pushText = (t: string): void => {
+    text += t
+    parts.push({ type: 'text', text: t })
+  }
 
   for (const raw of content) {
-    if (!isObject(raw)) continue
+    if (!isObject(raw)) {
+      throw new MessagesError('content 块必须是对象，例如 {type:\'text\',text:\'…\'}')
+    }
+    validateCacheControl(raw, 'content[]')
     const type = raw.type
 
     if (type === 'text') {
-      const t = typeof raw.text === 'string' ? raw.text : ''
-      text += t
-      parts.push({ type: 'text', text: t })
+      if (typeof raw.text !== 'string') {
+        throw new MessagesError('text 块的 text 必须是字符串')
+      }
+      // `citations` 等元数据无 Chat 等价物：文本完整保留，引用标注降级忽略
+      pushText(raw.text)
+      continue
+    }
+
+    if (type === 'thinking' || type === 'redacted_thinking') {
+      if (options?.allowThinking !== true) {
+        throw new MessagesError(`${type} 块只允许出现在 assistant 历史消息里`)
+      }
+      if (type === 'thinking') {
+        if (raw.thinking !== undefined && typeof raw.thinking !== 'string') {
+          throw new MessagesError('thinking 块的 thinking 必须是字符串')
+        }
+        // `signature` 是 Anthropic 的防篡改签名，Chat 无处回放，剥离；
+        // 思考文本本身完整保留进 reasoning_content。空文本（display 省略）
+        // 没有可保留的内容，跳过不报错，避免打断历史回放。
+        if (typeof raw.thinking === 'string' && raw.thinking !== '') {
+          reasoningParts.push(raw.thinking)
+        }
+      } else {
+        if (typeof raw.data !== 'string' || raw.data === '') {
+          throw new MessagesError('redacted_thinking 块必须带非空 data 字符串')
+        }
+        // 加密数据不可读、Chat 也无等价物：占位标记明示「此处有被隐去的
+        // 思考」，不伪造内容、不静默丢、也不 400 砖掉 Claude Code 会话。
+        reasoningParts.push('[redacted_thinking omitted]')
+      }
+      continue
+    }
+
+    if (type === 'document') {
+      const doc = documentToChatParts(raw)
+      for (const part of doc.parts) {
+        if (isObject(part) && part.type === 'image_url') {
+          hasImage = true
+          parts.push(part)
+        } else if (isObject(part) && typeof part.text === 'string') {
+          pushText(part.text)
+        }
+      }
+      skippedImages += doc.skippedImages
       continue
     }
 
@@ -177,52 +374,194 @@ export function contentToChat(
       continue
     }
 
-    // 其余块（`document` / `search_result` 等）跳过：上游不支持，
-    // 发过去只会 400 并让**整轮对话**失败。丢一块比丢整轮好。
+    if (type === 'tool_use' || type === 'tool_result') {
+      // 这两类由 messagesToChat 按 role 拆分处理；走到这里说明放错了位置
+      // （如 user 里的 tool_use），明确报错而不是跳过丢语义。
+      throw new MessagesError(`${type} 块位置不合法（tool_use 只在 assistant、tool_result 只在 user）`)
+    }
+
+    // `search_result` 等未知语义块：Chat 无等价物，400 明示不支持，
+    // 不再跳过 —— 跳过会让模型在缺一块上下文的情况下答非所问且无从排查。
+    throw new MessagesError(
+      `content 块类型不支持：${JSON.stringify(type)}`
+      + '（只支持 text/image/document，assistant 历史另支持 thinking/tool_use）',
+    )
   }
 
-  if (!hasImage) return { content: text, skippedImages }
+  const reasoningContent = reasoningParts.join('\n')
+  if (!hasImage) return { content: text, skippedImages, reasoningContent }
   // 有图时才用块数组；纯文本块 + 图片混排
-  return { content: parts, skippedImages }
+  return { content: parts, skippedImages, reasoningContent }
 }
 
-/** Anthropic `tools` → Chat `tools`（外层都带 `type:'function'`，但内层键名不同）。 */
+/**
+ * `document` 块 → Chat 内容块（文本或图片）。
+ *
+ * 只映射**纯文本**来源；base64（PDF 等二进制文档）Chat 没有等价输入，
+ * url 来源绝不下载（SSRF），file 来源本网关无文件存储 —— 三者都 400
+ * 并写明原因。`title`/`context` 是给模型看的文档元数据，拼成文本前缀
+ * 保留；`citations.enabled` 无等价物，降级忽略（正文完整保留）。
+ */
+function documentToChatParts(
+  block: Record<string, unknown>,
+): { parts: unknown[]; skippedImages: number } {
+  const source = isObject(block.source) ? block.source : undefined
+  if (source === undefined) {
+    throw new MessagesError('document 块必须带 source 对象')
+  }
+  const prefixParts: string[] = []
+  if (block.title !== undefined && block.title !== null) {
+    if (typeof block.title !== 'string') throw new MessagesError('document.title 必须是字符串')
+    if (block.title !== '') prefixParts.push(`[document: ${block.title}]`)
+  }
+  if (block.context !== undefined && block.context !== null) {
+    if (typeof block.context !== 'string') {
+      throw new MessagesError('document.context 必须是字符串')
+    }
+    if (block.context !== '') prefixParts.push(block.context)
+  }
+  const prefix = prefixParts.length > 0 ? `${prefixParts.join('\n')}\n` : ''
+
+  if (source.type === 'text') {
+    if (source.media_type !== undefined && source.media_type !== 'text/plain') {
+      throw new MessagesError(
+        `document 文本来源只支持 media_type 'text/plain'，收到 ${JSON.stringify(source.media_type)}`,
+      )
+    }
+    if (typeof source.data !== 'string') {
+      throw new MessagesError("document source.type='text' 时 data 必须是字符串")
+    }
+    return { parts: [{ type: 'text', text: prefix + source.data }], skippedImages: 0 }
+  }
+
+  if (source.type === 'content') {
+    // content 来源：字符串，或 text/image 块数组（Anthropic 的自定义文档形态）
+    if (typeof source.content === 'string') {
+      return { parts: [{ type: 'text', text: prefix + source.content }], skippedImages: 0 }
+    }
+    if (!Array.isArray(source.content)) {
+      throw new MessagesError("document source.type='content' 时 content 必须是字符串或块数组")
+    }
+    const inner = contentToChat(source.content)
+    const parts: unknown[] = []
+    if (prefix !== '') parts.push({ type: 'text', text: prefix })
+    if (typeof inner.content === 'string') {
+      if (inner.content !== '') parts.push({ type: 'text', text: inner.content })
+    } else if (Array.isArray(inner.content)) {
+      parts.push(...inner.content)
+    }
+    return { parts, skippedImages: inner.skippedImages }
+  }
+
+  if (source.type === 'base64') {
+    throw new MessagesError(
+      'document base64 来源（PDF 等二进制文档）不支持：Chat 上游无等价输入，'
+      + '请改用 text/plain 文本来源或先抽取文本',
+    )
+  }
+  if (source.type === 'url') {
+    throw new MessagesError('document url 来源不支持：本网关不下载外部 URL（SSRF 红线）')
+  }
+  if (source.type === 'file') {
+    throw new MessagesError('document file 来源不支持：本网关没有 Anthropic 文件存储')
+  }
+  throw new MessagesError(
+    `document source.type 不支持：${JSON.stringify(source.type)}`
+    + "（只支持 'text'|'content' 纯文本来源）",
+  )
+}
+
+/**
+ * Anthropic `tools` → Chat `tools`（外层都带 `type:'function'`，但内层键名不同）。
+ *
+ * ⚠️ 只认**自定义工具**（`type` 缺省或 `'custom'`，带 `name` + `input_schema`）。
+ * 服务端工具（`web_search_20250305` / `bash_20250124` / `computer_*` 等）
+ * 由 Anthropic 服务端执行，Chat 上游没有等价物 ⇒ **400 明示**，不再丢弃
+ * （丢弃会让模型以为没这个工具、客户端却在等服务端执行结果）。
+ * 合法 `cache_control` 只剥离（缓存提示不生效）；`strict` 保留到
+ * `function.strict`。
+ */
 export function toolsToChat(raw: unknown): unknown[] | undefined {
   if (raw === undefined || raw === null) return undefined
   if (!Array.isArray(raw)) throw new MessagesError('tools must be an array')
   const out: unknown[] = []
   for (const item of raw) {
-    if (!isObject(item)) continue
-    // Anthropic 的服务端工具（`web_search_20250305` 等）用 `type` 区分；
-    // 我们只认**自定义工具**（有 `name` + `input_schema`）
+    if (!isObject(item)) throw new MessagesError('tools[] 必须是对象')
+    validateCacheControl(item, 'tools[]')
+    if (item.type !== undefined && item.type !== 'custom') {
+      throw new MessagesError(
+        `服务端工具不支持：type=${JSON.stringify(item.type)}`
+        + `${nonEmptyString(item.name) !== undefined ? `（name=${String(item.name)}）` : ''}`
+        + '；本网关只支持自定义工具（type 缺省或 custom，带 name + input_schema）',
+      )
+    }
     const name = nonEmptyString(item.name)
-    if (name === undefined) continue
-    out.push({
-      type: 'function',
-      function: {
-        name,
-        description: typeof item.description === 'string' ? item.description : '',
-        parameters: isObject(item.input_schema)
-          ? item.input_schema
-          : { type: 'object', properties: {} },
-      },
-    })
+    if (name === undefined) {
+      throw new MessagesError('自定义工具必须带非空 name')
+    }
+    if (!isObject(item.input_schema)) {
+      throw new MessagesError(`工具 ${name} 缺少 input_schema 对象（Chat parameters 无从映射）`)
+    }
+    if (item.description !== undefined && typeof item.description !== 'string') {
+      throw new MessagesError(`工具 ${name} 的 description 必须是字符串`)
+    }
+    if (item.strict !== undefined && typeof item.strict !== 'boolean') {
+      throw new MessagesError(`工具 ${name} 的 strict 必须是布尔值`)
+    }
+    const fn: Record<string, unknown> = {
+      name,
+      description: typeof item.description === 'string' ? item.description : '',
+      parameters: item.input_schema,
+    }
+    if (item.strict !== undefined) fn.strict = item.strict
+    out.push({ type: 'function', function: fn })
   }
   return out.length > 0 ? out : undefined
 }
 
-/** Anthropic `tool_choice` → Chat `tool_choice`。 */
-export function toolChoiceToChat(raw: unknown): unknown {
-  if (!isObject(raw)) return undefined
+/**
+ * Anthropic `tool_choice` → Chat `tool_choice` + 并行开关。
+ *
+ * `disable_parallel_tool_use:true` → Chat `parallel_tool_calls:false`；
+ * 为 `false`/缺省时**不下发** `parallel_tool_calls`（不强行开启并行，
+ * 让上游按自身默认）。未知 `type`、`type:'tool'` 缺 `name` ⇒ 400，
+ * 不再静默当作没传。
+ */
+export function parseToolChoice(raw: unknown): {
+  toolChoice: unknown
+  parallelToolCalls: boolean | undefined
+} {
+  if (raw === undefined || raw === null) {
+    return { toolChoice: undefined, parallelToolCalls: undefined }
+  }
+  if (!isObject(raw)) throw new MessagesError('tool_choice 必须是对象')
+  let parallelToolCalls: boolean | undefined
+  if (raw.disable_parallel_tool_use !== undefined) {
+    if (typeof raw.disable_parallel_tool_use !== 'boolean') {
+      throw new MessagesError('tool_choice.disable_parallel_tool_use 必须是布尔值')
+    }
+    if (raw.disable_parallel_tool_use) parallelToolCalls = false
+  }
   const type = raw.type
-  if (type === 'auto') return 'auto'
-  if (type === 'any') return 'required'
-  if (type === 'none') return 'none'
+  if (type === 'auto') return { toolChoice: 'auto', parallelToolCalls }
+  if (type === 'any') return { toolChoice: 'required', parallelToolCalls }
+  if (type === 'none') return { toolChoice: 'none', parallelToolCalls }
   if (type === 'tool') {
     const name = nonEmptyString(raw.name)
-    if (name !== undefined) return { type: 'function', function: { name } }
+    if (name === undefined) {
+      throw new MessagesError("tool_choice.type='tool' 必须带非空 name")
+    }
+    return { toolChoice: { type: 'function', function: { name } }, parallelToolCalls }
   }
-  return undefined
+  throw new MessagesError(
+    `tool_choice.type 不支持：${JSON.stringify(type)}`
+    + "（只支持 'auto'|'any'|'none'|'tool'）",
+  )
+}
+
+/** Anthropic `tool_choice` → Chat `tool_choice`（并行开关见 {@link parseToolChoice}）。 */
+export function toolChoiceToChat(raw: unknown): unknown {
+  return parseToolChoice(raw).toolChoice
 }
 
 /**
@@ -237,41 +576,60 @@ export function toolChoiceToChat(raw: unknown): unknown {
  * 3. 一条 user 消息里**既有 `tool_result` 又有文本**时，拆开后**顺序很重要**：
  *    先 `tool`（回应上一轮的调用），再 `user`（本轮新输入）。顺序反了会让
  *    上游认为「工具结果没有对应的调用」而报配对错误。
+ *
+ * 另外：历史 `thinking` 文本 → assistant `reasoning_content`；
+ * `tool_result.is_error:true` → tool 消息内容前缀 `[tool_error]` +
+ * 保留 `is_error:true` 字段（Chat 标准无此字段，前缀保证任何上游都看得懂
+ * 「这是失败结果」，字段供能特化的 provider 使用，如 minimax）。
+ * 未知 role / 畸形块一律 400，不再降级成 user 或跳过。
  */
 export function messagesToChat(raw: unknown): unknown[] {
   if (!Array.isArray(raw)) throw new MessagesError('messages 必须是数组')
   const out: unknown[] = []
 
   for (const item of raw) {
-    if (!isObject(item)) continue
+    if (!isObject(item)) throw new MessagesError('messages[] 必须是对象')
     const role = nonEmptyString(item.role)
     const content = item.content
+    if (typeof content !== 'string' && !Array.isArray(content)) {
+      throw new MessagesError('messages[].content 必须是字符串或内容块数组')
+    }
 
-    // ── assistant：可能有 tool_use 块 ──
+    // ── assistant：可能有 thinking / tool_use 块 ──
     if (role === 'assistant') {
-      const { content: chatContent, skippedImages } = contentToChat(content)
-      void skippedImages
       const toolCalls: unknown[] = []
+      const restBlocks: unknown[] = []
       if (Array.isArray(content)) {
         for (const block of content) {
-          if (!isObject(block) || block.type !== 'tool_use') continue
-          const id = nonEmptyString(block.id)
-          const name = nonEmptyString(block.name)
-          if (id === undefined || name === undefined) continue
-          toolCalls.push({
-            id,
-            type: 'function',
-            function: {
-              name,
-              // ⚠️ Chat 要 JSON **字符串**；Anthropic 给的是对象。
-              // 形状不认识时退化成 `{}`（而不是抛错 —— 一次工具参数畸形
-              // 不该让整轮对话失败）。
-              arguments: JSON.stringify(isObject(block.input) ? block.input : {}),
-            },
-          })
+          if (isObject(block) && block.type === 'tool_use') {
+            validateCacheControl(block, 'content[]')
+            const id = nonEmptyString(block.id)
+            const name = nonEmptyString(block.name)
+            if (id === undefined || name === undefined) {
+              throw new MessagesError('tool_use 块必须带非空 id 与 name')
+            }
+            if (block.input !== undefined && !isObject(block.input)) {
+              throw new MessagesError(`tool_use ${name} 的 input 必须是对象`)
+            }
+            toolCalls.push({
+              id,
+              type: 'function',
+              function: {
+                name,
+                // ⚠️ Chat 要 JSON **字符串**；Anthropic 给的是对象。
+                arguments: JSON.stringify(isObject(block.input) ? block.input : {}),
+              },
+            })
+            continue
+          }
+          restBlocks.push(block)
         }
       }
+      const { content: chatContent, reasoningContent } = typeof content === 'string'
+        ? { content, reasoningContent: '' }
+        : contentToChat(restBlocks, { allowThinking: true })
       const message: Record<string, unknown> = { role: 'assistant', content: chatContent }
+      if (reasoningContent !== '') message.reasoning_content = reasoningContent
       if (toolCalls.length > 0) message.tool_calls = toolCalls
       out.push(message)
       continue
@@ -280,27 +638,51 @@ export function messagesToChat(raw: unknown): unknown[] {
     // ── user：可能含多个 tool_result ⇒ 拆成独立的 tool 消息 ──
     if (role === 'user') {
       const toolResults: Array<Record<string, unknown>> = []
+      // tool_result 里的图片：Chat 的 tool 消息只接受字符串，图片单独
+      // 拆成紧随其后的 user 消息保留（不静默丢截图类工具结果）。
+      const toolImages: unknown[] = []
       // 非 tool_result 的部分（文本 + 图片）
       const restBlocks: unknown[] = []
 
       if (Array.isArray(content)) {
         for (const block of content) {
           if (isObject(block) && block.type === 'tool_result') {
+            validateCacheControl(block, 'content[]')
             const callId = nonEmptyString(block.tool_use_id)
-            if (callId === undefined) continue
-            // `content` 可能是字符串或块数组；Chat 的 `tool` 消息只接受字符串
-            const text = typeof block.content === 'string'
-              ? block.content
-              : contentToChat(block.content).content instanceof Array
-                ? (contentToChat(block.content).content as unknown[])
-                    .map((p) => (isObject(p) && typeof p.text === 'string' ? p.text : ''))
-                    .join('')
-                : String(contentToChat(block.content).content ?? '')
-            toolResults.push({
+            if (callId === undefined) {
+              throw new MessagesError('tool_result 块必须带非空 tool_use_id')
+            }
+            if (block.is_error !== undefined && typeof block.is_error !== 'boolean') {
+              throw new MessagesError('tool_result.is_error 必须是布尔值')
+            }
+            // `content` 可能是字符串、块数组或缺省；Chat 的 tool 只接受字符串
+            let text = ''
+            if (typeof block.content === 'string') {
+              text = block.content
+            } else if (block.content !== undefined && block.content !== null) {
+              const converted = contentToChat(block.content)
+              if (typeof converted.content === 'string') {
+                text = converted.content
+              } else if (Array.isArray(converted.content)) {
+                for (const part of converted.content) {
+                  if (isObject(part) && part.type === 'image_url') {
+                    toolImages.push(part)
+                  } else if (isObject(part) && typeof part.text === 'string') {
+                    text += part.text
+                  }
+                }
+              }
+            }
+            const isError = block.is_error === true
+            const message: Record<string, unknown> = {
               role: 'tool',
               tool_call_id: callId,
-              content: text,
-            })
+              // Chat 标准无 is_error：前缀标记保证任何上游都看得懂失败语义，
+              // 字段本身另行保留供 provider 特化；false/缺省不加任何标记。
+              content: isError ? (text === '' ? '[tool_error]' : `[tool_error] ${text}`) : text,
+            }
+            if (isError) message.is_error = true
+            toolResults.push(message)
             continue
           }
           restBlocks.push(block)
@@ -309,12 +691,18 @@ export function messagesToChat(raw: unknown): unknown[] {
         restBlocks.push({ type: 'text', text: content })
       }
 
-      // ⚠️ 顺序：先 tool（回应上一轮），再 user（本轮新输入）
+      // ⚠️ 顺序：先全部 tool（回应上一轮，保持配对连续），
+      // 再 tool_result 的图片 user 消息，最后同轮 user 文本。
       for (const tr of toolResults) out.push(tr)
+      if (toolImages.length > 0) {
+        out.push({
+          role: 'user',
+          content: [{ type: 'text', text: '[tool_result image]' }, ...toolImages],
+        })
+      }
 
       // 剩余部分若为空则**不产生** user 消息（纯工具结果轮次）
-      const hasRest = restBlocks.length > 0
-      if (hasRest) {
+      if (restBlocks.length > 0) {
         const { content: chatContent } = contentToChat(restBlocks)
         // 纯文本块已被压成字符串；空串则不产生空消息
         if (!(typeof chatContent === 'string' && chatContent === '')) {
@@ -324,11 +712,13 @@ export function messagesToChat(raw: unknown): unknown[] {
       continue
     }
 
-    // 其余 role（如 `system` 出现在 messages 里）——Anthropic 不允许，
-    // 但宽容处理成 user（而不是丢消息让上下文莫名少一段）
-    if (content !== undefined) {
-      out.push({ role: 'user', content: contentToChat(content).content })
-    }
+    // Anthropic 的 messages 里只有 user/assistant；`system` 应走顶层字段。
+    // 未知 role 明确 400，不再降级成 user（降级会把系统提示的优先级
+    // 悄悄改掉，比报错更难发现）。
+    throw new MessagesError(
+      `messages[].role 不支持：${JSON.stringify(item.role)}`
+      + "（只支持 'user'|'assistant'，系统提示请用顶层 system 字段）",
+    )
   }
 
   return out
@@ -384,8 +774,16 @@ export function messagesToChatBody(body: MessagesRequest, model: string): Record
 
   const tools = toolsToChat(body.tools)
   if (tools !== undefined) chat.tools = tools
-  const toolChoice = toolChoiceToChat(body.tool_choice)
+  const { toolChoice, parallelToolCalls } = parseToolChoice(body.tool_choice)
   if (toolChoice !== undefined) chat.tool_choice = toolChoice
+  if (parallelToolCalls !== undefined) chat.parallel_tool_calls = parallelToolCalls
+
+  // `thinking` → `reasoning_effort`（分档与取舍见 thinkingToReasoningEffort）
+  const reasoningEffort = thinkingToReasoningEffort(body.thinking, body.output_config)
+  if (reasoningEffort !== undefined) chat.reasoning_effort = reasoningEffort
+
+  // 顶层 `cache_control`：校验形状后剥离，缓存提示不生效（见文件头）
+  validateCacheControl(body as Record<string, unknown>, 'request')
 
   return chat
 }
@@ -543,57 +941,96 @@ export function toAnthropicMessage(
  * [tool_use 时：content_block_start{type:'tool_use'} + input_json_delta…]
  * message_delta          {delta:{stop_reason,stop_sequence}, usage:{output_tokens}}
  * message_stop
+ * [上游沉默期间穿插：event: ping]
  * ```
  *
- * ⚠️ **必须从 `message_start` 开始**：Claude Code 靠它建立消息上下文，
- * 缺了它后续所有事件都会被丢弃（表现为「界面一片空白但连接是 200」）。
+ * ⚠️ **`message_start` 在 TransformStream `start` 里立即发**，不等首帧：
+ * 上游思考/排队时客户端能先建消息上下文，也证明连接活着。
+ * 沉默超过 `pingIntervalMs`（默认 15s）发 Anthropic `ping` 心跳；
+ * 有上游数据就重置计时，终态（message_stop / error / 下游取消）后停表。
  *
- * ⚠️ **文本块与工具块要各占一个 index**：同一条 assistant 消息里
- * 「先说一句话，再调用工具」是两个块 —— 共用一个 index 会让客户端
- * 把工具参数拼进文本里。
+ * ⚠️ **并行工具按上游 `tool_calls[].index` 分状态**：交错分片各开一个
+ * Anthropic 块、各 index 独立 `content_block_stop`；同一 index 后续
+ * 分片 name 为空（或重复同名）不重开。无 index 时按 id、再按 name 推断
+ * 归属（无标识的纯参数分片归最近活跃的工具），不把参数串到别的工具。
+ * 文本与工具交错时文本块先关再续工具分片、工具未关时文本另开新块，
+ * 块 index 单调分配、永不重号。
  */
 export function toAnthropicSse(
   upstream: ReadableStream<Uint8Array>,
   model: string,
   id = messageId(),
+  options?: { pingIntervalMs?: number },
 ): ReadableStream<Uint8Array> {
+  const pingIntervalMs = options?.pingIntervalMs ?? 15_000
+  if (!Number.isFinite(pingIntervalMs) || pingIntervalMs < 0) {
+    throw new RangeError('pingIntervalMs 必须是非负有限数（0 表示关闭心跳）')
+  }
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
-  let buffer = ''
-
+  const parser = new SseParser()
+  let terminal = false
   let started = false
-  /**
-   * **块序号单调分配器**。
-   *
-   * ## 🔴 为什么必须单调（真实缺陷，2026-11-27）
-   *
-   * 原实现用 `toolIndex = Math.max(textIndex, 0) + 1` 从文本块下标**反推**
-   * 工具块下标，于是出现两类撞车：
-   *
-   * 1. **两个并行工具调用都拿 index 1**（`textIndex` 在两个工具之间没变）；
-   * 2. **工具后再出正文**时 `textIndex += 1` 得到 1，又撞上工具块。
-   *
-   * ⚠️ 后果很严重：Claude Code 按 `index` 维护块数组，同 index 会覆盖 ——
-   * 表现为工具参数错乱或工具名丢失。而工具调用是 agent 场景的**主路径**。
-   *
-   * ⇒ 改成单一递增分配器：谁开新块谁取下一个号，永不重号。
-   */
+  /** 块序号单调分配器：谁开新块谁取下一个号，永不重号（防客户端按 index 覆盖）。 */
   let nextBlockIndex = 0
-  // 当前打开的块（`index` / 类型 / 已发过多少文本）
   let textIndex = -1
   let textOpen = false
-  let toolIndex = -1
-  let toolOpen = false
-  let toolCallIndex = -1
   let finalUsage: Record<string, unknown> = { input_tokens: 0, output_tokens: 0 }
   let finishReason: string | undefined
   let sawToolUse = false
 
-  const emit = (controller: ReadableStreamDefaultController<Uint8Array>, event: string, data: unknown): void => {
+  /** 一个上游工具调用的流式状态（按 index/id/name 归属，见文件头注释）。 */
+  interface ToolState {
+    /** Anthropic 块 index；-1 表示还没开块（等 name 到齐，参数先缓冲）。 */
+    blockIndex: number
+    id: string
+    name: string
+    open: boolean
+    /** name 未到先到的参数分片，开块后补发。 */
+    bufferedArgs: string
+    /** 最近活跃序号：无标识参数分片归最近活跃者。 */
+    lastActive: number
+  }
+  const toolsByKey = new Map<string, ToolState>()
+  let activitySeq = 0
+  let anonymousSeq = 0
+
+  let pingTimer: ReturnType<typeof setTimeout> | undefined
+  let streamController: TransformStreamDefaultController<Uint8Array> | undefined
+
+  const emit = (controller: TransformStreamDefaultController<Uint8Array>, event: string, data: unknown): void => {
     controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
   }
 
-  const ensureStart = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+  const stopPing = (): void => {
+    if (pingTimer !== undefined) {
+      clearTimeout(pingTimer)
+      pingTimer = undefined
+    }
+  }
+
+  /** 重置心跳计时：上游有动静就不发 ping，沉默满间隔才发并续排。 */
+  const armPing = (): void => {
+    stopPing()
+    if (terminal || pingIntervalMs === 0 || streamController === undefined) return
+    pingTimer = setTimeout(() => {
+      pingTimer = undefined
+      if (terminal || streamController === undefined) return
+      try {
+        emit(streamController, 'ping', { type: 'ping' })
+      } catch {
+        // 下游已取消（enqueue 抛错）：停表，不再打扰
+        terminal = true
+        return
+      }
+      armPing()
+    }, pingIntervalMs)
+    // Node 下 unref，避免心跳表拖住进程退出；Workers 的 timer 是数字、无 unref
+    const timer = pingTimer as unknown as { unref?: () => void }
+    if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
+  }
+
+  const ensureStart = (controller: TransformStreamDefaultController<Uint8Array>): void => {
     if (started) return
     started = true
     emit(controller, 'message_start', {
@@ -613,180 +1050,253 @@ export function toAnthropicSse(
     })
   }
 
-  const closeText = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+  const closeText = (controller: TransformStreamDefaultController<Uint8Array>): void => {
     if (!textOpen) return
     textOpen = false
     emit(controller, 'content_block_stop', { type: 'content_block_stop', index: textIndex })
   }
 
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const reader = upstream.getReader()
+  const openToolBlock = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    state: ToolState,
+  ): void => {
+    closeText(controller)
+    const toolIndex = nextBlockIndex
+    nextBlockIndex += 1
+    state.blockIndex = toolIndex
+    state.open = true
+    sawToolUse = true
+    emit(controller, 'content_block_start', {
+      type: 'content_block_start',
+      index: state.blockIndex,
+      content_block: { type: 'tool_use', id: state.id, name: state.name, input: {} },
+    })
+    if (state.bufferedArgs !== '') {
+      emit(controller, 'content_block_delta', {
+        type: 'content_block_delta',
+        index: state.blockIndex,
+        delta: { type: 'input_json_delta', partial_json: state.bufferedArgs },
+      })
+      state.bufferedArgs = ''
+    }
+  }
 
-      const pump = (): void => {
-        // ⚠️ 这里同样要**带空闲超时**：这条是 Anthropic 流式帧的转换路径，
-        // 上游挂住时 `reader.read()` 会永远等下去，客户端一直转圈，
-        // 而日志里什么都没发生（见 `readWithIdleTimeout` 的说明）。
-        // 超时抛错会落到下面的 `.catch`，如实发一个 error 事件。
-        readWithIdleTimeout(reader).then(({ done, value }) => {
-          if (done) {
-            // 收尾：关块 → message_delta → message_stop
-            ensureStart(controller)
-            closeText(controller)
-            if (toolOpen) {
-              toolOpen = false
-              emit(controller, 'content_block_stop', { type: 'content_block_stop', index: toolIndex })
-            }
-            emit(controller, 'message_delta', {
-              type: 'message_delta',
-              delta: {
-                stop_reason: toAnthropicStopReason(finishReason, sawToolUse),
-                stop_sequence: null,
-              },
-              usage: finalUsage,
-            })
-            emit(controller, 'message_stop', { type: 'message_stop' })
-            controller.close()
-            return
-          }
+  const closeTool = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    state: ToolState,
+  ): void => {
+    if (!state.open) return
+    state.open = false
+    emit(controller, 'content_block_stop', { type: 'content_block_stop', index: state.blockIndex })
+  }
 
-          buffer += decoder.decode(value, { stream: true })
-          // ⚠️ 按 `\n\n` 切帧（SSE 规范），**保留**最后一段不完整的在 buffer 里
-          const frames = buffer.split('\n\n')
-          buffer = frames.pop() ?? ''
+  /**
+   * 判定一个 tool_calls 分片归哪个工具状态。
+   *
+   * 优先级：显式 `index` > `id` > `name`（同名取最近活跃的未关者）>
+   * 最近活跃者（纯参数分片）。同 index/id 出现**不同 name** 视为上游
+   * 复用了标识发新调用：关旧块、开新状态，不把两个调用拼成一个。
+   * 无 index/id 时同名连续调用与「每帧重复 name」不可区分，按后者
+   * 合并（注释明示，这是无标识协议的固有歧义）。
+   */
+  const resolveTool = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    td: Record<string, unknown>,
+    name: string | undefined,
+  ): ToolState => {
+    const rawIndex = td.index
+    const index = typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0
+      ? rawIndex
+      : undefined
+    const callId = nonEmptyString(td.id)
 
-          for (const frame of frames) {
-            // ⚠️ 复用项目唯一的 SSE 行解析口径：`data:` 可能**没有空格**
-            //（实测上游确实这么发，见 AGENTS.md ②e）。不宽容就会漏掉每一帧。
-            for (const line of frame.split('\n')) {
-              const trimmed = line.trim()
-              if (!trimmed.startsWith('data:')) continue
-              const payload = trimmed.slice(5).trim()
-              if (payload === '' || payload === '[DONE]') continue
+    let key: string | undefined
+    if (index !== undefined) key = `idx:${index}`
+    else if (callId !== undefined) key = `id:${callId}`
 
-              let chunk: Record<string, unknown>
-              try {
-                const parsed = JSON.parse(payload) as unknown
-                if (!isObject(parsed)) continue
-                chunk = parsed
-              } catch {
-                continue
-              }
+    let state = key !== undefined ? toolsByKey.get(key) : undefined
+    if (state === undefined && key === undefined) {
+      // 无 index/id：按 name 找同名未关者；纯参数分片找最近活跃者
+      const candidates = [...toolsByKey.values()].filter((s) => s.open || s.blockIndex === -1)
+      if (name !== undefined) {
+        state = candidates
+          .filter((s) => s.name === name)
+          .sort((a, b) => b.lastActive - a.lastActive)[0]
+      } else {
+        state = candidates.sort((a, b) => b.lastActive - a.lastActive)[0]
+      }
+    }
 
-              ensureStart(controller)
+    if (state !== undefined && name !== undefined && state.name !== '' && state.name !== name) {
+      // 标识被复用给另一个工具：关旧块，下面新建状态顶替该 key
+      closeTool(controller, state)
+      state = undefined
+    }
 
-              // 上游错误帧：转成 Anthropic 的 error 事件（**不静默**）
-              if (chunk.error !== undefined) {
-                const err = isObject(chunk.error) ? chunk.error : {}
-                emit(controller, 'error', {
-                  type: 'error',
-                  error: {
-                    type: 'api_error',
-                    message:
-                      nonEmptyString(err.message) ?? '上游返回了错误，且未给出可读原因',
-                  },
-                })
-                controller.close()
-                return
-              }
+    if (state === undefined) {
+      anonymousSeq += 1
+      state = {
+        blockIndex: -1,
+        id: callId ?? `toolu_${anonymousSeq}`,
+        name: name ?? '',
+        open: false,
+        bufferedArgs: '',
+        lastActive: 0,
+      }
+      toolsByKey.set(key ?? `anon:${anonymousSeq}`, state)
+    } else {
+      if (callId !== undefined && state.id.startsWith('toolu_')) state.id = callId
+      if (name !== undefined && state.name === '') state.name = name
+    }
+    activitySeq += 1
+    state.lastActive = activitySeq
+    return state
+  }
 
-              const choices = Array.isArray(chunk.choices) ? chunk.choices : []
-              const choice = choices.length > 0 && isObject(choices[0]) ? choices[0] : undefined
-              const delta = isObject(choice?.delta) ? choice.delta : undefined
-
-              // 文本增量
-              const piece = delta !== undefined && typeof delta.content === 'string' ? delta.content : ''
-              if (piece !== '') {
-                if (!textOpen) {
-                  closeText(controller)
-                  textIndex = nextBlockIndex
-                  nextBlockIndex += 1
-                  textOpen = true
-                  emit(controller, 'content_block_start', {
-                    type: 'content_block_start',
-                    index: textIndex,
-                    content_block: { type: 'text', text: '' },
-                  })
-                }
-                emit(controller, 'content_block_delta', {
-                  type: 'content_block_delta',
-                  index: textIndex,
-                  delta: { type: 'text_delta', text: piece },
-                })
-              }
-
-              // 工具调用增量
-              const toolDeltas = delta !== undefined && Array.isArray(delta.tool_calls) ? delta.tool_calls : []
-              for (const td of toolDeltas) {
-                if (!isObject(td)) continue
-                const fn = isObject(td.function) ? td.function : undefined
-                const name = nonEmptyString(fn?.name)
-                const argsPiece = typeof fn?.arguments === 'string' ? fn.arguments : ''
-
-                // 新的工具调用（有 name 或 index 变化）⇒ 开一个新块
-                if (name !== undefined) {
-                  if (toolOpen) {
-                    toolOpen = false
-                    emit(controller, 'content_block_stop', { type: 'content_block_stop', index: toolIndex })
-                  }
-                  closeText(controller)
-                  // ⚠️ 取**下一个**序号，不从 textIndex 反推（见 nextBlockIndex 说明）
-                  toolIndex = nextBlockIndex
-                  nextBlockIndex += 1
-                  toolOpen = true
-                  sawToolUse = true
-                  toolCallIndex += 1
-                  emit(controller, 'content_block_start', {
-                    type: 'content_block_start',
-                    index: toolIndex,
-                    content_block: {
-                      type: 'tool_use',
-                      id: nonEmptyString(td.id) ?? `toolu_${toolCallIndex}`,
-                      name,
-                      input: {},
-                    },
-                  })
-                }
-
-                if (argsPiece !== '' && toolOpen) {
-                  emit(controller, 'content_block_delta', {
-                    type: 'content_block_delta',
-                    index: toolIndex,
-                    // ⚠️ Anthropic 用 `input_json_delta` 传**参数片段**
-                    //（正是累计的 JSON 字符串的一部分），不是完整对象。
-                    delta: { type: 'input_json_delta', partial_json: argsPiece },
-                  })
-                }
-              }
-
-              // usage 与 finish_reason
-              if (isObject(chunk.usage)) finalUsage = toAnthropicUsage(chunk.usage)
-              if (choice !== undefined && typeof choice.finish_reason === 'string') {
-                finishReason = choice.finish_reason
-              }
-            }
-          }
-
-          pump()
-        }).catch(() => {
-          // ⚠️ 读流出错：如实发一个 error 事件（不静默 close —— 那会让客户端
-          // 以为「正常结束但没内容」，与本项目反复记录的「空回复」同型）。
-          try {
-            ensureStart(controller)
-            emit(controller, 'error', {
-              type: 'error',
-              error: { type: 'api_error', message: '读取上游流失败（连接中断或空闲超时）' },
-            })
-            controller.close()
-          } catch {
-            // controller 可能已关闭 —— 忽略
-          }
+  const processEvent = (
+    ev: SseEvent,
+    controller: TransformStreamDefaultController<Uint8Array>,
+  ): void => {
+    if (terminal) return
+    const payload = ev.data.trim()
+    if (payload === '' || payload === '[DONE]') return
+    let chunk: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(payload) as unknown
+      if (!isObject(parsed)) return
+      chunk = parsed
+    } catch {
+      return
+    }
+    ensureStart(controller)
+    const errMsg = detectErrorFrame(chunk)
+    if (errMsg !== undefined) {
+      terminal = true
+      stopPing()
+      emit(controller, 'error', {
+        type: 'error',
+        error: { type: 'api_error', message: redactErrorText(errMsg) },
+      })
+      return
+    }
+    const choices = Array.isArray(chunk.choices) ? chunk.choices : []
+    const choice = choices.length > 0 && isObject(choices[0]) ? choices[0] : undefined
+    const delta = isObject(choice?.delta) ? choice.delta : undefined
+    const piece = delta !== undefined && typeof delta.content === 'string' ? delta.content : ''
+    if (piece !== '') {
+      if (!textOpen) {
+        // 工具块可保持打开（并行交错），文本另开新块，index 不撞
+        textIndex = nextBlockIndex
+        nextBlockIndex += 1
+        textOpen = true
+        emit(controller, 'content_block_start', {
+          type: 'content_block_start',
+          index: textIndex,
+          content_block: { type: 'text', text: '' },
         })
       }
+      emit(controller, 'content_block_delta', {
+        type: 'content_block_delta',
+        index: textIndex,
+        delta: { type: 'text_delta', text: piece },
+      })
+    }
+    const toolDeltas = delta !== undefined && Array.isArray(delta.tool_calls) ? delta.tool_calls : []
+    for (const td of toolDeltas) {
+      if (!isObject(td)) continue
+      const fn = isObject(td.function) ? td.function : undefined
+      const name = nonEmptyString(fn?.name)
+      const argsPiece = typeof fn?.arguments === 'string' ? fn.arguments : ''
+      if (name === undefined && argsPiece === '' && nonEmptyString(td.id) === undefined
+        && td.index === undefined) {
+        continue // 空分片不建状态
+      }
+      const state = resolveTool(controller, td, name)
+      if (!state.open && state.name !== '') {
+        // 开新工具块前先关文本块（文本段落到此结束）
+        openToolBlock(controller, state)
+      } else if (state.open && textOpen) {
+        // 工具分片续上时关掉中间的文本块，顺序保持合法
+        closeText(controller)
+      }
+      if (argsPiece !== '') {
+        if (state.open) {
+          emit(controller, 'content_block_delta', {
+            type: 'content_block_delta',
+            index: state.blockIndex,
+            delta: { type: 'input_json_delta', partial_json: argsPiece },
+          })
+        } else {
+          state.bufferedArgs += argsPiece
+        }
+      }
+    }
+    if (isObject(chunk.usage)) finalUsage = toAnthropicUsage(chunk.usage)
+    if (choice !== undefined && typeof choice.finish_reason === 'string') {
+      finishReason = choice.finish_reason
+    }
+  }
 
-      pump()
+  const failStream = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    message: string,
+  ): void => {
+    if (terminal) return
+    terminal = true
+    stopPing()
+    ensureStart(controller)
+    emit(controller, 'error', {
+      type: 'error',
+      error: { type: 'api_error', message: redactErrorText(message) },
+    })
+  }
+
+  // TransformStream 提供背压；下游 cancel 经 pipeThrough 传播到上游 reader
+  return upstream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    start(controller) {
+      streamController = controller
+      // 立即发 message_start，不等上游首帧；随后开始心跳计时
+      ensureStart(controller)
+      armPing()
     },
-  })
+    transform(chunk, controller) {
+      armPing() // 上游有动静：重置沉默计时
+      try {
+        for (const ev of parser.push(decoder.decode(chunk, { stream: true }))) {
+          processEvent(ev, controller)
+        }
+      } catch (error) {
+        failStream(controller, error instanceof Error ? error.message : String(error))
+      }
+    },
+    flush(controller) {
+      stopPing()
+      if (!terminal) {
+        try {
+          const events = [...parser.push(decoder.decode()), ...parser.finish()]
+          for (const ev of events) processEvent(ev, controller)
+        } catch { /* 尾帧损坏按已有内容收尾 */ }
+      }
+      if (terminal) return // 已发 error，不再补 message_stop 伪装成功
+      ensureStart(controller)
+      closeText(controller)
+      // 各工具块独立 stop，按块 index 顺序收尾
+      const openTools = [...toolsByKey.values()]
+        .filter((s) => s.open)
+        .sort((a, b) => a.blockIndex - b.blockIndex)
+      for (const state of openTools) closeTool(controller, state)
+      emit(controller, 'message_delta', {
+        type: 'message_delta',
+        delta: {
+          stop_reason: toAnthropicStopReason(finishReason, sawToolUse),
+          stop_sequence: null,
+        },
+        usage: finalUsage,
+      })
+      emit(controller, 'message_stop', { type: 'message_stop' })
+      terminal = true
+    },
+  }))
 }
 
 // ─────────────────────────── 入口 ───────────────────────────
@@ -796,11 +1306,30 @@ export function anthropicErrorJson(
   message: string,
   status = 400,
   errorType = 'invalid_request_error',
+  extraHeaders?: Record<string, string>,
 ): Response {
   return Response.json(
     { type: 'error', error: { type: errorType, message } },
-    { status, headers: { 'cache-control': 'no-store' } },
+    { status, headers: { 'cache-control': 'no-store', ...(extraHeaders ?? {}) } },
   )
+}
+
+/**
+ * 把 `readJsonCapped` 的失败响应翻成 Anthropic 形状。
+ *
+ * `/v1/messages` 与 `count_tokens` 共用：体过大（413）/JSON 非法（400）
+ * 都不能把 OpenAI 形状的错误体漏给只认 Anthropic 形状的客户端。
+ */
+async function anthropicErrorFromCapped(response: Response): Promise<Response> {
+  const text = await readTextCapped(response.body, 64 * 1024)
+  let message = '请求体不合法'
+  try {
+    const obj = JSON.parse(text) as { error?: { message?: unknown } }
+    if (typeof obj.error?.message === 'string') message = obj.error.message
+  } catch {
+    // 保留默认文案
+  }
+  return anthropicErrorJson(message, response.status, 'invalid_request_error')
 }
 
 /**
@@ -818,17 +1347,7 @@ export async function handleMessages(
   const parsed = await readJsonCapped(request, resolveMaxRequestBytes(env))
   if (!parsed.ok) {
     // ⚠️ 体过大/JSON 非法要翻成 **Anthropic 形状**（客户端只认这个）
-    const text = await parsed.response.text().catch(() => '')
-    let message = '请求体不合法'
-    try {
-      const obj = JSON.parse(text) as { error?: { message?: unknown } }
-      if (typeof obj.error?.message === 'string') message = obj.error.message
-    } catch {
-      // 保留默认文案
-    }
-    return {
-      response: anthropicErrorJson(message, parsed.response.status, 'invalid_request_error'),
-    }
+    return { response: await anthropicErrorFromCapped(parsed.response) }
   }
   const body = parsed.value
   if (!isObject(body)) {
@@ -868,7 +1387,7 @@ export async function handleMessages(
   const inner = await handleChatCompletions(chatRequest, env, realm, ctx, subkey)
 
   if (!inner.response.ok || inner.response.body === null) {
-    const text = await inner.response.text().catch(() => '')
+    const text = await readTextCapped(inner.response.body, 64 * 1024)
     let message = text
     try {
       const obj = JSON.parse(text) as { error?: { message?: unknown } }
@@ -876,11 +1395,13 @@ export async function handleMessages(
     } catch {
       // 非 JSON：保留原文
     }
+    const retryAfter = inner.response.headers.get('retry-after')
     return {
       response: anthropicErrorJson(
-        message || `上游返回 HTTP ${inner.response.status}`,
+        redactErrorText(message || `上游返回 HTTP ${inner.response.status}`),
         inner.response.status,
         'api_error',
+        retryAfter === null ? undefined : { 'retry-after': retryAfter },
       ),
     }
   }
@@ -898,11 +1419,34 @@ export async function handleMessages(
   const reader = inner.response.body.getReader()
   const decoder = new TextDecoder()
   let raw = ''
+  let totalBytes = 0
+  const startedAt = Date.now()
   try {
     for (;;) {
+      if (Date.now() - startedAt > 30 * 60_000) {
+        return { response: anthropicErrorJson('上游流总时长超过上限（1800 秒），已终止', 504, 'api_error') }
+      }
       const { done, value } = await readWithIdleTimeout(reader)
       if (done) break
+      if (value === undefined) continue
+      totalBytes += value.byteLength
+      if (totalBytes > 16 * 1024 * 1024) {
+        try { await reader.cancel() } catch { /* 已取消 */ }
+        return { response: anthropicErrorJson('上游响应超过上限（16777216 字节），已终止', 502, 'api_error') }
+      }
       raw += decoder.decode(value, { stream: true })
+    }
+    raw += decoder.decode()
+  } catch (error) {
+    if (request.signal.aborted) {
+      return { response: anthropicErrorJson('请求已被客户端取消（连接已断开）。', 499, 'api_error') }
+    }
+    return {
+      response: anthropicErrorJson(
+        redactErrorText(`读取上游响应失败：${error instanceof Error ? error.message : String(error)}`),
+        502,
+        'api_error',
+      ),
     }
   } finally {
     try { reader.releaseLock() } catch { /* 忽略 */ }
@@ -920,13 +1464,24 @@ export async function handleMessages(
   // 判据复用 `findUpstreamError` / `isContentless`（与 chat 路径同一份实现）。
   const upstreamError = findUpstreamError(raw)
   if (upstreamError !== undefined) {
-    return { response: anthropicErrorJson(`上游错误：${upstreamError}`, 502, 'api_error') }
+    const { kind } = classify(0, upstreamError)
+    const decision = decideError({ kind, phase: 'stream', message: upstreamError })
+    return {
+      response: anthropicErrorJson(
+        `上游错误：${redactErrorText(upstreamError)}`,
+        decision.clientStatus,
+        'api_error',
+        decision.retryAfterMs === undefined
+          ? undefined
+          : { 'retry-after': String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))) },
+      ),
+    }
   }
   if (isContentless(aggregated.choices[0])) {
     return {
       response: anthropicErrorJson(
         `上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）。`
-        + `上游原文片段：${raw.trim().slice(0, 300) || '(空)'}`,
+        + `上游原文片段：${redactErrorText(raw.trim().slice(0, 300)) || '(空)'}`,
         502,
         'api_error',
       ),
@@ -940,18 +1495,173 @@ export async function handleMessages(
 }
 
 /**
+ * 纯文本的 token 估算（启发式，非精确 tokenizer）。
+ *
+ * ASCII 约 3.5 字符/token（比英文常见的 4 略保守、宁高不低），
+ * 非 ASCII（中文等）约 1 字符/token。按码点遍历，避免代理对误计。
+ */
+export function estimateTextTokens(text: string): number {
+  let ascii = 0
+  let nonAscii = 0
+  for (const ch of text) {
+    if ((ch.codePointAt(0) ?? 0) < 128) ascii += 1
+    else nonAscii += 1
+  }
+  return Math.ceil(ascii / 3.5) + nonAscii
+}
+
+/**
+ * 任意 JSON 值的 token 估算（工具 input / input_schema 用）。
+ *
+ * 只计**语义内容**：字符串值、键名文本、标量各 1；不计 JSON 的
+ * 引号/括号/转义等结构字符（旧实现把整个请求体 JSON.stringify 后
+ * 按字符估，连 `role`/`content`/`type` 这些协议键名都算了 token）。
+ */
+function estimateJsonTokens(value: unknown): number {
+  if (typeof value === 'string') return estimateTextTokens(value)
+  if (typeof value === 'number' || typeof value === 'boolean') return 1
+  if (value === null || value === undefined) return 0
+  if (Array.isArray(value)) {
+    return value.reduce((sum, item) => sum + estimateJsonTokens(item), 0)
+  }
+  if (isObject(value)) {
+    let sum = 0
+    for (const [key, item] of Object.entries(value)) {
+      sum += estimateTextTokens(key) + estimateJsonTokens(item)
+    }
+    return sum
+  }
+  return 0
+}
+
+/** 图片固定估算：Anthropic 按像素计（约 w*h/750），无尺寸信息时取典型截图量级。 */
+const IMAGE_TOKEN_ESTIMATE = 1600
+/** 每条消息的角色/分隔开销估算。 */
+const MESSAGE_OVERHEAD_TOKENS = 4
+/** 每个工具声明的结构开销估算（name/description/schema 另计）。 */
+const TOOL_OVERHEAD_TOKENS = 8
+
+/** 一个 content 块的 token 估算（未知块兜底计其文本值，不抛错）。 */
+function estimateBlockTokens(block: unknown): number {
+  if (typeof block === 'string') return estimateTextTokens(block)
+  if (!isObject(block)) return 0
+  const type = block.type
+  if (type === 'text') {
+    return typeof block.text === 'string' ? estimateTextTokens(block.text) : 0
+  }
+  if (type === 'thinking') {
+    return typeof block.thinking === 'string' ? estimateTextTokens(block.thinking) : 0
+  }
+  if (type === 'redacted_thinking') {
+    // 加密数据不可读：按 base64 长度粗估量级，封顶避免把密文当正文全计
+    const data = typeof block.data === 'string' ? block.data : ''
+    return Math.min(1024, Math.ceil(data.length / 4))
+  }
+  if (type === 'image') return IMAGE_TOKEN_ESTIMATE
+  if (type === 'document') {
+    let sum = 0
+    if (typeof block.title === 'string') sum += estimateTextTokens(block.title)
+    if (typeof block.context === 'string') sum += estimateTextTokens(block.context)
+    const source = isObject(block.source) ? block.source : undefined
+    if (source?.type === 'text' && typeof source.data === 'string') {
+      sum += estimateTextTokens(source.data)
+    } else if (source?.type === 'content') {
+      sum += typeof source.content === 'string'
+        ? estimateTextTokens(source.content)
+        : estimateContentTokens(source.content)
+    } else if (source?.type === 'base64' && typeof source.data === 'string') {
+      // PDF 等二进制：页数未知，按解码体积粗估（约每 50 字节 1 token），封顶
+      sum += Math.min(100_000, Math.ceil((source.data.length * 3) / 4 / 50))
+    }
+    // url/file 来源不下载、不计正文（/v1/messages 本身会对它们 400）
+    return sum
+  }
+  if (type === 'tool_use') {
+    const name = typeof block.name === 'string' ? estimateTextTokens(block.name) : 0
+    return name + estimateJsonTokens(block.input)
+  }
+  if (type === 'tool_result') {
+    const body = typeof block.content === 'string'
+      ? estimateTextTokens(block.content)
+      : estimateContentTokens(block.content)
+    return body + (block.is_error === true ? 2 : 0)
+  }
+  // 未知块（search_result 等）：计其字符串值（跳过协议键与密文/签名），
+  // 估算宁可略高也不能把整块当 0；是否支持由 /v1/messages 另行 400。
+  let sum = 0
+  for (const [key, value] of Object.entries(block)) {
+    if (key === 'type' || key === 'id' || key === 'tool_use_id'
+      || key === 'cache_control' || key === 'signature' || key === 'data') continue
+    sum += estimateJsonTokens(value)
+  }
+  return sum
+}
+
+/** content（字符串或块数组）的 token 估算。 */
+function estimateContentTokens(content: unknown): number {
+  if (typeof content === 'string') return estimateTextTokens(content)
+  if (!Array.isArray(content)) return 0
+  return content.reduce((sum, block) => sum + estimateBlockTokens(block), 0)
+}
+
+/**
+ * 一个 Messages 请求体的 input token 估算（`count_tokens` 用，导出便于测试）。
+ *
+ * 结构化遍历 system / messages / tools / tool_choice，只计语义文本：
+ * 工具 schema 计入（模型确实看得到）、图片按固定值、document 文本计入、
+ * 历史 thinking 文本计入；顶层 `thinking` 配置是**输出**预算不是输入，
+ * 不计（`budget_tokens` 计进去会把上下文占用虚高一个预算量级）。
+ * 形状畸形时尽量估、不抛错（形状校验是入口的职责）。
+ */
+export function estimateMessagesTokens(body: unknown): number {
+  if (!isObject(body)) return 0
+  let total = 0
+
+  // system：字符串或 text 块数组（cache_control 不计）
+  if (typeof body.system === 'string') {
+    total += estimateTextTokens(body.system)
+  } else if (Array.isArray(body.system)) {
+    total += body.system.reduce((sum, block) => sum + estimateBlockTokens(block), 0)
+  }
+
+  if (Array.isArray(body.messages)) {
+    for (const message of body.messages) {
+      if (!isObject(message)) continue
+      total += MESSAGE_OVERHEAD_TOKENS + estimateContentTokens(message.content)
+    }
+  }
+
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (!isObject(tool)) continue
+      total += TOOL_OVERHEAD_TOKENS
+      if (typeof tool.name === 'string') total += estimateTextTokens(tool.name)
+      if (typeof tool.description === 'string') total += estimateTextTokens(tool.description)
+      total += estimateJsonTokens(tool.input_schema)
+    }
+  }
+
+  if (isObject(body.tool_choice) && typeof body.tool_choice.name === 'string') {
+    total += estimateTextTokens(body.tool_choice.name)
+  }
+
+  return Math.max(1, total)
+}
+
+/**
  * 处理 `POST /v1/messages/count_tokens`。
  *
  * ## ⚠️ 这是一个**估算**，不是精确计数
  *
  * Anthropic 官方用自家 tokenizer。我们拿不到，也不该假装有。
- * 故这里给一个**保守估值**并**在响应里如实标注**：
- *
- * - 英文约 4 字符 / token，中文约 1 字 / token（我们用字节数与字符数加权）；
- * - **宁高不低**：低估会让 Claude Code 以为还有余量，发出超限请求；
- *   高估只是让它更早压缩，代价小得多。
+ * 故这里给一个**保守估值**（见 {@link estimateMessagesTokens}）：
+ * 结构化遍历语义文本，不把 JSON 键名/转义全算 token；
+ * **宁高不低**：低估会让 Claude Code 以为还有余量，发出超限请求；
+ * 高估只是让它更早压缩，代价小得多。
  *
  * ⚠️ Claude Code 主要用它做**提示**，不会因为数值不准而失败。
+ * 但错误形状必须统一 Anthropic：`model` 缺失/非法 400、白名单外 403、
+ * 体过大/JSON 非法也翻成 Anthropic 形状（与 `/v1/messages` 同口径）。
  */
 export async function handleCountTokens(
   request: Request,
@@ -975,9 +1685,17 @@ export async function handleCountTokens(
    * 打爆内存 / CPU 预算，而不是回 413。与 `/v1/messages` 保持同口径。
    */
   const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
-  if (!capped.ok) return { response: capped.response }
+  if (!capped.ok) return { response: await anthropicErrorFromCapped(capped.response) }
   const body: unknown = capped.value
   if (!isObject(body)) return { response: anthropicErrorJson('request body must be a JSON object') }
+
+  const model = nonEmptyString(body.model)?.trim()
+  if (model === undefined || model === '') {
+    return { response: anthropicErrorJson('model 必填（必须是非空字符串）') }
+  }
+  if (!Array.isArray(body.messages)) {
+    return { response: anthropicErrorJson('messages 必须是数组') }
+  }
 
   /*
    * 🔴 **完整解析之后**再校验模型白名单（与 chat/responses 同一条判据）。
@@ -985,35 +1703,20 @@ export async function handleCountTokens(
    * 结果不一致 —— 它只能当预检优化，不能当授权边界。
    */
   if (subkey !== undefined) {
-    const requestedModel = typeof (body as Record<string, unknown>).model === 'string'
-      ? ((body as Record<string, unknown>).model as string).trim()
-      : ''
     const allowed = subkey.record.limits.models
-    if (requestedModel !== '' && allowed.length > 0 && !modelAllowed(requestedModel, allowed)) {
+    if (allowed.length > 0 && !modelAllowed(model, allowed)) {
       return {
         response: anthropicErrorJson(
-          `model ${requestedModel} is not allowed for this API key`,
+          `model ${model} is not allowed for this API key`,
           403,
         ),
       }
     }
   }
 
-  // 把整个请求体序列化后按字符/字节混合估：这样 system / messages / tools
-  // 全都被计入（不需要逐字段遍历，也就不会漏字段）。
-  const text = JSON.stringify(body)
-  const chars = text.length
-  // UTF-16 码元数 vs 字节数：纯 ASCII 时两者相等，中文时字节约是码元的 3 倍。
-  const bytes = new TextEncoder().encode(text).length
-  // 经验权重：ASCII 每 token ≈ 3.5 字符；非 ASCII 每 token ≈ 1 字符。
-  // 用 `bytes` 与 `chars` 的差值反推「多字节字符数」。
-  const nonAscii = Math.max(0, Math.floor((bytes - chars) / 2))
-  const ascii = Math.max(0, chars - nonAscii)
-  const estimate = Math.ceil(ascii / 3.5) + nonAscii
-
   return {
     response: Response.json(
-      { input_tokens: estimate },
+      { input_tokens: estimateMessagesTokens(body) },
       { headers: { 'cache-control': 'no-store' } },
     ),
   }

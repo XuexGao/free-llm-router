@@ -64,6 +64,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { credentialFetch, guardedFetcher } from './outbound.js'
 
 // ── 端点与产品常量（逐个对应源实现，勿凭空改） ──
 
@@ -1089,7 +1090,7 @@ export function traeStreamErrorMessage(code: number, message: string, model: str
  * 由 `listModels` 缓存下来，找不到时回退默认通道。
  */
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
-  const channel = cachedModelChannels.get(request.model) ?? TRAE_FUNCTION
+  const channel = cachedModelChannels.get(`${credential.uid}\u0000${request.model}`) ?? TRAE_FUNCTION
   const body: Record<string, unknown> = transformToSOLOBody(request.body, channel)
   // 输出额度收敛到安全上限（见 TRAE_MAX_COMPLETION_TOKENS 的说明）。
   const requested = readNumber(body, 'max_tokens')
@@ -1099,7 +1100,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   let upstream: Response
   try {
-    upstream = await fetch(`${TRAE_AGENT_HOST}${TRAE_CHAT_PATH}`, {
+    upstream = await credentialFetch(`${TRAE_AGENT_HOST}${TRAE_CHAT_PATH}`, {
       method: 'POST',
       headers: await traeSOLOHeaders(credential, true),
       body: JSON.stringify(body),
@@ -1135,9 +1136,12 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 /** 模型 id → 所属通道（`chat` 时用它选对 `function`）。 */
 const cachedModelChannels = new Map<string, string>()
 
-/** 目录缓存（isolate 内存；Workers 没有持久磁盘）。 */
-let cachedModels: ProviderModel[] | undefined
-let cachedModelsAt = 0
+/**
+ * 目录缓存（isolate 内存；Workers 没有持久磁盘）。
+ * PR6：按账号 uid 分键，模块级单槽缓存会跨账号串话（A 的目录/通道
+ * 被 B 使用）。兜底结果不入缓存，下次仍尝试远端。
+ */
+const cachedModelsByUid = new Map<string, { models: ProviderModel[]; at: number }>()
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000
 
 /**
@@ -1162,11 +1166,12 @@ const MODEL_CACHE_TTL_MS = 30 * 60 * 1000
  */
 async function listModels(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderModel[]> {
   const now = Date.now()
-  if (cachedModels !== undefined && now - cachedModelsAt < MODEL_CACHE_TTL_MS) return cachedModels
+  const cached = cachedModelsByUid.get(credential.uid)
+  if (cached !== undefined && now - cached.at < MODEL_CACHE_TTL_MS) return cached.models
 
   let payload: unknown
   try {
-    const res = await fetch(`${TRAE_AGENT_HOST}${TRAE_BATCH_MODELS_PATH}`, {
+    const res = await credentialFetch(`${TRAE_AGENT_HOST}${TRAE_BATCH_MODELS_PATH}`, {
       method: 'POST',
       headers: await traeSOLOHeaders(credential, false),
       body: JSON.stringify({
@@ -1203,7 +1208,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
   // 记录通道归属，供 chat 选择正确的 `function`。
   for (const model of models) {
-    if (model.channel !== undefined) cachedModelChannels.set(model.id, model.channel)
+    if (model.channel !== undefined) cachedModelChannels.set(`${credential.uid}\u0000${model.id}`, model.channel)
   }
 
   const providerModels: ProviderModel[] = models.map((model) => ({
@@ -1223,8 +1228,8 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
     isFree: false,
   }))
 
-  cachedModels = providerModels
-  cachedModelsAt = now
+  if (cachedModelsByUid.size >= 32) cachedModelsByUid.clear()
+  cachedModelsByUid.set(credential.uid, { models: providerModels, at: now })
   return providerModels
 }
 
@@ -1467,7 +1472,7 @@ async function postUgJson(
   signal: AbortSignal,
 ): Promise<TraePostResult> {
   try {
-    const res = await fetch(`${TRAE_UG_HOST}${path}`, {
+    const res = await credentialFetch(`${TRAE_UG_HOST}${path}`, {
       method: 'POST',
       headers: await traeCheckinHeaders(credential),
       body,
@@ -1738,7 +1743,7 @@ async function refresh(credential: ProviderCredential, signal: AbortSignal): Pro
 
   let res: Response
   try {
-    res = await fetch(`${TRAE_OAUTH_HOST}${TRAE_EXCHANGE_PATH}`, {
+    res = await credentialFetch(`${TRAE_OAUTH_HOST}${TRAE_EXCHANGE_PATH}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2466,7 +2471,7 @@ async function traePostJson(
 ): Promise<TraeJsonResult> {
   let res: Response
   try {
-    res = await fetcher(url, {
+    res = await guardedFetcher(fetcher)(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

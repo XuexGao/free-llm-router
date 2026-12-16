@@ -59,6 +59,18 @@ const MAX_SOURCE_CHARS = 20_000
 const DEFAULT_HEAP = 16 * 1024 * 1024
 /** Python 栈。 */
 const DEFAULT_STACK = 8 * 1024
+/**
+ * 执行预算（PR3）：循环/函数入口插桩 tick 计数 + 墙钟检查。
+ *
+ * MicroPython 无 settrace、wasm 同步执行无法从 JS 中断，
+ * 故预算只能靠源码插桩在 Python 侧自检（见 instrumentPythonSource）。
+ * 12 万次 tick 约对应工具说明里的「10 万次基本操作」量级并留余量；
+ * tick 本身有函数调用成本，上限再高死循环要烧近一秒才触发。
+ */
+const MAX_TICKS = 120_000
+const MAX_WALL_MS = 2_000
+/** wasm 内存硬上限：堆 16 MiB 之外不许无限 grow 吃掉 Worker 内存。 */
+const MAX_WASM_BYTES = 64 * 1024 * 1024
 
 /** 一次执行的结果。 */
 export interface PyRunResult {
@@ -96,6 +108,114 @@ export interface PyRuntime {
   run: (source: string) => PyRunResult
 }
 
+
+/**
+ * 给用户 Python 源码插桩执行预算检查点（PR3）。
+ *
+ * 在每个 `while`/`for` 循环体首行与每个 `def` 函数体首行插入
+ * `__mpy_tick()`；单行复合语句（`while True: pass`）拆成两行再插。
+ *
+ * ⚠️ 这是**文本级**变换，不是 AST：多行字符串内不插（粗粒度跟踪
+ * 三引号状态），括号续行内的伪 header 不插。绕过方式存在
+ * （如推导式大循环靠 range 上限兜底、单条重表达式靠堆上限），
+ * 目标是挡住最常见的死循环/大循环，不是形式化沙箱。
+ */
+export function instrumentPythonSource(source: string): string {
+  const lines = source.split('\n')
+  const out: string[] = []
+  let triple: string | undefined
+  let bracketDepth = 0
+
+  const countTriple = (line: string, quote: string): number => {
+    let n = 0
+    let idx = line.indexOf(quote)
+    while (idx >= 0) {
+      if (line[idx - 1] !== '\\') n += 1
+      idx = line.indexOf(quote, idx + quote.length)
+    }
+    return n
+  }
+  const updateTriple = (line: string): void => {
+    for (const quote of ['"""', "'''"]) {
+      if (triple === undefined && countTriple(line, quote) % 2 === 1) triple = quote
+      else if (triple === quote && countTriple(line, quote) % 2 === 1) triple = undefined
+    }
+  }
+  const updateBrackets = (line: string): void => {
+    let quote = ''
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i] as string
+      if (quote !== '') {
+        if (ch === '\\') i += 1
+        else if (ch === quote) quote = ''
+        continue
+      }
+      if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '#') break
+      else if ('([{'.includes(ch)) bracketDepth += 1
+      else if (')]}'.includes(ch)) bracketDepth = Math.max(0, bracketDepth - 1)
+    }
+  }
+  /** 找 header 的冒号位置（括号深度 0、非 :=、不在字符串/注释里）。 */
+  const headerColon = (line: string): number => {
+    let depth = 0
+    let quote = ''
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i] as string
+      if (quote !== '') {
+        if (ch === '\\') i += 1
+        else if (ch === quote) quote = ''
+        continue
+      }
+      if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '#') return -1
+      else if ('([{'.includes(ch)) depth += 1
+      else if (')]}'.includes(ch)) depth -= 1
+      else if (ch === ':' && depth === 0 && line[i + 1] !== '=') return i
+    }
+    return -1
+  }
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx] as string
+    const inTripleBefore = triple !== undefined
+    const depthBefore = bracketDepth
+    updateTriple(line)
+    updateBrackets(line)
+
+    const header = /^([ \t]*)(while|for|def|async[ \t]+def)\b/.exec(line)
+    if (header === null || inTripleBefore || depthBefore > 0) {
+      out.push(line)
+      continue
+    }
+    const indent = header[1] as string
+    const unit = indent.includes('\t') ? '\t' : '    '
+    const colon = headerColon(line)
+    if (colon < 0) {
+      out.push(line)
+      continue
+    }
+    const rest = line.slice(colon + 1).trim()
+    if (rest !== '' && !rest.startsWith('#')) {
+      // 单行复合语句：拆开，tick 与原语句同行（分号连接，语义不变）
+      out.push(`${line.slice(0, colon + 1)}`)
+      out.push(`${indent}${unit}__mpy_tick(); ${rest}`)
+      continue
+    }
+    out.push(line)
+    // 下一非空行必须是更深缩进的语句体，否则是语法错误代码，不插桩
+    let next = idx + 1
+    while (next < lines.length && (lines[next] as string).trim() === '') next += 1
+    if (next < lines.length) {
+      const nextIndent = /^([ \t]*)/.exec(lines[next] as string)?.[1] ?? ''
+      if (nextIndent.length > indent.length) {
+        out.push(`${indent}${unit}__mpy_tick()`)
+      }
+    }
+  }
+  return out.join('\n')
+}
+
 /**
  * 创建一个运行时。
  *
@@ -109,9 +229,9 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
   let memory: WebAssembly.Memory | undefined
   let exports: PyExports | undefined
 
-  const appendOutput = (text: string): void => {
-    if (text === '') return
-    outputChars += text.length
+  const appendOutput = (text: string, countedChars = text.length): void => {
+    if (countedChars === 0) return
+    outputChars += countedChars
     // ⚠️ 超限后**继续丢弃**而不是抛错：抛错会掩盖真正的程序错误，
     // 而用户此刻更想知道「输出被截断了」。
     if (outputChars <= MAX_OUTPUT_CHARS) output.push(text)
@@ -304,6 +424,9 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
       /** 内存增长：把请求的字节数换算成页数并 grow 导出的 memory。 */
       emscripten_resize_heap: (requestedSize: number): number => {
         if (memory === undefined) return 0
+        // 硬上限：超过直接拒绝增长（Python 侧表现为 MemoryError），
+        // 不让单个脚本把 Worker 的 128 MB 吃满。
+        if (requestedSize > MAX_WASM_BYTES) return 0
         const current = memory.buffer.byteLength
         if (requestedSize <= current) return 1
         const pages = Math.ceil((requestedSize - current) / 65536)
@@ -352,10 +475,19 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
         }
         view.setUint32(nwrittenPtr, total, true)
         if (total > 0) {
-          const merged = new Uint8Array(total)
+          // 单次 fd_write 只拷贝输出预算内剩余部分：print 一个几十 MB
+          // 的字符串不该先整段复制进 JS 内存再截断。计数仍按总量记，
+          // 截断提示里的总长才真实。
+          const cap = Math.max(0, MAX_OUTPUT_CHARS - outputChars) + 1024
+          const merged = new Uint8Array(Math.min(total, cap))
           let offset = 0
-          for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.length }
-          appendOutput(new TextDecoder().decode(merged))
+          for (const chunk of chunks) {
+            if (offset >= merged.length) break
+            const slice = chunk.subarray(0, merged.length - offset)
+            merged.set(slice, offset)
+            offset += slice.length
+          }
+          appendOutput(new TextDecoder().decode(merged), total)
         }
         // ⚠️ fd 2 是 stderr：也收进输出（模型写错语法时 traceback 在那），
         // 但不加前缀 —— 加前缀会污染用户看到的程序输出。
@@ -399,7 +531,7 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
   }
 
   /** 把一段源码交给 MicroPython 执行（内部用，含哨兵协议）。 */
-  function execute(source: string): PyRunResult {
+  function execute(source: string, budgeted = false): PyRunResult {
     output = []
     outputChars = 0
 
@@ -412,13 +544,41 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
      *
      * ⇒ 用 try/except 把异常类型与消息**打印成一行哨兵**带回 JS。
      */
-    const wrapped = [
-      `__mpy_src = ${JSON.stringify(source)}`,
-      'try:',
-      "    exec(compile(__mpy_src, '<tool>', 'exec'), {'__name__': '__main__'})",
-      'except Exception as __mpy_e:',
-      "    print('\\u0001MPYERR' + type(__mpy_e).__name__ + ': ' + str(__mpy_e))",
-    ].join('\n')
+    const wrapped = budgeted
+      ? [
+          'import time as __mpy_time',
+          '__mpy_state = [0, __mpy_time.ticks_ms()]',
+          'def __mpy_tick():',
+          '    __mpy_state[0] += 1',
+          `    if __mpy_state[0] > ${MAX_TICKS}:`,
+          "        raise RuntimeError('Python 执行预算超限：循环/调用次数过多，请缩小规模或分块处理')",
+          '    if __mpy_state[0] % 1024 == 0:',
+          '        __mpy_diff = getattr(__mpy_time, "ticks_diff", None)',
+          '        __mpy_elapsed = __mpy_diff(__mpy_time.ticks_ms(), __mpy_state[1]) if __mpy_diff else __mpy_time.ticks_ms() - __mpy_state[1]',
+          `        if __mpy_elapsed > ${MAX_WALL_MS}:`,
+          "            raise RuntimeError('Python 执行预算超限：运行时间过长，请缩小规模或分块处理')",
+          'def __mpy_range(*__mpy_args):',
+          '    __mpy_r = range(*__mpy_args)',
+          '    if len(__mpy_r) > 1000000:',
+          "        raise RuntimeError('Python 执行预算超限：range 长度超过 1000000，请分块处理')",
+          '    return __mpy_r',
+          'def __mpy_pow(__mpy_base, __mpy_exp, __mpy_mod=None):',
+          '    if __mpy_mod is None and isinstance(__mpy_exp, int) and __mpy_exp > 10000 and abs(__mpy_base) > 1:',
+          "        raise RuntimeError('Python 执行预算超限：幂指数过大')",
+          '    return pow(__mpy_base, __mpy_exp) if __mpy_mod is None else pow(__mpy_base, __mpy_exp, __mpy_mod)',
+          `__mpy_src = ${JSON.stringify(instrumentPythonSource(source))}`,
+          'try:',
+          "    exec(compile(__mpy_src, '<tool>', 'exec'), {'__name__': '__main__', '__mpy_tick': __mpy_tick, 'range': __mpy_range, 'pow': __mpy_pow})",
+          'except Exception as __mpy_e:',
+          "    print('\\u0001MPYERR' + type(__mpy_e).__name__ + ': ' + str(__mpy_e))",
+        ].join('\n')
+      : [
+          `__mpy_src = ${JSON.stringify(source)}`,
+          'try:',
+          "    exec(compile(__mpy_src, '<tool>', 'exec'), {'__name__': '__main__'})",
+          'except Exception as __mpy_e:',
+          "    print('\\u0001MPYERR' + type(__mpy_e).__name__ + ': ' + str(__mpy_e))",
+        ].join('\n')
 
     const runtime = exports as PyExports
     const code = writeString(wrapped)
@@ -475,7 +635,7 @@ export function createPyRuntime(module: WebAssembly.Module, heapBytes = DEFAULT_
       }
 
       // 真正的执行逻辑在 execute() 里（它同时被补全层复用）
-      return execute(source)
+      return execute(source, true)
     },
   }
 }

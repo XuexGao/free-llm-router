@@ -50,6 +50,8 @@ export interface Env {
    * 413 错误**，而不是在上游被拒（那里的报错通常与体积无关、极难归因）。
    */
   MAX_REQUEST_BYTES?: string
+  /** 构建版本标记（部署时以 --var BUILD_SHA:<git sha> 注入，/healthz 回显）。 */
+  BUILD_SHA?: string
 }
 
 /** CN 域默认上游（与 Go 侧 `internal/upstream/client.go:693-695` 一致）。 */
@@ -160,9 +162,32 @@ export interface UpstreamBases {
 }
 
 export function resolveUpstream(env: Env): UpstreamBases {
+  // ⚠️ 上游 base 必须 HTTPS（本地 mock 可用 loopback HTTP）：
+  // 带凭据的请求打到 HTTP 等于明文外发 token。配置不合规直接抛错
+  // （fail-closed），不静默回落默认值掩盖配置错误。
+  // 校验实现与出站重定向边界共用一份（providers/outbound.ts），
+  // 但 env.ts 不能 import providers（循环依赖），故这里内联同判据；
+  // 两处判据必须一致：https，或 http+loopback。
+  const check = (raw: string, label: string): string => {
+    let url: URL
+    try {
+      url = new URL(raw)
+    } catch {
+      throw new Error(`${label} 不是合法 URL：${raw}`)
+    }
+    const host = url.hostname.toLowerCase()
+    const loopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+    if (url.username !== '' || url.password !== '') {
+      throw new Error(`${label} 不得包含 userinfo（凭据不应写进 URL）`)
+    }
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+      throw new Error(`${label} 必须是 HTTPS（本地 mock 可用 loopback HTTP）：${raw}`)
+    }
+    return raw.replace(/\/+$/, '')
+  }
   return {
-    chat: parseString(env.UPSTREAM_CHAT_BASE, DEFAULT_UPSTREAM.chat),
-    billing: parseString(env.UPSTREAM_BILLING_BASE, DEFAULT_UPSTREAM.billing),
-    web: parseString(env.UPSTREAM_WEB_BASE, DEFAULT_UPSTREAM.web),
+    chat: check(parseString(env.UPSTREAM_CHAT_BASE, DEFAULT_UPSTREAM.chat), 'UPSTREAM_CHAT_BASE'),
+    billing: check(parseString(env.UPSTREAM_BILLING_BASE, DEFAULT_UPSTREAM.billing), 'UPSTREAM_BILLING_BASE'),
+    web: check(parseString(env.UPSTREAM_WEB_BASE, DEFAULT_UPSTREAM.web), 'UPSTREAM_WEB_BASE'),
   }
 }

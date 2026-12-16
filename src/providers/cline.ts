@@ -73,6 +73,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { credentialFetch, guardedFetcher } from './outbound.js'
 
 // ─────────────────────────── 协议常量 ───────────────────────────
 
@@ -851,7 +852,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
   const recommendedPromise = (async (): Promise<RecommendedModels> => {
     try {
-      const res = await fetch(`${API_BASE}${RECOMMENDED_MODELS_PATH}`, {
+      const res = await credentialFetch(`${API_BASE}${RECOMMENDED_MODELS_PATH}`, {
         method: 'GET',
         // 该端点**不需要认证**（实测匿名 200），故只带身份头。
         headers: { Accept: 'application/json', ...CLIENT_HEADERS },
@@ -870,7 +871,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
   const modelsPromise = (async (): Promise<string[]> => {
     try {
-      const res = await fetch(`${API_BASE}${MODELS_PATH}`, {
+      const res = await credentialFetch(`${API_BASE}${MODELS_PATH}`, {
         method: 'GET',
         headers: clineHeaders(token),
         signal: AbortSignal.any([signal, AbortSignal.timeout(MODELS_TIMEOUT_MS)]),
@@ -936,7 +937,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   const token = accessTokenOf(credential)
   const body: Record<string, unknown> = { ...request.body, model: request.model, stream: true }
 
-  const res = await fetch(`${API_BASE}${CHAT_PATH}`, {
+  const res = await credentialFetch(`${API_BASE}${CHAT_PATH}`, {
     method: 'POST',
     headers: clineHeaders(token, {
       'Content-Type': 'application/json',
@@ -1137,7 +1138,7 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     })
   }
   const token = accessTokenOf(credential)
-  const res = await fetch(
+  const res = await credentialFetch(
     `${API_BASE}/api/v1/users/${encodeURIComponent(accountId)}/balance`,
     {
       method: 'GET',
@@ -1249,7 +1250,7 @@ async function refresh(credential: ProviderCredential, signal: AbortSignal): Pro
 
   let res: Response
   try {
-    res = await fetch(`${API_BASE}${REFRESH_PATH}`, {
+    res = await credentialFetch(`${API_BASE}${REFRESH_PATH}`, {
       method: 'POST',
       // ⚠️ **不带 `Authorization`**：续期只认 body 里的 `refreshToken`（参考
       // `src/cline-auth.ts:395-405` 的请求头就是 Content-Type + Accept +
@@ -1412,7 +1413,7 @@ export async function requestClineDeviceAuthorization(
   options: ClineLoginOptions = {},
 ): Promise<ClineDeviceAuthorization> {
   const fetcher = options.fetcher ?? fetch
-  const res = await fetcher(`${WORKOS_BASE}${DEVICE_AUTHORIZATION_PATH}`, {
+  const res = await guardedFetcher(fetcher)(`${WORKOS_BASE}${DEVICE_AUTHORIZATION_PATH}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ client_id: WORKOS_CLIENT_ID }).toString(),
@@ -1505,7 +1506,7 @@ export async function pollClineDeviceTokenOnce(
   options: ClineLoginOptions = {},
 ): Promise<ClineDevicePollOutcome> {
   const fetcher = options.fetcher ?? fetch
-  const res = await fetcher(`${WORKOS_BASE}${DEVICE_AUTHENTICATE_PATH}`, {
+  const res = await guardedFetcher(fetcher)(`${WORKOS_BASE}${DEVICE_AUTHENTICATE_PATH}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -1587,7 +1588,7 @@ export async function registerClineTokens(
   options: ClineLoginOptions = {},
 ): Promise<unknown> {
   const fetcher = options.fetcher ?? fetch
-  const res = await fetcher(`${API_BASE}${REGISTER_PATH}`, {
+  const res = await guardedFetcher(fetcher)(`${API_BASE}${REGISTER_PATH}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

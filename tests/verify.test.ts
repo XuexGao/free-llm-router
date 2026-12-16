@@ -18,27 +18,32 @@ import assert from 'node:assert/strict'
 
 import { CLAIM_POLL_ATTEMPTS, CLAIM_POLL_GAP_MS } from '../src/taskrunner/verify.ts'
 import { planByName, planGrowth, zeroCostActions } from '../src/taskrunner/plans.ts'
-import { registeredActions } from '../src/taskrunner/actions.ts'
 import { NEEDS_REAL_CHAT, registeredActions } from '../src/taskrunner/actions.ts'
-import { effectiveAccessToken, needsCredentialFetch } from '../src/taskrunner/steps.ts'
+import { sanitizeRunContext } from '../src/taskrunner/steps.ts'
 import type { Env } from '../src/env.ts'
 
-// ─────────────────── Cron 空令牌的凭据补取 ───────────────────
+// ─────────────────── 任务上下文不存令牌（PR2） ───────────────────
 //
-// 这两个判据对应的是一次**静默故障**：Cron 扇出刻意传空令牌（省 10ms CPU），
-// 而 DO 若无条件把它当 Bearer 发出去，所有上游请求都回 401 ——
-// 自动任务从未真正执行，自动签到自然从未生效。实测证据见
-// `steps.ts` 里 `needsCredentialFetch` 的说明（线上 `/admin/tasks/status`）。
+// 上下文持久化在 DO storage 里，带 accessToken 等于明文存盘。
+// sanitizeRunContext 负责剥掉令牌（含存量旧状态），每步现取凭据。
 
-test('⚠️ Cron 的空令牌必须触发凭据补取（否则所有动作 401）', () => {
-  assert.equal(needsCredentialFetch(''), true, '空串必须触发补取')
-  assert.equal(needsCredentialFetch('real-token'), false, '有令牌时不该多一次 DO 往返')
+test('🔴 任务上下文清洗必须剥掉 accessToken（存量旧状态兼容）', () => {
+  const clean = sanitizeRunContext({
+    uid: 'u1', nickname: 'n', realm: 'cn', accessToken: 'secret-token',
+  })
+  assert.deepEqual(clean, { uid: 'u1', nickname: 'n', realm: 'cn' })
+  assert.ok(!JSON.stringify(clean).includes('secret-token'), '清洗后不得残留令牌')
 })
 
-test('⚠️ 补取的令牌必须真的被用上；取不到时保持空串（如实 401，不编造）', () => {
-  assert.equal(effectiveAccessToken('', 'fetched'), 'fetched', '补取成功必须替换掉空串')
-  assert.equal(effectiveAccessToken('', ''), '', '无凭据时保持空串，让上游如实回 401')
-  assert.equal(effectiveAccessToken('explicit', 'fetched'), 'explicit', '显式令牌优先，不被覆盖')
+test('⚠️ 上下文缺 uid/realm 视为损坏（返回 undefined，不编造）', () => {
+  assert.equal(sanitizeRunContext({ nickname: 'n', realm: 'cn' }), undefined)
+  assert.equal(sanitizeRunContext({ uid: 'u1', nickname: 'n' }), undefined)
+  assert.equal(sanitizeRunContext(null), undefined)
+  assert.deepEqual(
+    sanitizeRunContext({ uid: 'u1', realm: 'global' }),
+    { uid: 'u1', nickname: '', realm: 'global' },
+    'nickname 缺失可兜底为空串',
+  )
 })
 
 // ─────────────────── 回读参数 ───────────────────

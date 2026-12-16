@@ -145,6 +145,34 @@ export const CODEBUDDY_CLIENT_VERSION = '4.12.2'
  */
 export const CLIENT_VERSION_INTL = '5.9.4'
 
+/**
+ * 指纹/版本集中登记表（PR6，最小侵入）。
+ *
+ * 各 provider 文件仍保留其协议常量（避免大面积搬移与循环 import），
+ * 但腾讯系四套指纹的版本口径在此一处登记；新增/升版时先改这里，
+ * 契约测试会核对登记值与实际导出常量一致，防止散落漂移。
+ */
+export const FINGERPRINT_REGISTRY = {
+  buddy: {
+    clientVersion: CLIENT_VERSION,
+    cliVersion: CLI_VERSION,
+    desktopVersion: DESKTOP_VERSION,
+    desktopCliVersion: DESKTOP_CLI_VERSION,
+    codebuddyVersion: CODEBUDDY_CLIENT_VERSION,
+    codebuddyUserAgent: CODEBUDDY_USER_AGENT,
+    machineId: 'per-account-derived',
+  },
+  workbuddy: {
+    clientVersion: CLIENT_VERSION_INTL,
+    machineId: 'per-account-derived',
+  },
+  mp: {
+    platform: 'mini_program',
+    ideType: 'WorkBuddy_MP',
+    machineId: 'per-account-derived',
+  },
+} as const
+
 /** 桌面端 UA（`desktop.go:43`）。 */
 export function desktopUserAgent(): string {
   return `WorkBuddy/${DESKTOP_VERSION} WorkBuddy/${DESKTOP_VERSION} CLI/${DESKTOP_CLI_VERSION}`
@@ -179,8 +207,16 @@ export async function deriveDeviceId(uid: string, salt: string): Promise<string>
   return out
 }
 
-/** mp 指纹的 machineId 是**硬编码常量**（Go 侧 `school.go:113-116`）。 */
-export const MP_MACHINE_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f901234'
+/**
+ * mp machineId 按账号稳定派生（PR6）。
+ *
+ * 旧实现是全账号共用的硬编码常量：多账号在上游看来是同一台设备，
+ * 是可聚类的关联信号。派生值保持 32 位 hex 形态（与旧常量同长），
+ * 同账号恒定、不同账号不同。
+ */
+export async function deriveMpMachineId(uid: string): Promise<string> {
+  return (await deriveDeviceId(uid, 'mpmachine')).slice(0, 32)
+}
 
 /** 外观/主题任务用的固定资源键（Go 侧实测 `theme-tkmw7j`）。 */
 export const APPEARANCE_THEME_KEY = 'theme-tkmw7j'

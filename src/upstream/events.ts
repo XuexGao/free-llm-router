@@ -78,7 +78,8 @@ export function webFingerprint(input: { uid: string; machineId: string; now: num
 /**
  * mp 小程序公共指纹。
  *
- * ⚠️ `machineId` 是**硬编码常量**（不是派生值）—— 实测小程序侧就是这样下发的。
+ * ⚠️ `machineId` 必须由调用方按账号派生（`deriveMpMachineId`），
+ * 不再使用全账号共用的硬编码常量（PR6）。
  * `platform: "mini_program"` 与 `ideType: "WorkBuddy_MP"` 是判别的关键。
  */
 export function mpFingerprint(input: { uid: string; nickname: string; now: number; machineId: string }): Event {

@@ -69,6 +69,7 @@ import {
   toAnthropicToolChoice,
   withToolCacheBreakpoint,
 } from './anthropic.js'
+import { credentialFetch } from './outbound.js'
 
 // ─────────────────────────── 端点 ───────────────────────────
 
@@ -868,7 +869,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   let res: Response
   try {
-    res = await fetch(prepared.url, {
+    res = await credentialFetch(prepared.url, {
       method: 'POST',
       headers: prepared.headers,
       body: JSON.stringify(prepared.body),
@@ -947,7 +948,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
   const appVersion = credential.extras[EXTRA_APP_VERSION] ?? ZCODE_APP_VERSION_FALLBACK
   const url = `${ZCODE_CLIENT_CONFIGS_URL}?app_version=${encodeURIComponent(appVersion)}&platform=unknown`
   try {
-    const res = await fetch(url, {
+    const res = await credentialFetch(url, {
       method: 'GET',
       headers: buildZcodeHeaders(credential, {
         authorization: `Bearer ${credential.accessToken}`,
@@ -1114,7 +1115,7 @@ async function checkin(
   // ⚠️ 失败**不阻塞**：下一次调用会再补（参考实现同款处理）。
   for (const event of ['app_launch', 'app_daily_active']) {
     try {
-      await fetch(ZCODE_EVENT_REPORT_URL, {
+      await credentialFetch(ZCODE_EVENT_REPORT_URL, {
         method: 'POST',
         headers: buildZcodeHeaders(credential, { json: true }),
         body: JSON.stringify({
@@ -1164,7 +1165,7 @@ async function checkin(
     //（`zcode-upstream.ts:427-429`）。我第一版自作主张带了 Bearer，
     // 属于偏离官方口径 —— 带上会让上游把这次查询当成**已登录会话**的
     // 上下文处理，而官方的签到前查询本就在未登录语义下进行。
-    const preview = await fetch(previewUrl, {
+    const preview = await credentialFetch(previewUrl, {
       method: 'GET',
       headers: buildZcodeHeaders(credential, { json: false }),
       signal,
@@ -1201,7 +1202,7 @@ async function checkin(
   // ② 尝试领取。⚠️ 不带 captcha 头 —— 我们知道它会失败，
   //    但**如实发起**比直接抛「不可用」更诚实：上游若哪天放宽了校验，
   //    这里就自然开始工作，无需再改代码。
-  const res = await fetch(ZCODE_BILLING_CLAIM_URL, {
+  const res = await credentialFetch(ZCODE_BILLING_CLAIM_URL, {
     method: 'POST',
     // ⚠️ 领取同样要用门控版本（低版本领取回 `1004 no permission`）
     headers: buildZcodeHeaders(credential, {
@@ -1248,7 +1249,7 @@ async function checkin(
 }
 
 async function balance(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderBalance> {
-  const res = await fetch(ZCODE_BILLING_BALANCE_URL, {
+  const res = await credentialFetch(ZCODE_BILLING_BALANCE_URL, {
     method: 'GET',
     headers: buildZcodeHeaders(credential, { authorization: `Bearer ${credential.accessToken}` }),
     signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
@@ -1478,7 +1479,7 @@ export function generateFlowSecret(): string {
 export async function startZcodeLogin(signal: AbortSignal): Promise<ZcodeLoginFlow> {
   const flowSecret = generateFlowSecret()
   const appVersion = ZCODE_APP_VERSION_FALLBACK
-  const res = await fetch(ZCODE_OAUTH_CLI_INIT_URL, {
+  const res = await credentialFetch(ZCODE_OAUTH_CLI_INIT_URL, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${flowSecret}`,
@@ -1540,7 +1541,7 @@ export async function pollZcodeLogin(
   const appVersion = ZCODE_APP_VERSION_FALLBACK
   let res: Response
   try {
-    res = await fetch(zcodeOauthCliPollUrl(flow.flowId), {
+    res = await credentialFetch(zcodeOauthCliPollUrl(flow.flowId), {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${flow.flowSecret}`,

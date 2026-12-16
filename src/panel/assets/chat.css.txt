@@ -1634,3 +1634,55 @@ button:disabled { opacity: .55; cursor: not-allowed; }
   .bubble h1 { font-size: 1.2em; }
   .model-btn { max-width: 52vw; }
 }
+
+
+/* PR7 可访问性与首屏修正 */
+:root {
+  --text-tertiary: #5f6368;
+  --accent-strong: #1d4ed8;
+  --danger: #b91c1c;
+  --warn: #92400e;
+  --ok: #166534;
+}
+html[data-theme='dark'] {
+  --text-tertiary: #b8bec7;
+  --danger: #fca5a5;
+  --warn: #fbbf24;
+  --ok: #86efac;
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme='light']) {
+    --text-tertiary: #b8bec7;
+    --danger: #fca5a5;
+    --warn: #fbbf24;
+    --ok: #86efac;
+  }
+}
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+}
+.boot-loading { padding: 24px; text-align: center; color: var(--text-secondary); }
+.app.sb-hidden .sidebar { visibility: hidden; }
+.icon-btn, .icon-btn.tiny, .send, .stop, .model-btn, .new-chat, .sb-link,
+.ghost-btn, .sample-chip, .code-copy, .act-btn, .att-remove {
+  min-width: 44px;
+  min-height: 44px;
+}
+.sb-item { min-height: 44px; }
+.model-item {
+  width: 100%; min-height: 44px; border: 0; background: transparent;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.image-viewer { position: relative; }
+.image-close {
+  position: absolute; top: 8px; right: 8px; z-index: 1;
+  background: var(--layer-1); color: var(--text-primary); font-size: 24px;
+}
+.stream-plain-tail { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+:focus-visible { outline: 3px solid var(--accent-strong); outline-offset: 2px; }
+.tok-str { color: #166534; }
+.tok-typ { color: #854d0e; }
+@media (max-width: 820px), (pointer: coarse) {
+  input, textarea, select { font-size: 16px !important; }
+}

@@ -86,15 +86,22 @@ import type { ProviderModel } from './providers/types.js'
 import type { LoginCredential } from './upstream/auth.js'
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
 import { handleResponses } from './gateway/responses.js'
+import { loginCallbackPage, parseCodeArtsCallbackQuery } from './login/callback-page.js'
+import { peekModel } from './gateway/peek-model.js'
+import type { BackupSnapshot } from './store/db.js'
+export { parseCodeArtsCallbackQuery } from './login/callback-page.js'
 import { handleCountTokens, handleMessages } from './gateway/messages.js'
 import { handleChatCompletions, isAuthLikeFailure } from './gateway/server.js'
 import {
   type AuthResult,
   type SubkeyContext,
+  authFailureGate,
   authenticate,
+  clearAuthFailuresFor,
   clientIpOf,
   clientKeyOf,
-  countUse,
+  noteAuthFailure,
+  reserveQuota,
 } from './gateway/authz.js'
 import { modelAllowed } from './store/apikeys.js'
 import {
@@ -180,6 +187,8 @@ import {
   PROVIDERS,
 } from './providers/index.js'
 import { splitModelName, ProviderError, type ProviderCredential } from './providers/types.js'
+import { runBatchedWithBudget } from './cron-batch.js'
+import { refreshAndPersist } from './providers/refresh-service.js'
 import {
   AGGREGATE_AUTO,
   AGGREGATE_PROVIDER_ID,
@@ -215,7 +224,7 @@ import {
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
-import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders, chatAsset, chatSecurityHeaders } from './panel/index.js'
+import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders, chatAsset, chatSecurityHeaders, staticAssetResponse } from './panel/index.js'
 import { handleChatApi } from './chat/api.js'
 import { ChatStoreDO } from './chat/ChatStoreDO.js'
 
@@ -376,10 +385,12 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
 }
 
 /** 校验 Bearer 密钥。未配置 `API_KEY` 时**拒绝一切**（fail-closed，不 fail-open）。 */
-async function authorized(request: Request, env: Env): Promise<boolean> {
+type AuthorizedResult = { ok: true } | { ok: false; retryAfterMs?: number }
+
+async function authorized(request: Request, env: Env): Promise<AuthorizedResult> {
   const expected = env.API_KEY
   // ⚠️ fail-closed：没配密钥就是配置错误，不能静默放行。
-  if (expected === undefined || expected === '') return false
+  if (expected === undefined || expected === '') return { ok: false }
 
   // ## ⚠️ 必须同时接受 `x-api-key`（黑盒排查实测，2026-11-27）
   //
@@ -392,10 +403,26 @@ async function authorized(request: Request, env: Env): Promise<boolean> {
   // 支持 `x-api-key`。改成与 `clientKeyOf` 同口径：优先 Authorization，
   // 没有才用 x-api-key；两个都给且不同则拒绝（不允许「任选一个能过」）。
   const { key, conflict } = clientKeyOf(request)
-  if (conflict) return false
+  const ip = clientIpOf(request)
+  if (conflict) {
+    await noteAuthFailure(env, ip)
+    return { ok: false }
+  }
   const provided = key
   // 即使 provided 为空也执行比较，保持耗时形状
-  return await constantTimeEqual(provided, expected)
+  if (await constantTimeEqual(provided, expected)) {
+    // 主密钥命中不受失败限速拖累（持有者不被同 IP 攻击者锁在门外），
+    // 并清掉该 IP 的失败计数。
+    if (ip !== '') await clearAuthFailuresFor(env, ip)
+    return { ok: true }
+  }
+  if (provided === '') return { ok: false }
+  // 失败限速（PR3）：已限速回 429 且不再记录（窗口自然排空）；
+  // 未限速记录本次失败后回 401。
+  const gate = await authFailureGate(env, ip)
+  if (gate.limited) return { ok: false, retryAfterMs: gate.retryAfterMs }
+  await noteAuthFailure(env, ip)
+  return { ok: false }
 }
 
 /** 路由处理。 */
@@ -423,6 +450,7 @@ async function authorized(request: Request, env: Env): Promise<boolean> {
 async function withRefreshRetry<T>(
   env: Env,
   pool: DurableObjectStub<AccountPoolDO>,
+  realm: string,
   providerId: string,
   credential: ProviderCredential,
   call: (credential: ProviderCredential) => Promise<T>,
@@ -464,8 +492,12 @@ async function withRefreshRetry<T>(
     const provider = findProvider(providerId)
     if (provider?.refresh === undefined) throw error
 
-    const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
-    await pool.putCredential(credential.uid, fresh, Date.now())
+    // ⚠️ 走续期统一入口（单飞 + 重读比对 + DO 租约），不要裸调 refresh：
+    // 目录路径与网关/cron 并发时，同一把一次性 RT 会被消费多次。
+    const fresh = await refreshAndPersist({
+      pool, realm, providerId, credential,
+      refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+    })
     console.warn(`[refresh] ${providerId} 续期成功，已回写凭据`)
     return { credential: fresh, value: await call(fresh) }
   }
@@ -637,7 +669,7 @@ async function persistProviderCredential(
     { uid: storageUid, nickname: finalCredential.nickname, realm, provider: providerId },
     now,
   )
-  await pool.revive(storageUid, now)
+  await pool.revive(storageUid, now, undefined, true)
   await pool.putCredential(storageUid, finalCredential, now)
   return { done: true, provider: providerId, uid: storageUid, nickname: finalCredential.nickname, realm }
 }
@@ -766,64 +798,31 @@ function sessionNumber(payload: Record<string, unknown>, key: string): number | 
 }
 
 /**
- * 渲染**浏览器回跳登录**的结果页（codearts 与 trae 共用）。
+ * 终态落盘前的**原子 claim**：消费掉登录会话（读出即删），防并发双轮询
+ * 重复落盘、回调材料被重放消费。返回 undefined 表示已被别的请求消费。
  *
- * ## 为什么是**纯静态 HTML**
- *
- * 页面必须**不带任何脚本**：面板的 CSP 是 `default-src 'none'; script-src 'self'`，
- * 而这里复用同一套安全头（`securityHeaders()`）。要放脚本就得放开
- * `unsafe-inline`，那等于放弃 XSS 防护（`src/panel/index.ts` 的原注释）。
- * 用户只需要「看一眼说明 + 点回面板」，静态 HTML 完全够用。
- *
- * ⚠️ 所有插值都经 `escapeHtml`：`detail` 可能包含**上游原文**
- * （如 ticket 端点返回的错误文案），不转义就是反射型 XSS。
- *
- * ## ⚠️ 为什么两家必须共用（而不是各写一份）
- *
- * codearts 与 trae 的回调页做的是**同一件事**（告诉用户「回面板去，凭据由面板
- * 写」），差异只有标题与说明文字。各写一份必然漂移 —— 上一轮 codearts 的页面
- * 就出现过「文案说有脚本、实际没有」这种只有一处改到的问题。
- * 故这里只保留**一个**渲染函数，两家传不同文案。
+ * ⚠️ claim 后落盘失败必须把载荷 save 回去（见 restoreLoginSession），
+ * 否则一次瞬时失败就让用户整轮登录作废 —— 原有「落盘成功才清会话」
+ * 的重试语义要保留，claim 只是把删除提前到落盘之前并原子化。
  */
-function loginCallbackPage(input: {
-  status: number
-  ok: boolean
-  title: string
-  detail: string
-}): Response {
-  const color = input.ok ? '#1a7f37' : '#b42318'
-  const body = `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escapeHtml(input.title)}</title>
-</head>
-<body style="margin:0;padding:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,'Segoe UI',sans-serif">
-<main style="max-width:640px;margin:12vh auto;padding:28px 32px;background:#161b22;border:1px solid #30363d;border-radius:12px">
-<h1 style="margin:0 0 12px;font-size:20px;color:${color}">${escapeHtml(input.title)}</h1>
-<p style="margin:0 0 18px;line-height:1.7;font-size:14px;color:#c9d1d9">${escapeHtml(input.detail)}</p>
-<p style="margin:0 0 8px;line-height:1.7;font-size:14px;color:#8b949e">
-凭据由<b>面板</b>负责写入（本页不写任何凭据）。请回到面板查看结果，无需关闭本页。
-</p>
-<p style="margin:18px 0 0"><a href="/panel/" style="color:#58a6ff;font-size:14px">返回管理面板</a></p>
-</main>
-</body>
-</html>`
-  return new Response(body, {
-    status: input.status,
-    headers: { ...securityHeaders(), 'content-type': 'text/html; charset=utf-8' },
-  })
+async function claimLoginSession(
+  pool: DurableObjectStub<AccountPoolDO>,
+  state: string,
+  now: number,
+): Promise<Record<string, unknown> | undefined> {
+  const claimed = (await pool.consumeLoginSession(state, now)) as Record<string, unknown> | undefined
+  return claimed !== null && typeof claimed === 'object' ? claimed : undefined
 }
 
-/** HTML 转义（回调页会插入上游原文，必须转义）。 */
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
+/** claim 后落盘失败时把会话载荷恢复回去（保留原过期时刻）。 */
+async function restoreLoginSession(
+  pool: DurableObjectStub<AccountPoolDO>,
+  state: string,
+  payload: Record<string, unknown>,
+  now: number,
+): Promise<void> {
+  const expiresAt = sessionNumber(payload, 'expiresAt') ?? (now + 10 * 60 * 1000)
+  await pool.saveLoginSession(state, payload, expiresAt).catch(() => {})
 }
 
 /**
@@ -856,72 +855,6 @@ function escapeHtml(text: string): string {
  *   它既读回这里的结果、也能自己再打一次 ticket 端点。
  * 这样即使 `waitUntil` 被 Worker 提前回收（它只是尽力而为），登录也不会失败。
  */
-/**
- * 从华为回调的 query 里解出 `state` 与 `secret`（**纯函数**）。
- *
- * ## ⚠️ 为什么必须抽出来（而不是留在回调处理器里）
- *
- * 「手动粘贴回调链接」那条路径（`/admin/providers/login/submit-callback`）也要
- * 解析**同一种** URL。若在那边再写一遍参数提取，就会出现两份实现 ——
- * 而本仓库反复踩过「同一个 bug 只修一半」（`parseSseLine` 那次最典型：
- * 一处容忍 `data:` 无空格、另一处不容忍，于是错误帧永远扫不到）。
- *
- * 故判据只此一份：回调处理器与手动提交都调它。
- *
- * ## 三种完成信号都要认（实测）
- *
- * 1. `?secret=<值>` —— 标准形态；
- * 2. `?fingerprint=<base64(URL)>` —— 解出内层 URL，从它的 query 取 token；
- *    ⚠️ 实测它**未必带 token**（可能只是 `/doer/login?...` 自身地址）；
- * 3. `?token=` / `access_token` / `accessToken` / `authCode` —— 直接回传。
- *
- * @returns `secret` 为**空串**表示「还没完成」（不是错误）
- */
-export function parseCodeArtsCallbackQuery(
-  search: URLSearchParams,
-): { state: string; secret: string; fingerprintToken: string } {
-  let state = search.get('state') ?? ''
-  let secret = search.get('secret') ?? ''
-
-  // ② `fingerprint` 内层 URL 的 token（解不出就留空，不当作错误）
-  let fingerprintToken = ''
-  const fingerprintRaw = search.get('fingerprint') ?? ''
-  if (fingerprintRaw !== '') {
-    try {
-      // Workers 里没有 Buffer，用 atob 解 base64（含 URL-safe 变体）
-      const normalized = fingerprintRaw.replaceAll('-', '+').replaceAll('_', '/')
-      const decoded = atob(normalized)
-      const inner = new URLSearchParams(new URL(decoded).search)
-      fingerprintToken = inner.get('token')
-        ?? inner.get('access_token')
-        ?? inner.get('accessToken')
-        ?? inner.get('authCode')
-        ?? ''
-    } catch {
-      // 解码失败：不当作错误（它可能只是我们看不懂的中间态），继续走 secret 分支
-    }
-  }
-
-  // ⚠️ 最坏情况：上游把 `?secret=` 直接拼在了已有 query 后面，
-  // 于是 state 变成 `"<state>?secret=<secret>"`。剥出来，否则两边都拿不到。
-  const questionMark = state.indexOf('?')
-  if (questionMark >= 0) {
-    const inner = new URLSearchParams(state.slice(questionMark + 1))
-    if (secret === '') secret = inner.get('secret') ?? ''
-    state = state.slice(0, questionMark)
-  }
-
-  // ③ 直接回传 token
-  const directToken = search.get('token')
-    ?? search.get('access_token')
-    ?? search.get('accessToken')
-    ?? search.get('authCode')
-    ?? ''
-  if (directToken !== '') secret = secret === '' ? directToken : secret
-
-  return { state, secret, fingerprintToken }
-}
-
 async function handleCodeArtsCallback(
   env: Env,
   ctx: ExecutionContext,
@@ -1016,6 +949,17 @@ async function handleCodeArtsCallback(
       ok: false,
       title: '登录会话不存在或已过期',
       detail: '会话有效期 10 分钟（浏览器耗时过久会过期）。请回到面板重新点「发起登录」。',
+    })
+  }
+
+  // ⚠️ 回调单次消费：已收到 secret/credential 时重复回跳（刷新、重放）
+  // 不得覆盖已有材料，更不能再触发一轮 ticket 换取。
+  if (sessionString(saved.payload, 'secret') !== '' || saved.payload['credential'] !== undefined) {
+    return loginCallbackPage({
+      status: 200,
+      ok: true,
+      title: '授权已收到，请回到面板',
+      detail: '本次登录的回调已经处理过了，无需重复操作。请切回管理面板查看结果。',
     })
   }
 
@@ -1227,6 +1171,16 @@ async function handleTraeCallback(
     })
   }
 
+  // ⚠️ 回调单次消费：已有 callback 材料时重复回跳不得覆盖（防重放）。
+  if (saved.payload['callback'] !== undefined) {
+    return loginCallbackPage({
+      status: 200,
+      ok: true,
+      title: '授权已收到，请回到面板',
+      detail: '本次登录的回调已经处理过了，无需重复操作。请切回管理面板查看结果。',
+    })
+  }
+
   // ⚠️ 从**拼好的 search** 重建相对 URL 交给 provider 解析：这样上面剥离出来的
   // `state?refreshToken=…` 形态也能被正常解出（provider 只关心凭证参数）。
   const parsed = parseTraeCallback(`/login/trae/callback?${search.toString()}`)
@@ -1415,86 +1369,6 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
  * 读不到 model 时返回空串（由调用方决定怎么处理 —— 不要在这里报错，
  * 因为「model 缺失」的真实报错应该由网关层给出更准确的文案）。
  */
-async function peekModel(request: Request): Promise<string> {
-  // ## 🔴 为什么不再 `request.clone().json()`（CPU 优化，2026-12-07）
-  //
-  // 用户报「用着用着就报 CPU 占用高」。实测（Node，同构 JSON）：
-  //
-  // | body 大小 | 完整解析一次 | 解析两次 |
-  // |---|---|---|
-  // | 64 KiB  | 0.45 ms | 0.90 ms |
-  // | 256 KiB | 1.23 ms | 2.47 ms |
-  // | 1 MiB   | **4.84 ms** | **9.68 ms** |
-  //
-  // 而这里**只是为了拿一个 `model` 字段**就把整个 body 解析一遍，紧接着
-  // `handleChatCompletions` 里的 `readJsonCapped` **又解析一遍**。
-  // 1 MiB 的请求（带图片/长上下文很常见）光这一步就吃掉 9.7 ms ——
-  // **几乎等于 Free 计划全部 10 ms CPU 预算**，后面还要转发、记账、渲染 SSE。
-  //
-  // ⇒ 改为**只读前 64 KiB 做轻量扫描**：`model` 是 OpenAI 协议的必填字段，
-  //   客户端几乎总是把它写在 body 最前面（我们的校验也要求它必填）。
-  //   扫不到就返回空串（后续 `readJsonCapped` 还会读到真实值并给出准确的 400）。
-  //
-  // ⚠️ 扫描失败**绝不能**影响正确性：这里只是「尽早知道模型名用于鉴权/记账」，
-  //   真正的一致性判据在 `handleChatCompletions` 里。
-  const PEEK_BYTES = 64 * 1024
-  try {
-    const reader = request.clone().body?.getReader()
-    if (reader === undefined) return ''
-    let received = 0
-    const chunks: Uint8Array[] = []
-    // 🔴 **绝不能 `await reader.cancel()`**（我踩过，2026-12-07）
-    //
-    // 实测：`request.clone()` 的 reader 在只读了一部分后调 `cancel()`，
-    // 这个 Promise **永不 resolve**（Node 上 3 秒超时实测挂住）。
-    // 后果不是「泄漏一点内存」，而是**每个对话请求直接卡死**。
-    //
-    // ⇒ 读够就 `break`，**不 cancel**：tee 的另一半由下游 `readJsonCapped`
-    //   完整消费，未读数据的清理交给 GC 与请求结束时的回收。
-    while (received < PEEK_BYTES) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value === undefined) continue
-      chunks.push(value)
-      received += value.length
-    }
-    // 拼接（只到上限附近，字节量很小）
-    const head = new Uint8Array(Math.min(received, PEEK_BYTES))
-    let offset = 0
-    for (const c of chunks) {
-      const take = Math.min(c.length, head.length - offset)
-      if (take <= 0) break
-      head.set(c.subarray(0, take), offset)
-      offset += take
-    }
-    // ⚠️ 用 `stream: true` 的 TextDecoder：多字节字符可能正好切在窗口边界，
-    // 不带它会产出 U+FFFD 并把后面的字段名一起搅掉。
-    const text = new TextDecoder().decode(head)
-    return scanModelField(text)
-  } catch {
-    return ''
-  }
-}
-
-/**
- * 从（可能是截断的）JSON 文本里扫出 `"model":"…"`。
- *
- * ⚠️ 用正则而不是 `JSON.parse`：截断的文本本来就不是合法 JSON，
- * 而我们要的只是**一个字段**，不必付出解析整棵树的代价。
- * 匹配失败返回空串 —— 调用方会退化成「先按无模型名鉴权」，
- * 真实校验仍在 `handleChatCompletions`。
- */
-function scanModelField(text: string): string {
-  const m = /"model"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)
-  if (m === null) return ''
-  try {
-    // 反转义（`\"` / `\\` / `\uXXXX` 等）
-    return JSON.parse(`"${m[1] ?? ''}"`) as string
-  } catch {
-    return m[1] ?? ''
-  }
-}
-
 /** 子密钥守卫的结果。 */
 interface V1Guard {
   /** 非 `undefined` 时应直接返回它（鉴权失败）。 */
@@ -1532,18 +1406,24 @@ async function guardV1(
     }
   }
   if (auth.kind === 'admin') return {}
+  if (auth.kind === 'rate-limited') {
+    const seconds = Math.max(1, Math.ceil(auth.retryAfterMs / 1000))
+    const denied = json(
+      { error: { message: `鉴权失败次数过多，请 ${seconds} 秒后再试`, type: 'rate_limit_exceeded' } },
+      429,
+    )
+    denied.headers.set('retry-after', String(seconds))
+    return { denied }
+  }
   if (auth.kind === 'subkey-denied') {
     // ⚠️ 被拒也要记一笔（`rejected`）—— 用户排查「为何调用不了」时
     // 在面板上能看到「有 N 次被拒」，而不是只看到「没用过」。
     // 但**不**计入 requests（配额不该因为被拒而消耗）。
     try {
-      await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyUse({
+      await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyRejected({
         id: auth.record.id,
         ip: clientIpOf(request),
         model,
-        input: 0,
-        output: 0,
-        rejected: true,
       })
     } catch {
       // 记账失败不影响拒绝结果
@@ -1562,8 +1442,9 @@ async function guardV1(
     }
   }
 
-  // 占名额（不 await —— 不拖慢首字节；失败会打日志，不静默）
-  void countUse(env, auth.record, request, model)
+  // ⚠️ 这里**不再占名额**（PR3）：占额移到 handleChatCompletions 解析完
+  // 请求体之后原子预留（能按真实 body 估算 token，且判定与占用同段完成）。
+  // count_tokens 不占额（纯本地估算，既有语义保持）。
   // ⚠️ IP 在**这里**读（拿的是原始 request），随上下文传下去 ——
   // `/v1/responses` 会新造 Request，届时 CF-Connecting-IP 已经不在头里了。
   return { key: { record: auth.record, ip: clientIpOf(request) } }
@@ -1586,7 +1467,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 免鉴权：存活探针（不含任何敏感信息） ──
   if (path === '/healthz') {
-    return json({ ok: true, service: 'free-llm-router' })
+    return json({ ok: true, service: 'free-llm-router', version: env.BUILD_SHA ?? 'dev' })
   }
 
   // ── 管理面板静态资源（**免鉴权**，但统统加安全响应头） ──
@@ -1600,10 +1481,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 会把提交拦下并在控制台报错（见 `CSP_LOGIN` 的说明）。
     const isLoginPage = path === '/login' || path === '/login/'
     const headers = isLoginPage ? loginSecurityHeaders() : securityHeaders()
-    return new Response(asset.body, {
-      status: 200,
-      headers: { ...headers, 'content-type': asset.contentType },
-    })
+    return staticAssetResponse(request, asset, headers)
   }
 
   // ── /chat 静态资源（**免鉴权**，理由与面板完全相同） ──
@@ -1617,12 +1495,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // 字符串比较（静态资源请求量远大于 API）。
   const chatFile = chatAsset(path)
   if (chatFile !== undefined) {
-    return new Response(chatFile.body, {
-      status: 200,
-      // ⚠️ 聊天页有自己的 CSP：它含真实 `<form>`（连接密钥那一步），
-      // `form-action 'none'` 会拦掉提交（见 `CSP_CHAT` 的说明）。
-      headers: { ...chatSecurityHeaders(), 'content-type': chatFile.contentType },
-    })
+    // ⚠️ 聊天页有自己的 CSP：它含真实 `<form>`（连接密钥那一步），
+    // `form-action 'none'` 会拦掉提交（见 `CSP_CHAT` 的说明）。
+    return staticAssetResponse(request, chatFile, chatSecurityHeaders())
   }
 
   // ── /chat/api/*：聊天记录的读写（**必须鉴权**） ──
@@ -1736,13 +1611,21 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       if (auth.kind === 'none') {
         return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
       }
+      if (auth.kind === 'rate-limited') {
+        const seconds = Math.max(1, Math.ceil(auth.retryAfterMs / 1000))
+        const denied = json(
+          { error: { message: `鉴权失败次数过多，请 ${seconds} 秒后再试`, type: 'rate_limit_exceeded' } },
+          429,
+        )
+        denied.headers.set('retry-after', String(seconds))
+        return denied
+      }
       if (auth.kind === 'subkey-denied') {
         // ⚠️ 被拒也要记一笔（`rejected`）—— 否则面板上「用量全 0、却调不通」
         // 看不出发生了什么。与 `guardV1` 的处理保持一致。
         try {
-          await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyUse({
+          await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).recordApiKeyRejected({
             id: auth.record.id, ip: clientIpOf(request), model: '',
-            input: 0, output: 0, rejected: true,
           })
         } catch { /* 记账失败不影响拒绝结果 */ }
         return json({ error: { message: auth.reason, type: 'permission_error' } }, auth.status)
@@ -1757,7 +1640,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // 为什么不把「列模型」当免费操作：既然它走同一个网关、同一个鉴权、
       // 消耗同一份上游连接预算，把它排除在外只会让「用量」这个数字
       // 与实际发生的调用对不上 —— 而一个对不上的配额表比没有配额表更糟。
-      if (auth.kind === 'subkey') void countUse(env, auth.record, request, '')
+      if (auth.kind === 'subkey') {
+        // 原子占请求数名额（PR3；列模型不预留 token）
+        const reserved = await reserveQuota(
+          env, { record: auth.record, ip: clientIpOf(request) }, '', 0,
+        )
+        if (!reserved.ok) {
+          return json({ error: { message: reserved.message, type: 'rate_limit_exceeded' } }, reserved.status)
+        }
+      }
     }
     // 其余 `/v1/*` 不在鉴权（`v1Auth` 仍是 `undefined`）——见各分支。
   } else if (isV1Api) {
@@ -1776,8 +1667,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
      * ⇒ 别名路径在这里**不拦**（交给下面各自的 `guardV1`），
      * 与 `/v1/*` 保持同一条判据。CORS 预检也已经在上面按 `isV1Api` 处理过。
      */
-  } else if (!(await authorized(request, env))) {
-    return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
+  } else {
+    const authz = await authorized(request, env)
+    if (!authz.ok) {
+      if (authz.retryAfterMs !== undefined) {
+        const seconds = Math.max(1, Math.ceil(authz.retryAfterMs / 1000))
+        const response = json(
+          { error: { message: `鉴权失败次数过多，请 ${seconds} 秒后再试`, type: 'rate_limit_exceeded' } },
+          429,
+        )
+        response.headers.set('retry-after', String(seconds))
+        return response
+      }
+      return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
+    }
   }
 
   // ── 登录：发起（返回授权 URL 给前端/用户） ──
@@ -1920,6 +1823,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    // ⚠️ 连带 purge TaskRunner 状态：否则删号后任务队列/context 还在，
+    // alarm 会继续拿已删账号跑步（取不到凭据、401 收尾），且「删账号」
+    // 的预期（状态一并消失）不成立。TaskRunner 按 uid 命名，与 realm 无关。
+    // 先 purge 再删凭据/账号：purge 失败时账号还在，用户可重试删除。
+    await env.TASK_RUNNER.get(env.TASK_RUNNER.idFromName(body.uid)).purge(body.uid)
     await pool.removeCredential(body.uid)
     await pool.removeAccount(body.uid)
     return json({ ok: true, removed: body.uid, realm })
@@ -2311,7 +2219,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // **那个判断是错的** —— 它把「展示二维码的 HTML 壳」与「登录协议本身」
     // 混为一谈。微信流程的每个网络调用都是出站 HTTPS
     //（`open.weixin.qq.com` / `long.open.weixin.qq.com` / `account.xfinfr.com`），
-    // 而展示二维码本该由面板渲染 `buildLoomyWechatQrImageUrl(uuid)` 承担。
+    // 而展示二维码由服务端代理为 data URL 后交给面板。
     // 详见 `providers/loomy.ts` 的 `capabilities.login` 注释。
     //
     // ## 流程
@@ -2330,7 +2238,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     //
     // 流程（`providers/loomy.ts`）：
     // ① 拉微信授权页 → 正则取 `uuid`；
-    // ② 面板渲染 `qrImageUrl`（`open.weixin.qq.com/connect/qrcode/<uuid>`）；
+    // ② 服务端代理微信二维码为 `qrImageDataUrl` 后由面板渲染；
     // ③ 轮询 `long.open.weixin.qq.com/connect/l/qrconnect` 拿一次性 `code`；
     // ④ 用 `code` 换 `rcode`（`bindLoomyThirdAccount`）→ 视 `bind` 走 skip 或绑手机号。
     //
@@ -2398,10 +2306,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // ⚠️ 会话里存 `uuid` 与 `lastErrcode`：轮询**必须原样回传**，
     // 而 Workers 没有跨请求内存（面板每几秒发一个独立请求）。
     if (providerId === 'loomy' && body.mode === 'wechat') {
-      const { fetchLoomyWechatUuid, buildLoomyWechatQrImageUrl } = await import('./providers/loomy.js')
+      const { fetchLoomyWechatUuid, fetchLoomyWechatQrDataUrl } = await import('./providers/loomy.js')
       try {
         const uuid = await fetchLoomyWechatUuid(
           crypto.randomUUID().replace(/-/g, ''),
+          AbortSignal.timeout(30_000),
+        )
+        const qrImageDataUrl = await fetchLoomyWechatQrDataUrl(
+          uuid,
           AbortSignal.timeout(30_000),
         )
         const state = crypto.randomUUID()
@@ -2423,8 +2335,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ok: true,
           provider: 'loomy',
           state,
-          // 面板用 `<img src>` 直接显示（微信官方图片端点，无需前端 QR 库）
-          qrImageUrl: buildLoomyWechatQrImageUrl(uuid),
+          // 服务端已把微信二维码代理为 data URL；面板 CSP 不放行任意外链图片。
+          qrImageDataUrl,
           realm: loginRealm,
           expiresInMs: LOOMY_LOGIN_STATE_TTL_MS,
         })
@@ -3053,9 +2965,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             message: '请在面板粘贴登录完成后的回调 URL',
           })
         }
-        const result = await persistProviderCredential(env, credential as ProviderCredential, now)
-        await saved.pool.removeLoginSession(state)
-        return json(result)
+        const claimed = await claimLoginSession(saved.pool, state, now)
+        if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+        try {
+          const result = await persistProviderCredential(
+            env, (claimed['credential'] ?? credential) as ProviderCredential, now,
+          )
+          return json(result)
+        } catch (error) {
+          await restoreLoginSession(saved.pool, state, claimed, now)
+          throw error
+        }
       }
       if (saved.payload['kind'] === 'buddy') {
         // ── 设备码登录（buddy 国内版 / workbuddy 国际版），与 `/admin/login/poll` 同口径 ──
@@ -3180,9 +3100,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // ⚠️ 授权码是**一次性**的：已换过就只落盘，不再打上游。
         const existing = saved.payload['credential']
         if (existing !== undefined) {
-          const result = await persistProviderCredential(env, existing as ProviderCredential, now)
-          await saved.pool.removeLoginSession(state)
-          return json(result)
+          // 原子 claim 后落盘：并发双轮询只有一个能消费这份材料。
+          const claimed = await claimLoginSession(saved.pool, state, now)
+          if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+          try {
+            const result = await persistProviderCredential(
+              env, (claimed['credential'] ?? existing) as ProviderCredential, now,
+            )
+            return json(result)
+          } catch (error) {
+            await restoreLoginSession(saved.pool, state, claimed, now)
+            throw error
+          }
         }
         const { exchangeRaccoonAuthorizationCode } = await import('./providers/raccoon.js')
         let credential: ProviderCredential
@@ -3373,9 +3302,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // ⚠️ 授权码是**一次性**的：已换过就只落盘，不再打上游。
         const existing = saved.payload['credential']
         if (existing !== undefined) {
-          const result = await persistProviderCredential(env, existing as ProviderCredential, now)
-          await saved.pool.removeLoginSession(state)
-          return json(result)
+          // 原子 claim 后落盘：并发双轮询只有一个能消费这份材料。
+          const claimed = await claimLoginSession(saved.pool, state, now)
+          if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+          try {
+            const result = await persistProviderCredential(
+              env, (claimed['credential'] ?? existing) as ProviderCredential, now,
+            )
+            return json(result)
+          } catch (error) {
+            await restoreLoginSession(saved.pool, state, claimed, now)
+            throw error
+          }
         }
         const { exchangeGeminiAuthCode } = await import('./providers/gemini.js')
         let credential: ProviderCredential
@@ -3419,9 +3357,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 已换过码：直接落盘（`authCode` 是一次性的，重复换码必然失败）
         const existing = saved.payload['credential']
         if (existing !== undefined) {
-          const result = await persistProviderCredential(env, existing as ProviderCredential, now)
-          await saved.pool.removeLoginSession(state)
-          return json(result)
+          // 原子 claim 后落盘：并发双轮询只有一个能消费这份材料。
+          const claimed = await claimLoginSession(saved.pool, state, now)
+          if (claimed === undefined) return json({ done: false, message: '会话已被消费，请查看账号列表' })
+          try {
+            const result = await persistProviderCredential(
+              env, (claimed['credential'] ?? existing) as ProviderCredential, now,
+            )
+            return json(result)
+          } catch (error) {
+            await restoreLoginSession(saved.pool, state, claimed, now)
+            throw error
+          }
         }
         const { exchangeLobsteraiAuthCode, resolveClientVersion } = await import('./providers/lobsterai.js')
         let credential: ProviderCredential
@@ -3591,7 +3538,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           uid: account.uid,
           nickname: account.nickname,
           realm: account.realm,
-          accessToken: credential.accessToken,
           plan: 'growth',
           // ⚠️ 关键：带上真实对话任务（它们才给积分）。
           // 漏了这个参数，用户点了按钮却拿不到那几个任务的积分。
@@ -3861,7 +3807,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     //
     // ⇒ 与 chat 对齐：**健康的账号优先，坏的跳过**。
     // 只有全部账号都失败时，才回报（并带上最后一个错误供排查）。
-    const candidates: Array<{ pool: DurableObjectStub<AccountPoolDO>; uid: string }> = []
+    const candidates: Array<{ pool: DurableObjectStub<AccountPoolDO>; realm: string; uid: string }> = []
     for (const realm of ['cn', 'global']) {
       const candidatePool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
       const accounts = await candidatePool.listAccounts(realm, Date.now())
@@ -3872,7 +3818,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 重试只会浪费一次请求）。判据与 `pick()` 的健康检查保持一致。
         if (a.disabled === true) continue
         if (a.until > Date.now() || a.breakerUntil > Date.now()) continue
-        candidates.push({ pool: candidatePool, uid: a.uid })
+        candidates.push({ pool: candidatePool, realm, uid: a.uid })
       }
     }
     if (candidates.length === 0) {
@@ -3888,7 +3834,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       if (credential === undefined) continue
       try {
         // ⚠️ 走续期重试：过期令牌不该让用户看到「凭据坏了」
-        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
+        const got = await withRefreshRetry(env, cand.pool, cand.realm, providerId, credential, (c) =>
           bound.listModels(c, AbortSignal.timeout(20_000)),
         )
         models = got.value
@@ -4008,6 +3954,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 而 `getCredential` 的返回类型被标注成 LoginCredential（历史原因）。
         // 边界处断言一次，符合本项目「跨存储边界断言一次」的纪律。
         const b = await balanceFn(credential as unknown as ProviderCredential, AbortSignal.timeout(30_000))
+        // PR6 credits 接线：余额快照写回账号状态供选号加权。
+        await pool.noteCredits(a.uid, b.total, b.expiring, b.earliestExpiry, Date.now()).catch(() => {})
         out.push({
           uid: a.uid,
           // ⚠️ 必须回传 provider：面板按供应商卡片汇总积分，
@@ -4178,7 +4126,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           { uid: storageUid, nickname: credential.nickname, realm: realmOf, provider: providerId },
           now,
         )
-        await pool.revive(storageUid, now)
+        await pool.revive(storageUid, now, undefined, true)
         await pool.putCredential(storageUid, credential, now)
       } catch (error) {
         // 典型：未配置 CREDENTIAL_KEY → 明确报错而不是静默明文落盘
@@ -4236,6 +4184,26 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const uids = await pool.listCredentialUids()
     return json({ realm, count: uids.length, uids })
+  }
+
+  // ── 备份导出/恢复（PR8，仅主密钥管理面；快照含凭据密文） ──
+  if (path === '/admin/backup/export' && request.method === 'POST') {
+    const realm = resolveRealm(url)
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    return json({ ok: true, realm, snapshot: await pool.exportBackup(Date.now()) })
+  }
+  if (path === '/admin/backup/import' && request.method === 'POST') {
+    const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
+    if (!capped.ok) return capped.response
+    const body = capped.value as { realm?: unknown; snapshot?: unknown }
+    const realm = body.realm === 'global' ? 'global' : 'cn'
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    try {
+      const restored = await pool.importBackup(body.snapshot as BackupSnapshot) // 形状由 importBackupSnapshot 运行时校验
+      return json({ ok: true, realm, restored })
+    } catch (error) {
+      return json({ error: { message: error instanceof Error ? error.message : String(error), type: 'invalid_backup' } }, 400)
+    }
   }
 
   // ── 账号池状态 ──
@@ -4375,7 +4343,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ? a.reason
           : '',
         credits: a.credits,
-        coolKind: a.coolKind,
+        // PR6：hard/soft 冷却到期即自动解冻，面板不再显示过期冷却种类。
+        coolKind: isActive(a.until, Date.now()) ? a.coolKind : '',
         until: a.until,
         lastCheckinDay: a.lastCheckinDay,
         // ⚠️ 这几个字段是**验证记账是否发生**的唯一观测口。
@@ -4438,7 +4407,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       uid: account.uid,
       nickname: account.nickname,
       realm: account.realm,
-      accessToken: credential.accessToken,
       plan: planName,
       ...(body.includeRealChat === undefined ? {} : { includeRealChat: body.includeRealChat }),
     })
@@ -4484,7 +4452,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       uid: body.uid,
       nickname: account.nickname,
       realm: account.realm,
-      accessToken: credential.accessToken,
       plan: body.plan ?? 'daily',
       ...(body.includeRealChat === undefined ? {} : { includeRealChat: body.includeRealChat }),
     })
@@ -4583,7 +4550,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 实测踩到：raccoon 的 access token 过期后，/v1/models 直接把它
         // 归到 errors 里，客户端看到的是「这家没有模型」——
         // 而它其实只需要续期一次就恢复。
-        const { value: models } = await withRefreshRetry(env, pool, providerId, credential, (c) =>
+        const { value: models } = await withRefreshRetry(env, pool, picked.realm, providerId, credential, (c) =>
           bound.listModels(c, AbortSignal.timeout(20_000)),
         )
         for (const m of models) {
@@ -4835,7 +4802,6 @@ async function startRun(
     uid: string
     nickname: string
     realm: string
-    accessToken: string
     plan: 'daily' | 'growth'
     /** ⚠️ 显式开启才会跑「需要真实对话」的任务（会消耗配额）。 */
     includeRealChat?: boolean
@@ -4844,19 +4810,15 @@ async function startRun(
   const steps: TaskStep[] = planByName(input.plan, {
     ...(input.includeRealChat === undefined ? {} : { includeRealChat: input.includeRealChat }),
   })
+  // ⚠️ 上下文不带令牌：TaskRunnerDO 每步向账号池现取（明文 bearer 不落盘）。
   const context: RunContext = {
     uid: input.uid,
     nickname: input.nickname,
     realm: input.realm,
-    accessToken: input.accessToken,
   }
   const stub = env.TASK_RUNNER.get(env.TASK_RUNNER.idFromName(input.uid))
   await stub.start(input.uid, steps, context, Date.now())
-  return {
-    ok: true,
-    queued: steps.length,
-    note: input.accessToken === '' ? '未提供 accessToken，需要凭据的动作会失败（凭据存储见第 4 步）' : undefined,
-  }
+  return { ok: true, queued: steps.length }
 }
 
 /**
@@ -4978,17 +4940,28 @@ function credentialIssuedAtMs(accessToken: string): number {
  * 留待请求路径的 401 兜底。
  */
 async function refreshExpiringCredentials(env: Env, now: number): Promise<void> {
+  // PR6：先收集全部到期候选并按过期时刻排序（最紧急优先），再分批
+  // 有限并发处理。旧实现逐账号串行无预算，账号一多就长时间阻塞 cron
+  // 并串行拖住任务扇出。超预算/超批次的剩余下轮继续，并如实记日志。
+  interface Candidate {
+    realm: string
+    pool: ReturnType<Env['ACCOUNT_POOL']['get']>
+    account: { uid: string }
+    providerId: string
+    provider: NonNullable<ReturnType<typeof findProvider>>
+    credential: ProviderCredential
+    expiresAt: number
+    dueByExpiry: boolean
+  }
+  const candidates: Candidate[] = []
   for (const realm of ['cn', 'global']) {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, now)
     for (const account of accounts) {
-      // ⚠️ 停用的账号不动它 —— 用户明确说不用了，续期是多余的上游请求。
       if (account.disabled) continue
       const providerId = account.provider ?? LEGACY_PROVIDER
       const provider = findProvider(providerId)
-      // ⚠️ 没有 `refresh` 的家直接跳过（见函数注释的说明）。
       if (provider?.refresh === undefined) continue
-
       let credential: ProviderCredential | undefined
       try {
         credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
@@ -4996,112 +4969,83 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
         continue
       }
       if (credential === undefined) continue
-
       const expiresAt = credential.expiresAt
-      // ⚠️ `0` = **未知**，不是「已过期」（见函数注释）。
       if (!Number.isFinite(expiresAt) || expiresAt <= 0) continue
-
-      // ── 续期判据：**两条腿取或** ──
-      //
-      // ① 到期腿：距过期不足 1 小时（所有家适用）；
-      // ② **保活腿**：距上次续期满 7 天（**只有 TTL 以天计的家**，见
-      //    `KEEPALIVE_PROVIDERS`）。
-      //
-      // ⚠️ ②**不能**推广到所有家：gemini / codearts 这类 TTL≈1h 且
-      // refresh_token **一次性**的，每轮都续会把令牌烧光（本项目丢过账号）。
       const dueByExpiry = expiresAt - now <= REFRESH_LEAD_MS
       const dueByKeepAlive = KEEPALIVE_PROVIDERS.has(providerId)
         && (() => {
           const issuedAt = credentialIssuedAtMs(credential.accessToken)
-          // ⚠️ 解不出 `iat` ⇒ **退化成旧行为**（不保活），而不是「立刻续」——
-          // 后者会把所有解不出 JWT 的凭据每轮白刷一遍。
           if (issuedAt <= 0) return false
           return now - issuedAt >= KEEPALIVE_MAX_IDLE_MS
         })()
       if (!dueByExpiry && !dueByKeepAlive) continue
-
+      candidates.push({ realm, pool, account, providerId, provider, credential, expiresAt, dueByExpiry })
+    }
+  }
+  candidates.sort((a, b) => a.expiresAt - b.expiresAt)
+  const result = await runBatchedWithBudget(
+    candidates,
+    // 并发 3（同时出站连接上限 6，留余量）；单轮最多 50 个、预算 50 秒。
+    { concurrency: 3, maxItems: 50, deadlineAt: now + 50_000 },
+    async (candidate) => {
+      const { realm, pool, account, providerId, provider, credential, expiresAt, dueByExpiry } = candidate
       try {
-        const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
-        await pool.putCredential(account.uid, fresh, now)
+        await refreshAndPersist({
+          pool, realm, providerId, credential,
+          refresh: (c) => provider.refresh!(c, AbortSignal.timeout(30_000)),
+        })
         console.log(
           `[cron] ${providerId} ${account.uid} 主动续期成功`
             + `（${dueByExpiry ? '临近过期' : '保活'}，原过期于 ${new Date(expiresAt).toISOString()}）`,
         )
       } catch (error) {
-        // ⚠️ 如实记原因。**不惩罚账号** —— 续期失败可能是网络抖动，
-        // 而请求路径的 401 兜底仍会兜住真正失效的凭据。
         console.error(
           `[cron] ${providerId} ${account.uid} 主动续期失败：`,
           error instanceof Error ? error.message : String(error),
         )
       }
-    }
+    },
+  )
+  if (result.deferred > 0) {
+    console.warn(`[cron] 续期预算已满，本轮处理 ${result.processed} 个，剩余 ${result.deferred} 个下轮继续`)
   }
 }
 
 async function scheduled(event: ScheduledController, env: Env): Promise<void> {
   const now = Date.now()
+  const hour = hourUtc8(now)
+  const plan = SCHEDULE_UTC8[hour]
 
-  // ⚠️ **主动续期扫一遍（每个整点都做，与是否有任务时点无关）。**
-  //
-  // ## 🔴 为什么必须主动续期（用户报「其它账号的稳定性能不能提升一下，
-  //    动不动就掉登录」）
-  //
-  // 在此之前，本项目的续期**只有一条路径**：网关收到 401/403 时**才**续期。
-  // 那意味着**每一次凭据过期，都必然先失败一批请求** —— 用户看到的就是
-  // 「动不动就掉登录」，而且掉的时候是**硬失败**（要等客户端重试才恢复）。
-  //
-  // ⚠️ 参考实现为此专门有 `refresh-scheduler.ts`，并在 `refresh.ts:1` 写明：
-  // > 在凭据过期前**提前 1 小时**触发刷新（对齐真实插件的 `36e5`）。
-  //
-  // 本服务的 cron 恰好是**每小时一条**，天然就是这个「提前量」的载体 ——
-  // 故在这里扫一遍：**快过期的就提前换掉**，让 401 不再发生。
-  //
-  // ⚠️ 扫到失败**不抛**：一条 cron 不能因为某个账号续期失败就整体不跑
-  //（那会让任务分发也一起停掉）。逐账号 try，如实记日志。
+  // PR6：任务扇出先行，续期扫描不再串行阻塞扇出。任务步每步现取凭据，
+  // 扇出后立刻续期不影响任务拿到新令牌；续期本身有批次/预算上限。
+  if (plan !== undefined) {
+    const realm = 'cn'
+    const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const accounts = await stub.listAccounts(realm, now)
+    const eligible = accounts.filter(
+      (account) => (account.provider ?? LEGACY_PROVIDER) === ENV_BOUND_PROVIDER && !account.disabled,
+    )
+    console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点 → plan=${plan}，扇出 ${eligible.length} 个账号`)
+    for (const account of eligible) {
+      try {
+        await startRun(env, {
+          uid: account.uid,
+          nickname: account.nickname,
+          realm: account.realm,
+          plan,
+        })
+      } catch (error) {
+        console.error(`[cron] 账号 ${account.uid} 入队失败：`, error instanceof Error ? error.message : String(error))
+      }
+    }
+  } else {
+    console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点无任务，只做续期扫描`)
+  }
+
   try {
     await refreshExpiringCredentials(env, now)
   } catch (error) {
     console.error('[cron] 主动续期整体失败：', error instanceof Error ? error.message : String(error))
-  }
-
-  const hour = hourUtc8(now)
-  const plan = SCHEDULE_UTC8[hour]
-
-  // 非任务时点：**续期已经做过了**，这里再返回。
-  // ⚠️ 注意：续期在 return **之前** —— 这正是「非任务时点也保持登录态」的关键。
-  if (plan === undefined) {
-    console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点无任务，已做完续期扫描`)
-    return
-  }
-
-  const realm = 'cn'
-  const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-  const accounts = await stub.listAccounts(realm, now)
-
-  // ⚠️ **成长/签到计划是腾讯（buddy）独有协议**，判据与手动入口
-  // `/admin/tasks/daily-all` 逐字一致：只扇出 ENV_BOUND_PROVIDER 的账号。
-  // 不过滤会把 cline/trae/qoder 等别家凭据周期性送往腾讯端点（必然 401，
-  // 且属凭据外发），还会白跑注定失败的任务步。
-  const eligible = accounts.filter(
-    (account) => (account.provider ?? LEGACY_PROVIDER) === ENV_BOUND_PROVIDER && !account.disabled,
-  )
-
-  console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点 → plan=${plan}，扇出 ${eligible.length} 个账号`)
-
-  for (const account of eligible) {
-    try {
-      await startRun(env, {
-        uid: account.uid,
-        nickname: account.nickname,
-        realm: account.realm,
-        accessToken: '',
-        plan,
-      })
-    } catch (error) {
-      // 单个账号失败不影响其他账号；如实记录原因（不静默）
-      console.error(`[cron] 账号 ${account.uid} 入队失败：`, error instanceof Error ? error.message : String(error))
-    }
   }
 }
 

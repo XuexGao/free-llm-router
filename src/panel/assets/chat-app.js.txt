@@ -121,6 +121,14 @@ const state = {
   toolCatalog: [],
   /** @type {Array<object>} 服务端下发的工具定义（放进请求体用） */
   toolDefinitions: [],
+  /** 会话打开竞态令牌。 */
+  loadToken: 0,
+  /** 身份代际：换/清密钥后旧异步结果一律失效。 */
+  identityGeneration: 0,
+  /** 长对话只渲染最近若干条，向上按批展开。 */
+  visibleMessageLimit: 80,
+  /** 模型目录是否正在后台刷新。 */
+  modelsLoading: false,
 }
 
 /** 短 id 选择器。 */
@@ -184,6 +192,156 @@ function el(tag, className, text) {
   if (className) node.className = className
   if (text !== undefined) node.textContent = text
   return node
+}
+
+/** 校验可直接赋给图片 src 的 data URL（不接受 SVG/外链）。 */
+function safeImageDataUrl(value) {
+  return typeof value === 'string'
+    && /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(value)
+    ? value
+    : ''
+}
+
+/**
+ * 组合外部取消信号与超时信号。
+ *
+ * 旧浏览器没有 AbortSignal.any/timeout 时用 AbortController 手工转发；
+ * 调用方传了停止信号也不能因此放弃超时。
+ */
+function combineAbortSignals(externalSignal, timeoutMs) {
+  const signals = []
+  if (externalSignal !== undefined && externalSignal !== null) signals.push(externalSignal)
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    signals.push(AbortSignal.timeout(timeoutMs))
+  }
+  if (signals.length === 1 && signals[0] !== externalSignal) {
+    return { signal: signals[0], cleanup: () => {} }
+  }
+  if (signals.length > 1 && typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any(signals), cleanup: () => {} }
+  }
+  const controller = new AbortController()
+  const abort = () => {
+    if (!controller.signal.aborted) controller.abort()
+  }
+  if (externalSignal !== undefined && externalSignal !== null) {
+    if (externalSignal.aborted) abort()
+    else externalSignal.addEventListener('abort', abort, { once: true })
+  }
+  const timer = setTimeout(abort, timeoutMs)
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer)
+      if (externalSignal !== undefined && externalSignal !== null) {
+        externalSignal.removeEventListener('abort', abort)
+      }
+    },
+  }
+}
+
+/**
+ * 从 SSE 缓冲区提取完整事件的 data 载荷。
+ *
+ * 支持 CRLF/CR/LF、多行 data:、注释行，以及 flush 时的无空行尾帧。
+ * 未结束的帧保留在 rest 中；缓冲区末尾单独的 CR 先保留，避免把跨 chunk
+ * 的 CRLF 误判成两个换行。
+ */
+function extractSsePayloads(buffer, flush = false) {
+  const payloads = []
+  let rest = String(buffer ?? '')
+  let dataLines = []
+  const emit = () => {
+    if (dataLines.length > 0) payloads.push(dataLines.join('\n'))
+    dataLines = []
+  }
+  while (rest.length > 0) {
+    const match = /^([^\r\n]*)(\r\n|\n|\r)/.exec(rest)
+    if (match === null) break
+    if (!flush && match[2] === '\r' && match[0].length === rest.length) break
+    const line = match[1]
+    rest = rest.slice(match[0].length)
+    if (line === '') {
+      emit()
+    } else if (line.startsWith(':')) {
+      // SSE 注释/心跳，忽略。
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''))
+    }
+    // event:/id:/retry: 对当前协议无消费方，忽略但不破坏帧边界。
+  }
+  if (flush) {
+    if (rest !== '') {
+      const line = rest.replace(/\r$/, '')
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+      rest = ''
+    }
+    emit()
+  } else if (dataLines.length > 0) {
+    // 尚未收到空行时不能丢掉已读 data 行；把它们放回缓冲区等待下一块。
+    rest = `${dataLines.map((line) => `data: ${line}`).join('\n')}\n${rest}`
+  }
+  return { payloads, rest }
+}
+
+/** 弹窗焦点管理：打开时记下来源，关闭时归还；Tab 在弹窗内循环。 */
+const modalReturnFocus = new WeakMap()
+function focusableIn(root) {
+  return [...root.querySelectorAll(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), '
+      + 'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )].filter((node) => !node.hidden && node.offsetParent !== null)
+}
+function openModal(modal, focusTarget) {
+  if (modal.hidden) modalReturnFocus.set(modal, document.activeElement)
+  modal.hidden = false
+  const target = focusTarget ?? focusableIn(modal)[0]
+  if (target !== undefined && target !== null) target.focus()
+}
+function closeModal(modal) {
+  if (modal.hidden) return
+  modal.hidden = true
+  const target = modalReturnFocus.get(modal)
+  modalReturnFocus.delete(modal)
+  if (target !== undefined && target !== null && target.isConnected) target.focus()
+}
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Tab') return
+  const modal = [...document.querySelectorAll('.modal:not([hidden])')].at(-1)
+  if (modal === undefined) return
+  const items = focusableIn(modal)
+  if (items.length === 0) {
+    event.preventDefault()
+    return
+  }
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+})
+
+/** 当前会话与 URL ?c= 双向同步（不把密钥等其它参数带进 URL）。 */
+function conversationIdFromUrl() {
+  try { return new URLSearchParams(location.search).get('c') ?? '' } catch { return '' }
+}
+
+function syncConversationUrl(id, mode = 'replace') {
+  if (mode === 'none') return
+  try {
+    const url = new URL(location.href)
+    if (id === '') url.searchParams.delete('c')
+    else url.searchParams.set('c', id)
+    const next = `${url.pathname}${url.search}${url.hash}`
+    const current = `${location.pathname}${location.search}${location.hash}`
+    if (next === current) return
+    if (mode === 'push') history.pushState({ conversationId: id }, '', next)
+    else history.replaceState({ conversationId: id }, '', next)
+  } catch { /* file:// 等环境下 URL 不可写，不影响聊天 */ }
 }
 
 /**
@@ -250,10 +408,31 @@ function setSvg(target, svg) {
     const doc = new DOMParser().parseFromString(svg, 'image/svg+xml')
     const node = doc.documentElement
     if (node && node.nodeName.toLowerCase() === 'svg' && node.namespaceURI) {
+      sanitizeSvg(node)
       target.appendChild(document.importNode(node, true))
     }
   } catch {
     // 图标失败不影响功能
+  }
+}
+
+/** 清洗 SVG：删脚本/外链/事件属性，不能只靠 CSP 兜底。 */
+function sanitizeSvg(root) {
+  const blocked = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'link', 'meta', 'image', 'use'])
+  for (const node of [root, ...root.querySelectorAll('*')]) {
+    if (blocked.has(node.nodeName.toLowerCase())) {
+      node.remove()
+      continue
+    }
+    for (const attr of [...node.attributes]) {
+      const name = attr.name.toLowerCase()
+      const value = attr.value.trim()
+      if (name.startsWith('on')
+        || ((name === 'href' || name === 'xlink:href') && !value.startsWith('#'))
+        || (name === 'style' && /(?:url\s*\(|javascript:|expression\s*\()/i.test(value))) {
+        node.removeAttribute(attr.name)
+      }
+    }
   }
 }
 
@@ -312,14 +491,13 @@ async function api(path, options) {
   const opts = options ?? {}
   opts.headers = Object.assign({}, opts.headers, { authorization: `Bearer ${state.key}` })
   // ⚠️ 调用方给了 signal（例如「停止生成」）时不要覆盖它 —— 用 `any` 组合
-  const timeoutSignal = AbortSignal.timeout(API_TIMEOUT_MS)
-  if (opts.signal === undefined) {
-    opts.signal = timeoutSignal
-  }
+  const combined = combineAbortSignals(opts.signal, API_TIMEOUT_MS)
+  opts.signal = combined.signal
   let res
   try {
     res = await fetch(path, opts)
   } catch (error) {
+    combined.cleanup()
     const message = error instanceof Error ? error.message : String(error)
     const timedOut = error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError')
     return {
@@ -328,6 +506,7 @@ async function api(path, options) {
       body: timedOut
         ? `请求超时（${Math.round(API_TIMEOUT_MS / 1000)} 秒无响应，网络较慢或服务不可达）`
         : `网络错误：${message}`,
+      error: timedOut ? 'timeout' : 'network',
     }
   }
   /*
@@ -345,12 +524,15 @@ async function api(path, options) {
   try {
     text = await res.text()
   } catch (error) {
+    combined.cleanup()
     return {
       status: 0,
       ok: false,
       body: `读取响应失败（连接可能中断）：${error instanceof Error ? error.message : String(error)}`,
+      error: 'body_read_failed',
     }
   }
+  combined.cleanup()
   let body
   try { body = JSON.parse(text) } catch { body = text }
   /*
@@ -361,11 +543,11 @@ async function api(path, options) {
    * 而不必去正则解析自己的错误文案。
    */
   let retryAfter
-  const retryHeader = res.headers.get('retry-after')
+  const retryHeader = res.headers?.get?.('retry-after')
   if (retryHeader !== null && /^\d+$/.test(retryHeader.trim())) {
     retryAfter = Number.parseInt(retryHeader.trim(), 10)
   }
-  return { status: res.status, ok: res.ok, body, retryAfter }
+  return { status: res.status, ok: res.ok, body, retryAfter, error: res.ok ? undefined : errorText({ status: res.status, body }) }
 }
 
 /** 从错误响应里提取可读信息。 */
@@ -384,6 +566,8 @@ function errorText(response) {
 // ─────────────────────────── 引导页 ───────────────────────────
 
 function showGate(message) {
+  const boot = $('boot-loading')
+  if (boot !== null) boot.hidden = true
   $('gate').hidden = false
   $('thread').hidden = true
   $('empty').hidden = true
@@ -400,8 +584,10 @@ function showGate(message) {
   $('gate-key').focus()
 }
 
+let connectSeq = 0
 /** 验证密钥并进入应用。 */
 async function connect(keyValue) {
+  const token = ++connectSeq
   const key = keyValue.trim()
   if (key === '') {
     showGate('请先填入 API Key。')
@@ -409,6 +595,7 @@ async function connect(keyValue) {
   }
   state.key = key
   const res = await api('/chat/api/status')
+  if (token !== connectSeq) return
   if (res.status === 401) {
     showGate('这把密钥无效、已过期或权限不足。')
     return
@@ -440,53 +627,47 @@ async function enterApp() {
   $('empty').hidden = false
   $('composer-wrap').hidden = false
   $('open-settings').hidden = false
-  // 并发加载：目录、会话列表、工具定义互不依赖
-  await Promise.all([loadModels(), loadConversations(true), loadTools()])
-  // 恢复上次选的模型
-  let remembered = ''
-  try { remembered = localStorage.getItem(MODEL_STORAGE) ?? '' } catch { /* ignore */ }
-  if (remembered !== '' && state.models.some((m) => m.id === remembered)) {
-    selectModel(remembered, false)
-  } else if (state.models.length > 0) {
-    selectModel(state.models[0].id, false)
-  } else {
-    updateModelLabels()
-  }
-  /*
-   * 🔴 **刷新后回到上次打开的会话**（真实缺陷，2026-12-13，生产实测）。
-   *
-   * 会话列表能正确恢复（本地/服务端都在），但「我正在看哪一个」丢了 ——
-   * 用户每次刷新都掉回空状态，得从侧栏再点一次。
-   *
-   * ⚠️ 只在**不冲突**时恢复：URL 里显式带 `?c=<id>` 时以 URL 为准
-   *（便于分享/书签），否则用本地记录。
-   * ⚠️ 恢复失败（会话已被删）必须**静默降级**成新对话，并清掉记录 ——
-   *   否则每次刷新都会重试一个不存在的 id。
-   */
+  const boot = $('boot-loading')
+  if (boot !== null) boot.hidden = true
+  updateModelLabels()
+  updateEmptyState()
+  // 模型目录与工具在后台刷新，首屏只等待会话列表；有缓存时目录先填界面。
+  void loadModels()
+  void loadTools()
+  await loadConversations(true)
   const fromUrl = new URLSearchParams(location.search).get('c')
   const rememberedConv = fromUrl ?? (() => {
     try { return localStorage.getItem(CURRENT_STORAGE) } catch { return null }
   })()
   if (rememberedConv !== null && rememberedConv !== '' && /^c[0-9a-f]{24}$/.test(rememberedConv)) {
-    const exists = state.conversations.some((x) => x.id === rememberedConv)
-    if (exists) await openConversation(rememberedConv)
-    else forgetCurrentConversation()
+    // 不只认第一页：先分页查找几页，仍未找到也直接按 id 打开（服务端为准）。
+    let pages = 0
+    while (!state.conversations.some((x) => x.id === rememberedConv)
+      && state.nextCursor !== undefined && pages < 5) {
+      pages += 1
+      const before = state.conversations.length
+      await loadConversations(false)
+      if (state.conversations.length === before) break
+    }
+    await openConversation(rememberedConv, { syncUrl: 'replace' })
   }
   updateEmptyState()
   $('input').focus()
 }
 
 /** 记下当前会话 id（刷新恢复用）。 */
-function rememberCurrentConversation(id) {
+function rememberCurrentConversation(id, mode = 'replace') {
   try {
     if (id === '') localStorage.removeItem(CURRENT_STORAGE)
     else localStorage.setItem(CURRENT_STORAGE, id)
   } catch { /* 隐私模式下 localStorage 可能抛错，不影响聊天 */ }
+  syncConversationUrl(id, mode)
 }
 
 /** 忘掉当前会话记录（会话被删 / 恢复失败时调用）。 */
 function forgetCurrentConversation() {
   try { localStorage.removeItem(CURRENT_STORAGE) } catch { /* ignore */ }
+  syncConversationUrl('', 'replace')
 }
 
 // ─────────────────────────── 模型 ───────────────────────────
@@ -578,37 +759,69 @@ function normalizeModels(data) {
  * ⚠️ 缓存**只用于先显示**，从不阻止刷新：即使命中缓存也会立刻在后台拉一次，
  * 拉到就替换。所以「刚登录了新账号」这种情况最多几秒后自动出现。
  */
-async function loadModels() {
-  const fingerprint = await keyFingerprint()
-  const cached = readModelsCache(fingerprint)
+function applyRememberedModel() {
+  let remembered = ''
+  try { remembered = localStorage.getItem(MODEL_STORAGE) ?? '' } catch { /* ignore */ }
+  if (remembered !== '' && state.models.some((m) => m.id === remembered)) {
+    selectModel(remembered, false)
+  } else if (state.model === '' && state.models.length > 0) {
+    selectModel(state.models[0].id, false)
+  } else {
+    updateModelLabels()
+  }
+  updateEmptyState()
+  updateComposerState()
+}
 
-  // ① 先用缓存把界面填上（冷启动时用户立刻能选模型）
+let modelsRefreshPromise = null
+async function refreshModels() {
+  if (modelsRefreshPromise !== null) return modelsRefreshPromise
+  const generation = state.identityGeneration
+  const keyAtStart = state.key
+  state.modelsLoading = true
+  updateModelLabels()
+  modelsRefreshPromise = (async () => {
+    const fingerprint = await keyFingerprint()
+    const res = await api('/v1/models')
+    if (generation !== state.identityGeneration || keyAtStart !== state.key) return
+    if (!res.ok || res.body === null || typeof res.body !== 'object' || !Array.isArray(res.body.data)) {
+      if (state.models.length === 0) {
+        state.models = []
+        state.modelsFailed = true
+      }
+      return
+    }
+    const models = normalizeModels(res.body.data)
+    state.models = models
+    state.modelsFailed = false
+    writeModelsCache(fingerprint, models)
+    applyRememberedModel()
+  })().finally(() => {
+    modelsRefreshPromise = null
+    if (generation === state.identityGeneration) {
+      state.modelsLoading = false
+      updateModelLabels()
+      updateEmptyState()
+    }
+  })
+  return modelsRefreshPromise
+}
+
+async function loadModels() {
+  const generation = state.identityGeneration
+  const fingerprint = await keyFingerprint()
+  if (generation !== state.identityGeneration) return
+  const cached = readModelsCache(fingerprint)
   if (cached !== undefined && cached.models.length > 0) {
     state.models = cached.models
     state.modelsFailed = false
+    applyRememberedModel()
+  } else {
+    state.modelsLoading = true
     updateModelLabels()
-    // ⚠️ 缓存过期就不该继续当作「最新」——但也不清空，只在后台刷新时替换
-    if (Date.now() - cached.savedAt > MODELS_CACHE_TTL_MS) {
-      console.info('[chat] 模型目录缓存已过期，正在后台刷新')
-    }
   }
-
-  // ② 后台刷新（有缓存时不阻塞首屏）
-  const res = await api('/v1/models')
-  if (!res.ok || res.body === null || typeof res.body !== 'object' || !Array.isArray(res.body.data)) {
-    // ⚠️ 刷新失败时**保留缓存**：目录短暂不可达不该让用户突然「没有模型」
-    if (state.models.length === 0) {
-      state.models = []
-      state.modelsFailed = true
-    }
-    updateModelLabels()
-    return
-  }
-  const models = normalizeModels(res.body.data)
-  state.models = models
-  state.modelsFailed = false
-  writeModelsCache(fingerprint, models)
-  updateModelLabels()
+  // 不 await 目录刷新：缓存/骨架先显示，12–17 秒的目录请求在后台完成。
+  void refreshModels()
 }
 
 /** 选中模型。 */
@@ -630,7 +843,9 @@ function selectModel(id, persist = true) {
  * 用的是同一个 id，故只需要更新一处文字。
  */
 function updateModelLabels() {
-  const label = state.model !== '' ? shortModel(state.model) : '选择模型'
+  const label = state.model !== ''
+    ? shortModel(state.model)
+    : (state.modelsLoading ? '模型加载中…' : '选择模型')
   $('model-label').textContent = label
   $('model-btn').title = state.model !== '' ? `当前模型：${state.model}（点击切换）` : '点击选择模型'
   // 模型为空时把状态点变灰，给一个「还没选好」的视觉信号
@@ -647,14 +862,12 @@ function updateModelLabels() {
 
 /** 打开模型选择弹窗。 */
 function openModelModal() {
-  const modal = $('model-modal')
-  modal.hidden = false
   $('model-search').value = ''
   renderModelList('')
-  $('model-search').focus()
+  openModal($('model-modal'), $('model-search'))
 }
 
-function closeModelModal() { $('model-modal').hidden = true }
+function closeModelModal() { closeModal($('model-modal')) }
 
 /** 渲染模型列表（按供应商分组 + 搜索过滤）。 */
 function renderModelList(query) {
@@ -706,9 +919,9 @@ function renderModelList(query) {
     const section = el('div', 'model-group')
     section.appendChild(el('div', 'model-group-title', group))
     for (const model of list) {
-      const item = el('div', `model-item${model.id === state.model ? ' active' : ''}`)
-      item.setAttribute('role', 'button')
-      item.setAttribute('tabindex', '0')
+      const item = el('button', `model-item${model.id === state.model ? ' active' : ''}`)
+      item.type = 'button'
+      item.setAttribute('aria-pressed', model.id === state.model ? 'true' : 'false')
       item.appendChild(el('span', 'model-item-name', model.id))
       if (model.contextWindow > 0) {
         item.appendChild(el('span', 'model-item-tag', `${Math.round(model.contextWindow / 1000)}K`))
@@ -719,9 +932,7 @@ function renderModelList(query) {
         updateComposerState()
       }
       item.addEventListener('click', choose)
-      item.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose() }
-      })
+
       section.appendChild(item)
     }
     box.appendChild(section)
@@ -733,7 +944,7 @@ async function reloadModels() {
   const foot = $('model-foot')
   clear(foot)
   foot.appendChild(el('span', null, '正在重试…'))
-  await loadModels()
+  await refreshModels()
   renderModelList($('model-search').value)
   updateModelLabels()
   updateEmptyState()
@@ -769,23 +980,35 @@ for (const chip of document.querySelectorAll('.sample-chip')) {
  * 加载会话列表。
  * @param {boolean} reset 是否从第一页重新加载
  */
+let conversationsLoadSeq = 0
 async function loadConversations(reset) {
+  const loadSeq = ++conversationsLoadSeq
+  const generation = state.identityGeneration
+  const queryAtStart = state.query
+  const cursorAtStart = reset ? undefined : state.nextCursor
   const params = new URLSearchParams()
-  if (state.query !== '') params.set('q', state.query)
+  if (queryAtStart !== '') params.set('q', queryAtStart)
   params.set('limit', String(PAGE_LIMIT))
-  if (!reset && state.nextCursor !== undefined) {
-    params.set('before', String(state.nextCursor.before))
-    params.set('beforeId', state.nextCursor.beforeId)
+  if (!reset && cursorAtStart !== undefined) {
+    params.set('before', String(cursorAtStart.before))
+    params.set('beforeId', cursorAtStart.beforeId)
   }
 
   const res = await api(`/chat/api/conversations?${params.toString()}`)
-  if (res.status === 401) { showGate('密钥已失效，请重新连接。'); return }
-  if (!res.ok) { toast(`会话列表加载失败：${errorText(res)}`); return }
+  if (loadSeq !== conversationsLoadSeq || generation !== state.identityGeneration) return false
+  if (res.status === 401) { showGate('密钥已失效，请重新连接。'); return false }
+  if (!res.ok) { toast(`会话列表加载失败：${errorText(res)}`); return false }
 
   const incoming = Array.isArray(res.body.conversations) ? res.body.conversations : []
-  state.conversations = reset ? incoming : state.conversations.concat(incoming)
+  if (reset) {
+    state.conversations = incoming
+  } else {
+    const seen = new Set(state.conversations.map((c) => c.id))
+    state.conversations = state.conversations.concat(incoming.filter((c) => !seen.has(c.id)))
+  }
   state.nextCursor = res.body.nextCursor
   renderConversationList()
+  return true
 }
 
 /** 渲染侧边栏列表。 */
@@ -803,6 +1026,8 @@ function renderConversationList() {
     const item = el('div', `sb-item${conversation.id === state.currentId ? ' active' : ''}`)
     item.setAttribute('role', 'button')
     item.setAttribute('tabindex', '0')
+    item.setAttribute('aria-label', `打开会话：${conversation.title || '新对话'}`)
+    item.setAttribute('aria-current', conversation.id === state.currentId ? 'true' : 'false')
 
     const body = el('div', 'sb-item-body')
     body.appendChild(el('div', 'sb-item-title', conversation.title || '新对话'))
@@ -835,7 +1060,7 @@ function renderConversationList() {
     const open = () => { void openConversation(conversation.id) }
     item.addEventListener('click', open)
     item.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') { event.preventDefault(); open() }
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open() }
     })
     box.appendChild(item)
   }
@@ -855,17 +1080,18 @@ $('search').addEventListener('input', (event) => {
 })
 
 $('load-more').addEventListener('click', () => { void loadConversations(false) })
-$('new-chat').addEventListener('click', () => { void startNewConversation() })
+$('new-chat').addEventListener('click', () => { void startNewConversation({ syncUrl: 'push' }) })
 
 // ─────────────────────────── 会话操作 ───────────────────────────
 
 /** 新建会话（**先清界面，落库延后到第一条消息**）。 */
-async function startNewConversation() {
+async function startNewConversation(options = {}) {
   if (state.streaming) stopStreaming()
+  state.loadToken += 1
   state.currentId = ''
-  // ⚠️ 清掉「上次看的是哪一个」，否则刷新会把人拉回旧会话（与用户意图相反）
-  rememberCurrentConversation('')
+  rememberCurrentConversation('', options.syncUrl ?? 'replace')
   state.messages = []
+  state.visibleMessageLimit = 80
   state.hasMoreMessages = false
   $('conv-title').textContent = '新对话'
   $('rename-conv').hidden = true
@@ -877,38 +1103,42 @@ async function startNewConversation() {
 }
 
 /** 确保当前有一个会话（发送第一条消息时才真正建）。 */
-async function ensureConversation() {
+async function ensureConversation(snapshot) {
   if (state.currentId !== '') return state.currentId
+  const generation = state.identityGeneration
   const res = await api('/chat/api/conversations', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: state.model, params: state.params }),
+    body: JSON.stringify({
+      model: snapshot?.model ?? state.model,
+      params: snapshot?.params ?? state.params,
+    }),
   })
+  if (generation !== state.identityGeneration) return ''
   if (!res.ok) {
     toast(`创建会话失败：${errorText(res)}`)
     return ''
   }
-  /*
-   * ⚠️ **新建的会话也要记进「当前会话」**（真实缺陷，2026-12-13，生产实测）。
-   *
-   * 恢复逻辑只在 `openConversation`（点侧栏）里写存储。
-   * 而「新建会话 → 发第一条消息」走的是 `ensureConversation`，
-   * 页面上根本不会经过 `openConversation` ⇒ 刷新后掉回「新对话」，
-   * 明明会话已经建好、消息也已落库。
-   *
-   * ⇒ 这里也记一次。用户视角这才是「我最近在看的会话」。
-   */
   const conversation = res.body.conversation
-  state.currentId = conversation.id
-  rememberCurrentConversation(conversation.id)
-  state.conversations.unshift(conversation)
-  $('rename-conv').hidden = false
+  if (conversation === null || typeof conversation !== 'object' || typeof conversation.id !== 'string') {
+    toast('创建会话失败：服务端返回格式异常')
+    return ''
+  }
+  // 等待期间用户若已切到别的会话，不抢占当前界面；调用方仍按新 id 保存/生成。
+  if (state.currentId === '') {
+    state.currentId = conversation.id
+    rememberCurrentConversation(conversation.id)
+    $('rename-conv').hidden = false
+  }
+  if (!state.conversations.some((c) => c.id === conversation.id)) {
+    state.conversations.unshift(conversation)
+  }
   renderConversationList()
   return conversation.id
 }
 
 /** 打开既有会话。 */
-async function openConversation(id) {
+async function openConversation(id, options = {}) {
   if (state.streaming) stopStreaming()
   if (state.currentId === id && state.messages.length > 0) {
     if (window.matchMedia('(max-width: 820px)').matches) closeSidebar()
@@ -929,11 +1159,14 @@ async function openConversation(id) {
    *
    * ⇒ 令牌方案：只有「最后一次点击」对应的响应才允许落地。
    */
-  const loadToken = (state.loadToken ?? 0) + 1
+  const loadToken = state.loadToken + 1
   state.loadToken = loadToken
+  const generation = state.identityGeneration
   // ⚠️ 先切成空 + 显示加载态：否则用户点了没反应（等待期间界面完全静止）
   state.currentId = id
+  syncConversationUrl(id, options.syncUrl ?? 'push')
   state.messages = []
+  state.visibleMessageLimit = 80
   state.hasMoreMessages = false
   renderMessages()
   $('conv-title').textContent = '加载中…'
@@ -949,12 +1182,16 @@ async function openConversation(id) {
    * ⚠️ **响应回来第一件事是核对令牌**：期间用户可能已经点开了别的会话。
    * 不核对就会把旧会话的数据写进新会话的界面（见上面那段说明）。
    */
-  if (state.loadToken !== loadToken || state.currentId !== id) return
+  if (state.loadToken !== loadToken || state.currentId !== id || generation !== state.identityGeneration) return
 
   if (convRes.status === 404) {
     toast('这个会话不存在（可能已被删除）')
     state.currentId = ''
+    state.conversations = state.conversations.filter((c) => c.id !== id)
+    forgetCurrentConversation()
     $('conv-title').textContent = '新对话'
+    $('rename-conv').hidden = true
+    renderConversationList()
     updateEmptyState()
     return
   }
@@ -983,6 +1220,10 @@ async function openConversation(id) {
     $('conv-title').textContent = '新对话'
     return
   }
+  const existingIndex = state.conversations.findIndex((c) => c.id === id)
+  if (existingIndex >= 0) state.conversations[existingIndex] = conversation
+  else state.conversations.unshift(conversation)
+  renderConversationList()
   $('conv-title').textContent = conversation.title || '新对话'
   $('rename-conv').hidden = false
   state.model = conversation.model !== '' ? conversation.model : state.model
@@ -994,7 +1235,7 @@ async function openConversation(id) {
 
   state.messages = Array.isArray(msgRes.body.messages) ? msgRes.body.messages : []
   // ⚠️ 记下「正在看哪一个」，刷新后才能回到这里（见 enterApp 的恢复逻辑）
-  rememberCurrentConversation(id)
+  rememberCurrentConversation(id, 'none')
   state.hasMoreMessages = msgRes.body.hasMore === true
   renderMessages()
   updateEmptyState()
@@ -1004,11 +1245,9 @@ async function openConversation(id) {
 /**
  * 保存一条消息。
  *
- * ⚠️ 幂等靠 `clientToken`：网络重试 / 用户连点两次会带**同一个** token，
- * 服务端据此返回既有那条而不是插重复。
- *
- * @returns {{ok:boolean, message?:object, status:number}} 失败时 `status` 用于区分
- *   「会话被删了（404）」与「会话消息满了（409）」。
+ * 成功与失败都返回同一形状：
+ * `{ ok, status, body, message, retryAfter, error, conversationId }`。
+ * 调用方不得再猜字段是否存在。
  */
 async function saveMessage(conversationId, payload) {
   const res = await api(`/chat/api/conversations/${conversationId}/messages`, {
@@ -1016,8 +1255,90 @@ async function saveMessage(conversationId, payload) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   })
-  if (!res.ok) return { ok: false, status: res.status, message: res.body }
-  return { ok: true, status: res.status, message: res.body.message, created: res.body.created !== false }
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      body: res.body,
+      message: undefined,
+      retryAfter: res.retryAfter,
+      error: errorText(res),
+      conversationId,
+    }
+  }
+  return {
+    ok: true,
+    status: res.status,
+    body: res.body,
+    message: res.body?.message,
+    created: res.body?.created !== false,
+    retryAfter: res.retryAfter,
+    error: undefined,
+    conversationId,
+  }
+}
+
+const recreatedConversationIds = new Map()
+const recreatingConversations = new Map()
+
+function resolveConversationId(conversationId) {
+  return recreatedConversationIds.get(conversationId) ?? conversationId
+}
+
+async function recreateConversationAfter404(oldId, snapshot) {
+  const existing = recreatedConversationIds.get(oldId)
+  if (existing !== undefined) return existing
+  const pending = recreatingConversations.get(oldId)
+  if (pending !== undefined) return pending
+  const generation = state.identityGeneration
+  const promise = (async () => {
+    const res = await api('/chat/api/conversations', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: snapshot?.model ?? state.model,
+        params: snapshot?.params ?? state.params,
+      }),
+    })
+    if (!res.ok || generation !== state.identityGeneration) return ''
+    const conversation = res.body?.conversation
+    if (conversation === null || typeof conversation !== 'object'
+      || typeof conversation.id !== 'string') return ''
+    recreatedConversationIds.set(oldId, conversation.id)
+    if (!state.conversations.some((c) => c.id === conversation.id)) {
+      state.conversations.unshift(conversation)
+    }
+    state.conversations = state.conversations.filter((c) => c.id !== oldId)
+    if (state.currentId === oldId) {
+      state.currentId = conversation.id
+      rememberCurrentConversation(conversation.id)
+      $('conv-title').textContent = conversation.title || '新对话'
+      $('rename-conv').hidden = false
+    }
+    renderConversationList()
+    return conversation.id
+  })().finally(() => recreatingConversations.delete(oldId))
+  recreatingConversations.set(oldId, promise)
+  return promise
+}
+
+/** 保存消息；会话已删（404）时重建空会话并只重试一次。 */
+async function saveMessageWithRecreate(conversationId, payload, snapshot) {
+  const actualId = resolveConversationId(conversationId)
+  const first = await saveMessage(actualId, payload)
+  if (first.ok || first.status !== 404) return first
+  const recreatedId = await recreateConversationAfter404(actualId, snapshot)
+  if (recreatedId === '') return first
+  return saveMessage(recreatedId, payload)
+}
+
+/** 只在消息仍属于当前会话时写入当前消息数组。 */
+function appendMessageIfCurrent(conversationId, message) {
+  const actualId = resolveConversationId(conversationId)
+  if (state.currentId !== actualId) return false
+  message.conversationId = actualId
+  state.messages.push(message)
+  return true
 }
 
 /** 改会话（标题 / 模型 / 参数）。 */
@@ -1032,9 +1353,10 @@ async function patchConversation(id, patch, notify = true) {
     return false
   }
   const updated = res.body.conversation
-  // 同步到列表（tree-shaking 掉的详情不该让侧边栏显示旧标题）
   const index = state.conversations.findIndex((c) => c.id === id)
-  if (index >= 0) state.conversations[index] = updated
+  if (index >= 0 && updated !== null && typeof updated === 'object') {
+    state.conversations[index] = updated
+  }
   renderConversationList()
   return true
 }
@@ -1048,6 +1370,13 @@ async function deleteConversation(id, title) {
   if (res.status === 404) {
     // 已经不在了：也是「你想要的结果」，删掉本地那条即可
     state.conversations = state.conversations.filter((c) => c.id !== id)
+    if (state.currentId === id) {
+      state.currentId = ''
+      state.messages = []
+      forgetCurrentConversation()
+      renderMessages()
+      updateEmptyState()
+    }
     renderConversationList()
     toast('会话已不存在')
     return
@@ -1056,8 +1385,12 @@ async function deleteConversation(id, title) {
 
   state.conversations = state.conversations.filter((c) => c.id !== id)
   if (state.currentId === id) {
+    if (state.streaming) stopStreaming()
+    state.loadToken += 1
     state.currentId = ''
+    forgetCurrentConversation()
     state.messages = []
+    state.visibleMessageLimit = 80
     $('conv-title').textContent = '新对话'
     $('rename-conv').hidden = true
     renderMessages()
@@ -1085,14 +1418,13 @@ let renameTarget = ''
 
 function openRename(conversation) {
   renameTarget = conversation.id
-  $('rename-modal').hidden = false
   $('rename-input').value = conversation.title || ''
-  $('rename-input').focus()
+  openModal($('rename-modal'), $('rename-input'))
   $('rename-input').select()
 }
 
 function closeRename() {
-  $('rename-modal').hidden = true
+  closeModal($('rename-modal'))
   renameTarget = ''
 }
 
@@ -1234,7 +1566,25 @@ function renderMessages() {
   }
   $('thread').hidden = false
 
-  // 「加载更早的消息」
+  // 长对话分页渲染：只画最近一批，避免每次重绘都构造全部 DOM。
+  let start = Math.max(0, state.messages.length - state.visibleMessageLimit)
+  // 不从一轮 assistant 中间切开，向前退到该轮起点。
+  while (start > 0 && state.messages[start]?.role === 'assistant') start -= 1
+  if (start > 0) {
+    const moreLocal = el('div', 'thread-bottom')
+    const button = el('button', 'ghost-btn', `显示更早的已加载消息（还有 ${start} 条）`)
+    button.type = 'button'
+    button.addEventListener('click', () => {
+      const thread = $('thread')
+      const previousHeight = thread.scrollHeight
+      state.visibleMessageLimit += 80
+      renderMessages()
+      thread.scrollTop = thread.scrollHeight - previousHeight
+    })
+    moreLocal.appendChild(button)
+    box.appendChild(moreLocal)
+  }
+
   if (state.hasMoreMessages) {
     const more = el('div', 'thread-bottom')
     const button = el('button', 'ghost-btn', '加载更早的消息')
@@ -1244,7 +1594,7 @@ function renderMessages() {
     box.appendChild(more)
   }
 
-  for (const unit of groupTurns(state.messages)) {
+  for (const unit of groupTurns(state.messages.slice(start))) {
     box.appendChild(unit.kind === 'turn'
       ? buildMessageNode(mergeTurn(unit.parts))
       : buildMessageNode(unit.message))
@@ -1455,7 +1805,7 @@ function buildMessageNode(message) {
     for (const attachment of message.attachments) {
       if (attachment.kind === 'image' && typeof attachment.data === 'string' && attachment.data !== '') {
         const img = el('img', 'msg-attachment-img')
-        img.src = attachment.data
+        img.src = safeImageDataUrl(attachment.data)
         img.alt = attachment.name
         img.title = `${attachment.name}（点击放大）`
         img.addEventListener('click', () => openImageViewer(attachment.data))
@@ -1561,7 +1911,7 @@ function renderStreamingToolCards(target, results) {
 }
 
 /** 渲染「正在生成」的气泡并返回它的内部节点（供流式更新）。 */
-function buildStreamingNode() {
+function buildStreamingNode(conversationId) {
   const wrap = el('div', 'msg ai streaming')
   // 同样不带头像（与 buildMessageNode 保持一致）
   const body = el('div', 'msg-body')
@@ -1574,9 +1924,10 @@ function buildStreamingNode() {
   body.appendChild(bubble)
   wrap.appendChild(body)
 
-  const box = $('thread-inner')
-  box.appendChild(wrap)
-  $('thread').hidden = false
+  if (conversationId === undefined || state.currentId === resolveConversationId(conversationId)) {
+    $('thread-inner').appendChild(wrap)
+    $('thread').hidden = false
+  }
   return { wrap, bubble, body }
 }
 
@@ -1629,53 +1980,96 @@ function paintStreaming(target, text, done) {
   target.pendingText = text
   target.pendingDone = done
   if (done === true) {
-    // 收尾：取消排队中的帧，立刻画（不能让它排到节点移除之后）
-    if (target.rafId !== undefined) {
-      cancelAnimationFrame(target.rafId)
-      target.rafId = undefined
-    }
+    if (target.rafId !== undefined) cancelAnimationFrame(target.rafId)
+    if (target.paintTimer !== undefined) clearTimeout(target.paintTimer)
+    target.rafId = undefined
+    target.paintTimer = undefined
+    target.lastPainted = text
     paintStreamingNow(target, text, true)
     return
   }
-  if (target.rafId !== undefined) return // 已有一帧在排队，它会取最新文本
-  target.rafId = requestAnimationFrame(() => {
-    target.rafId = undefined
-    const next = target.pendingText ?? ''
-    const finished = target.pendingDone === true
-    if (next === target.lastPainted && !finished) return
-    target.lastPainted = next
-    paintStreamingNow(target, next, finished)
-  })
+  if (target.rafId !== undefined || target.paintTimer !== undefined) return
+  const elapsed = Date.now() - (target.lastPaintAt ?? 0)
+  const schedule = () => {
+    target.paintTimer = undefined
+    target.rafId = requestAnimationFrame(() => {
+      target.rafId = undefined
+      const next = target.pendingText ?? ''
+      const finished = target.pendingDone === true
+      if (next === target.lastPainted && !finished) return
+      target.lastPainted = next
+      target.lastPaintAt = Date.now()
+      paintStreamingNow(target, next, finished)
+    })
+  }
+  // 最多约 12.5 次/秒；稳定前缀分段后，尾段重渲染也被限制在小窗口内。
+  if (elapsed >= 80) schedule()
+  else target.paintTimer = setTimeout(schedule, 80 - elapsed)
 }
 
-/**
- * 真正画一帧。
- *
- * ⚠️ **保留工具卡片**：`clear(bubble)` 会把 `renderStreamingToolCards`
- * 刚插进去的卡片一起清掉 —— 用户会看到工具调用闪一下就没了。
- *
- * ⇒ 先摘下卡片容器，清空后按原顺序放回最前面。
- */
 function paintStreamingNow(target, text, done) {
   const live = target.bubble.querySelector(':scope > .tool-cards-live')
-  if (live !== null) live.remove()
-
-  clear(target.bubble)
-
-  if (text === '') {
+  if (done || text === '') {
+    target.stableText = ''
+    target.stableHost = undefined
+    target.tailHost = undefined
+    target.tailPlainText = ''
+    if (live !== null) live.remove()
+    clear(target.bubble)
     if (live !== null) target.bubble.appendChild(live)
-    if (!done) {
-      const typing = el('span', 'typing')
-      typing.appendChild(el('i'))
-      typing.appendChild(el('i'))
-      typing.appendChild(el('i'))
-      target.bubble.appendChild(typing)
+    if (text === '') {
+      if (!done) {
+        const typing = el('span', 'typing')
+        typing.appendChild(el('i'))
+        typing.appendChild(el('i'))
+        typing.appendChild(el('i'))
+        target.bubble.appendChild(typing)
+      }
+      return
     }
+    paintMarkdown(target.bubble, text, done)
     return
   }
 
-  if (live !== null) target.bubble.appendChild(live)
-  paintMarkdown(target.bubble, text, done)
+  if (target.stableHost === undefined || !target.stableHost.isConnected) {
+    if (live !== null) live.remove()
+    clear(target.bubble)
+    if (live !== null) target.bubble.appendChild(live)
+    target.stableHost = el('div', 'stream-stable')
+    target.tailHost = el('div', 'stream-tail')
+    target.bubble.appendChild(target.stableHost)
+    target.bubble.appendChild(target.tailHost)
+    target.stableText = ''
+    target.tailPlainText = ''
+  }
+
+  // 把已稳定的完整段落只渲染一次；尾段保持有界，避免整段 O(n²) 重解析。
+  let stableText = target.stableText ?? ''
+  if (!text.startsWith(stableText)) {
+    clear(target.stableHost)
+    stableText = ''
+  }
+  const boundary = text.lastIndexOf('\n\n')
+  if (boundary > stableText.length && text.length - boundary > 1200) {
+    const segment = text.slice(stableText.length, boundary + 2)
+    appendMarkdown(target.stableHost, segment)
+    stableText = text.slice(0, boundary + 2)
+    target.stableText = stableText
+    target.tailPlainText = ''
+  }
+  const tail = text.slice(stableText.length)
+  clear(target.tailHost)
+  if (tail.length <= 8000) {
+    appendMarkdown(target.tailHost, tail)
+    target.tailPlainText = ''
+  } else {
+    // 超长单段/代码块流式期间先增量纯文本，完成后统一 Markdown 渲染。
+    const pre = el('pre', 'stream-plain-tail')
+    pre.textContent = tail
+    target.tailHost.appendChild(pre)
+    target.tailPlainText = tail
+  }
+  target.tailHost.appendChild(el('span', 'caret'))
 }
 
 // ─────────────────────────── 滚动 ───────────────────────────
@@ -1739,6 +2133,7 @@ async function loadOlderMessages(button) {
   const thread = $('thread')
   const previousHeight = thread.scrollHeight
   state.messages = incoming.concat(state.messages)
+  state.visibleMessageLimit += incoming.length
   state.hasMoreMessages = res.body.hasMore === true
   renderMessages()
   // ⚠️ 保持视觉位置：否则插入历史后视口会「跳」到别处
@@ -1777,6 +2172,8 @@ const MAX_ATTACHMENT_TOTAL_BYTES = 5 * 1024 * 1024
 const MAX_ATTACHMENTS = 6
 /** 文本附件最多读取的字符数（超出截断并说明）。 */
 const MAX_TEXT_ATTACHMENT_CHARS = 60_000
+/** 所有文本附件合计上限，确保拼进消息后仍在落库/上下文预算内。 */
+const MAX_TEXT_ATTACHMENT_TOTAL_CHARS = 80_000
 
 /** 人类可读的文件大小。 */
 function humanSize(bytes) {
@@ -1816,14 +2213,26 @@ function classifyAttachment(file) {
   const name = typeof file.name === 'string' ? file.name : 'unnamed'
   const ext = (name.split('.').pop() ?? '').toLowerCase()
 
+  if (mime === 'image/svg+xml' || ext === 'svg') {
+    return { kind: null, ok: false, reason: '不支持 SVG 图片附件（可能包含脚本或外链），请转成 PNG/JPEG 后上传。' }
+  }
   if (mime.startsWith('image/')) return { kind: 'image', ok: true }
   // 文本类：按 MIME 或扩展名（有些系统上传 .md 时 MIME 是空串）
   const TEXT_MIMES = ['application/json', 'application/xml', 'application/javascript', 'application/x-yaml']
-  const TEXT_EXTS = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'yml', 'yaml', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'java', 'c', 'cpp', 'h', 'rs', 'rb', 'php', 'sh', 'sql', 'html', 'css', 'xml', 'ini', 'conf', 'env']
+  const TEXT_EXTS = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'yml', 'yaml', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'java', 'c', 'cpp', 'h', 'rs', 'rb', 'php', 'sh', 'sql', 'html', 'css', 'xml', 'ini', 'conf', 'env', 'pem', 'key']
   if (mime.startsWith('text/') || TEXT_MIMES.includes(mime) || TEXT_EXTS.includes(ext)) {
     return { kind: 'text', ok: true }
   }
   return { kind: null, ok: false, reason: `不支持的文件类型（${mime || ext || '未知'}）。目前支持图片与纯文本类文件。` }
+}
+
+function isSensitiveAttachmentName(name) {
+  const lower = String(name ?? '').toLowerCase()
+  return lower === '.env'
+    || lower.startsWith('.env.')
+    || lower.endsWith('.env')
+    || /(^|[._-])(secret|secrets|credential|credentials|private[-_]?key|id_rsa|id_ed25519)([._-]|$)/.test(lower)
+    || /\.(pem|key|p12|pfx)$/.test(lower)
 }
 
 /** 加入附件（含校验）。 */
@@ -1861,6 +2270,10 @@ async function addAttachments(fileList) {
       toast(`「${file.name}」太大（${humanSize(file.size)}），上限 ${humanSize(MAX_ATTACHMENT_BYTES)}`)
       continue
     }
+    if (isSensitiveAttachmentName(file.name)
+      && !window.confirm(`「${file.name}」看起来可能包含密钥或凭据。\n\n附件内容会发送给所选模型并保存在聊天记录中。确定要上传吗？`)) {
+      continue
+    }
     try {
       if (verdict.kind === 'image') {
         const data = await readAsDataUrl(file)
@@ -1870,8 +2283,17 @@ async function addAttachments(fileList) {
         })
       } else {
         let text = await readAsText(file)
-        if (text.length > MAX_TEXT_ATTACHMENT_CHARS) {
-          text = `${text.slice(0, MAX_TEXT_ATTACHMENT_CHARS)}\n…（文件过长已截断，原长 ${text.length} 字符）`
+        const usedTextChars = state.attachments
+          .filter((a) => a.kind === 'text')
+          .reduce((sum, a) => sum + a.data.length, 0)
+        const remaining = MAX_TEXT_ATTACHMENT_TOTAL_CHARS - usedTextChars
+        if (remaining <= 0) {
+          toast(`文本附件总长不能超过 ${MAX_TEXT_ATTACHMENT_TOTAL_CHARS} 字符`)
+          continue
+        }
+        const limit = Math.min(MAX_TEXT_ATTACHMENT_CHARS, remaining)
+        if (text.length > limit) {
+          text = `${text.slice(0, limit)}\n…（文件过长已截断，原长 ${text.length} 字符）`
         }
         state.attachments.push({
           id: newToken(), kind: 'text', name: file.name, size: file.size,
@@ -1900,7 +2322,7 @@ function renderAttachments() {
 
     if (attachment.kind === 'image') {
       const img = el('img', 'att-chip-thumb')
-      img.src = attachment.data
+      img.src = safeImageDataUrl(attachment.data)
       img.alt = attachment.name
       chip.appendChild(img)
     } else {
@@ -1939,9 +2361,9 @@ function renderAttachments() {
  *   `content` 可能是字符串或内容数组（OpenAI 两种都接受）；
  *   `plainText` 用于气泡展示与落库（图片在库里以文件名标注）。
  */
-function buildMessageContent(text) {
-  const images = state.attachments.filter((a) => a.kind === 'image')
-  const texts = state.attachments.filter((a) => a.kind === 'text')
+function buildMessageContent(text, attachments = state.attachments) {
+  const images = attachments.filter((a) => a.kind === 'image')
+  const texts = attachments.filter((a) => a.kind === 'text')
 
   // 文本附件拼到正文前面（模型更容易把它当作用户提供的资料）
   let composed = text
@@ -2101,17 +2523,22 @@ $('stop').addEventListener('click', () => stopStreaming())
  * 「我上一条调了工具、结果是 X」，于是它会**再调一次**同一个工具
  * —— 表现为「问一句天气，工具被调了三四次」。
  */
-function buildContext() {
-  const messages = []
-  for (const message of state.messages) {
+const MAX_CONTEXT_CHARS = 160_000
+
+function contextEntryChars(entry) {
+  try { return JSON.stringify(entry).length } catch { return String(entry?.content ?? '').length }
+}
+
+function buildContextWithBudget(sourceMessages = state.messages) {
+  const units = []
+  for (const message of sourceMessages) {
     if (message.role !== 'user' && message.role !== 'assistant') continue
     if (message.role === 'assistant' && message.status !== 'done') continue
     const hasContent = typeof message.content === 'string' && message.content !== ''
     const toolCalls = Array.isArray(message.toolCalls) ? message.toolCalls : []
-
-    // 有工具调用的 assistant 消息：即使正文为空也必须带上（正文本来就可能为空）
+    const entries = []
     if (message.role === 'assistant' && toolCalls.length > 0) {
-      messages.push({
+      entries.push({
         role: 'assistant',
         content: hasContent ? message.content : '',
         tool_calls: toolCalls.map((call) => ({
@@ -2120,166 +2547,158 @@ function buildContext() {
           function: { name: call.name, arguments: call.arguments },
         })),
       })
-      /*
-       * 🔴 **工具结果必须紧跟在同一条 assistant 消息之后**（真实缺陷，2026-12-11）。
-       *
-       * 第一版在这里 `continue` 了 —— 于是 `tool_calls` 发出去了，
-       * 对应的 `role: tool` 结果**一条都没发**。上游看到「模型要求调工具、
-       * 但没有结果」，直接回 400 `tool call and result not match`
-       * （题目里的第二轮就是这么失败的）。
-       *
-       * ⚠️ 协议顺序是硬性的：`assistant(tool_calls)` → `tool(id=...)` × N → 下一轮。
-       * 顺序错、缺一条、id 对不上，上游都拒。
-       */
       const results = Array.isArray(message.toolResults) ? message.toolResults : []
       for (const result of results) {
-        // ⚠️ 协议要求每条 tool 消息都带 `tool_call_id`；缺了上游无法配对
         if (typeof result.id !== 'string' || result.id === '') continue
-        messages.push({ role: 'tool', tool_call_id: result.id, content: result.content })
+        entries.push({ role: 'tool', tool_call_id: result.id, content: result.content })
       }
-      continue
+    } else if (hasContent) {
+      entries.push({
+        role: message.role,
+        content: message.role === 'user' && message.outboundContent !== undefined
+          ? message.outboundContent
+          : message.content,
+      })
     }
-
-    if (!hasContent) continue
-
-    /*
-     * 用户消息可能带图片：实际发出去的是**内容数组**（`image_url`），
-     * 而落库/展示用的是纯文本（`plainText`）。
-     *
-     * ⚠️ 优先用 `outboundContent`：那是发送时快照下来的真实请求内容。
-     * 从服务端读回的历史消息没有这个字段（图片没落库 —— 会撑爆 DO 单行上限），
-     * 于是退化成纯文本，模型看到的是「[图片：xxx]」这样的标注。
-     * 这个降级是**刻意的**，且已在 UI 上说明。
-     */
-    if (message.role === 'user' && message.outboundContent !== undefined) {
-      messages.push({ role: 'user', content: message.outboundContent })
-      continue
+    if (entries.length > 0) {
+      units.push({
+        entries,
+        chars: entries.reduce((sum, entry) => sum + contextEntryChars(entry), 0),
+      })
     }
-    messages.push({ role: message.role, content: message.content })
   }
-  return messages
+
+  let total = units.reduce((sum, unit) => sum + unit.chars, 0)
+  let omitted = 0
+  // 从最旧的完整单元开始截断，绝不拆开 tool_calls 与 tool 结果。
+  while (units.length > 1 && total > MAX_CONTEXT_CHARS) {
+    const removed = units.shift()
+    total -= removed.chars
+    omitted += removed.entries.length
+  }
+  return {
+    messages: units.flatMap((unit) => unit.entries),
+    omitted,
+    totalChars: total,
+    budgetChars: MAX_CONTEXT_CHARS,
+  }
 }
 
-/** 发送消息。 */
+function buildContext(sourceMessages = state.messages) {
+  return buildContextWithBudget(sourceMessages).messages
+}
+
+/** 发送消息：入口处一次性快照文本、附件、模型与参数。 */
 async function sendMessage() {
+  if (state.sending || state.streaming) return
   const input = $('input')
   const text = input.value.trim()
-  const hasAttachments = state.attachments.length > 0
-  // ⚠️ 只有附件也能发（「解释这张图」）；两者都空才不发
-  if ((text === '' && !hasAttachments) || state.streaming) return
-  if (text.length > MAX_MESSAGE_CHARS) { toast('消息太长，请分段发送'); return }
+  const attachments = state.attachments.slice()
+  if (text === '' && attachments.length === 0) return
+  const composedChars = text.length + attachments
+    .filter((a) => a.kind === 'text')
+    .reduce((sum, a) => sum + a.data.length + a.name.length + 16, 0)
+  if (composedChars > MAX_MESSAGE_CHARS) {
+    toast(`消息与文本附件合计 ${composedChars} 字符，超过 ${MAX_MESSAGE_CHARS} 上限，请删减后发送`)
+    return
+  }
   if (state.model === '') { toast('请先选择模型'); openModelModal(); return }
 
-  /*
-   * 🔴 **互斥必须在入口立刻生效**（真实缺陷，2026-12-13）。
-   *
-   * `state.streaming = true` 原本在 `streamAssistant()` 里才置位，而
-   * `await ensureConversation()`（一次网络往返，首条消息时还要**新建会话**）
-   * 在这之前。那个窗口里 `state.streaming` 仍是 false、输入框也还没清空
-   * ⇒ 双击 Enter / 连点发送会各自走完一遍：
-   *   - 产出**两条重复的用户消息**（各自 `newToken()`，幂等键不同 ⇒ 服务端也挡不住）；
-   *   - 首条消息时还会**建出两个会话**（两次 `POST /conversations`）。
-   *
-   * ⇒ 用一个独立的「发送中」标志在**第一行**加锁，`finally` 里释放。
-   * 不用 `state.streaming` 是因为它表达的是「正在接收回复」，
-   * 而这里要表达的是「这次发送动作还在进行中」——两者生命周期不同：
-   * 发送动作在收到首个响应前就结束了，而 streaming 要持续到整轮结束。
-   */
-  if (state.sending) return
+  const snapshot = {
+    text,
+    attachments,
+    model: state.model,
+    params: { ...state.params },
+    conversationIdAtStart: state.currentId,
+    generation: state.identityGeneration,
+  }
   state.sending = true
+  // 立刻清掉已快照的输入；等待建会话期间新输入/新附件不会被串入本轮。
+  input.value = ''
+  state.attachments = []
+  renderAttachments()
+  autoGrow()
+  updateComposerState()
   try {
-    await sendMessageInner(input, text, hasAttachments)
+    await sendMessageInner(snapshot)
   } finally {
     state.sending = false
+    updateComposerState()
   }
 }
 
-/** 真正的发送逻辑（由 `sendMessage` 持锁调用）。 */
-async function sendMessageInner(input, text, hasAttachments) {
-  const conversationId = await ensureConversation()
-  if (conversationId === '') return
+function restoreSendSnapshot(snapshot) {
+  const input = $('input')
+  if (input.value === '') input.value = snapshot.text
+  if (state.attachments.length === 0) state.attachments = snapshot.attachments.slice()
+  renderAttachments()
+  autoGrow()
+  updateComposerState()
+}
 
-  // 附件在**发送那一刻**快照下来，然后立刻清空输入区 ——
-  // 否则用户在生成期间追加附件会改变已发出消息的内容
-  const attachments = state.attachments.slice()
-  const { content, plainText } = buildMessageContent(text)
+async function sendMessageInner(snapshot) {
+  const conversationId = await ensureConversation(snapshot)
+  if (conversationId === '' || snapshot.generation !== state.identityGeneration) {
+    if (snapshot.generation === state.identityGeneration) restoreSendSnapshot(snapshot)
+    return
+  }
 
+  const { content, plainText } = buildMessageContent(snapshot.text, snapshot.attachments)
   const userToken = newToken()
   const userMessage = {
     id: `local-${userToken}`,
     role: 'user',
     content: plainText,
-    /*
-     * 🔴 **气泡里只显示用户自己敲的字**（真实缺陷，2026-12-11）。
-     *
-     * `content` 是「拼进附件正文后的完整上下文」—— 它要落库，也要给模型看。
-     * 但如果直接拿它渲染气泡，用户会看到自己写的三行字被**整份文件内容**
-     * 顶开，而且和附件卡片**重复展示**。第一版就是这样，截图里
-     * 一个 `.md` 附件把 6 行原文全铺在气泡里。
-     *
-     * ⇒ 展示与上下文分开：`display` 只放用户输入（附件由卡片承担）。
-     */
-    display: text !== '' ? text : '（仅附件）',
-    // ⚠️ 实际发给模型的内容单独存（可能是内容数组，含 Base64 图片）
+    display: snapshot.text !== '' ? snapshot.text : '（仅附件）',
     outboundContent: content,
-    attachments: attachments.map((a) => ({
+    attachments: snapshot.attachments.map((a) => ({
       kind: a.kind, name: a.name, size: a.size,
-      // 图片在气泡里要能显示，故保留 data（文本附件不重复存，正文里已有）
       data: a.kind === 'image' ? a.data : '',
     })),
     reasoning: '',
     status: 'done',
-    model: state.model,
-    // 消息要记住自己属于哪个会话（retrySave 靠它，见该函数的说明）
+    model: snapshot.model,
     conversationId,
     createdAt: Date.now(),
     clientToken: userToken,
   }
-  state.messages.push(userMessage)
-  input.value = ''
-  state.attachments = []
-  renderAttachments()
-  autoGrow()
-  renderMessages()
-  updateComposerState()
-  updateEmptyState()
-  scrollToBottom(true)
+  const stillHere = appendMessageIfCurrent(conversationId, userMessage)
+  if (stillHere) {
+    renderMessages()
+    updateEmptyState()
+    scrollToBottom(true)
+  }
 
-  // 落库用户消息（不等它 —— 生成不能因为一次写库而延迟开始）
-  //
-  // ⚠️ 落库的是 `plainText`（图片以文件名标注），**不落 Base64**：
-  // 一条 4 MB 的图片 base64 后约 5.3 MB，会撑爆 DO 单行 2 MB 上限并导致写入失败。
-  // 图片本身只在**本次请求**里发给模型，历史上下文里以文字标注代替。
-  const userSave = saveMessage(conversationId, {
+  const contextSource = stillHere
+    ? state.messages.slice()
+    : [userMessage]
+  const userSave = saveMessageWithRecreate(conversationId, {
     role: 'user',
     content: plainText,
     status: 'done',
-    model: state.model,
+    model: snapshot.model,
     clientToken: userToken,
-  }).then((result) => {
+  }, snapshot).then((result) => {
+    const actualId = result.conversationId ?? conversationId
+    userMessage.conversationId = actualId
     if (result.ok && result.message !== undefined) {
-      // 用服务端 id 替换本地 id（后续「重新生成」要用真实 id）
-      const target = state.messages.find((m) => m.clientToken === userToken)
-      if (target !== undefined) {
-        target.id = result.message.id
-        target.unsaved = false
-      }
-    } else if (result.status === 404) {
-      // 会话被删了（另一个标签页？）：重建一次并重试
-      state.currentId = ''
-      void ensureConversation()
+      userMessage.id = result.message.id
+      userMessage.unsaved = false
     } else {
-      const target = state.messages.find((m) => m.clientToken === userToken)
-      if (target !== undefined) target.unsaved = true
-      renderMessages()
-      // ⚠️ 配额类失败要给可执行提示（见 showActionableError 的说明）
+      userMessage.unsaved = true
+      if (state.currentId === actualId) renderMessages()
       if (!showActionableError(result)) {
         toast('用户消息未能保存，可点「重试保存」')
       }
     }
+    return result
   })
 
-  await streamAssistant(conversationId, userSave)
+  await streamAssistant(conversationId, userSave, {
+    ...snapshot,
+    contextSource,
+    firstUserContent: snapshot.text !== '' ? snapshot.text : plainText,
+  })
 }
 
 /**
@@ -2291,7 +2710,7 @@ async function sendMessageInner(input, text, hasAttachments) {
  * 且它只支持 GET（我们需要 POST 一个 JSON body）。
  * ⇒ 用 `fetch` 读响应流，自己按 SSE 规则切帧。
  */
-async function streamAssistant(conversationId, userSavePromise) {
+async function streamAssistant(conversationId, userSavePromise, options = {}) {
   /*
    * 🔴 **本轮用的模型必须在这里快照**（真实缺陷，2026-12-13，前端审计 P2）。
    *
@@ -2301,14 +2720,22 @@ async function streamAssistant(conversationId, userSavePromise) {
    * 而且因为聊天页「模型名与当前模型相同就不显示」，
    * 这个错误永远不会显示出来，只能从落库/刷新后看到。
    */
-  const runModel = state.model
+  const runModel = options.model ?? state.model
+  const runParams = { ...(options.params ?? state.params) }
+  const runGeneration = options.generation ?? state.identityGeneration
+  const context = buildContextWithBudget(options.contextSource ?? state.messages.slice())
+  const contextMessages = context.messages.slice()
+  let runToolDefinitions = state.toolDefinitions.slice()
+  if (context.omitted > 0 && state.currentId === resolveConversationId(conversationId)) {
+    showNotice(`上下文较长，本次已省略最早的 ${context.omitted} 条消息（预算约 ${context.budgetChars} 字符）。`, false)
+  }
   const assistantToken = newToken()
-  const target = buildStreamingNode()
+  const target = buildStreamingNode(conversationId)
   const controller = new AbortController()
   state.abort = controller
   state.streaming = true
   updateComposerState()
-  scrollToBottom(true)
+  if (state.currentId === resolveConversationId(conversationId)) scrollToBottom(true)
 
   let content = ''
   let reasoning = ''
@@ -2351,14 +2778,13 @@ async function streamAssistant(conversationId, userSavePromise) {
  */
 async function streamOnce(allowTools = true) {
     const body = {
-      model: state.model,
-      messages: buildContext(),
+      model: runModel,
+      messages: contextMessages.slice(),
       stream: true,
     }
-    // 参数只在用户确实设过时才带 —— 少发字段就少一次「某家不认这个字段」的风险
-    if (typeof state.params.temperature === 'number') body.temperature = state.params.temperature
-    if (typeof state.params.max_tokens === 'number') body.max_tokens = state.params.max_tokens
-    if (typeof state.params.top_p === 'number') body.top_p = state.params.top_p
+    if (typeof runParams.temperature === 'number') body.temperature = runParams.temperature
+    if (typeof runParams.max_tokens === 'number') body.max_tokens = runParams.max_tokens
+    if (typeof runParams.top_p === 'number') body.top_p = runParams.top_p
     // 工具：只在用户开启时带。关掉时不发 `tools`，避免某些家因多一个字段而报错。
     // ⚠️ 定义来自**服务端**（`state.toolDefinitions`），不是前端硬编码 ——
     // 抄一份 schema 会与 Worker 侧的参数校验漂移。
@@ -2367,14 +2793,18 @@ async function streamOnce(allowTools = true) {
     // 进应用时那次加载可能因网络抖动失败。若就此不发 `tools`，
     // 模型永远收不到工具定义，只会说「我没有可用工具」——
     // 而界面一切正常，用户会以为模型不支持工具。
-    if (allowTools && state.params.toolsEnabled !== false && state.toolDefinitions.length === 0) {
+    if (allowTools && runParams.toolsEnabled !== false && runToolDefinitions.length === 0
+      && runGeneration === state.identityGeneration) {
       const reloaded = await loadToolDefinitions(api)
-      state.toolDefinitions = reloaded.definitions
-      state.toolCatalog = reloaded.catalog
-      updateModelLabels()
+      if (runGeneration === state.identityGeneration) {
+        runToolDefinitions = reloaded.definitions.slice()
+        state.toolDefinitions = reloaded.definitions
+        state.toolCatalog = reloaded.catalog
+        updateModelLabels()
+      }
     }
-    if (allowTools && state.params.toolsEnabled !== false && state.toolDefinitions.length > 0) {
-      body.tools = state.toolDefinitions
+    if (allowTools && runParams.toolsEnabled !== false && runToolDefinitions.length > 0) {
+      body.tools = runToolDefinitions
       body.tool_choice = 'auto'
     }
 
@@ -2410,65 +2840,67 @@ async function streamOnce(allowTools = true) {
       let buffer = ''
       let finished = false
 
+      const processPayload = (payload) => {
+        const trimmed = payload.trim()
+        if (trimmed === '') return
+        if (trimmed === '[DONE]') { finished = true; return }
+        let frame
+        try { frame = JSON.parse(trimmed) } catch { return }
+        if (frame?.error !== undefined) {
+          failed = typeof frame.error === 'string' ? frame.error : (frame.error?.message ?? '上游返回错误')
+          finished = true
+          return
+        }
+        const delta = frame?.choices?.[0]?.delta
+        if (delta === undefined) return
+        const piece = typeof delta.content === 'string' ? delta.content : ''
+        const thinkPiece = typeof delta.reasoning_content === 'string'
+          ? delta.reasoning_content
+          : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
+        if (piece !== '' || thinkPiece !== '') {
+          content += piece
+          reasoning += thinkPiece
+          if (state.currentId === resolveConversationId(conversationId)) {
+            paintStreaming(target, content, false)
+            scrollToBottom(false)
+          }
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const piece2 of delta.tool_calls) {
+            const index = typeof piece2.index === 'number' ? piece2.index : 0
+            const current = toolCalls.get(index) ?? { id: '', name: '', arguments: '' }
+            if (typeof piece2.id === 'string' && piece2.id !== '') current.id = piece2.id
+            const fn = piece2.function
+            if (fn !== undefined) {
+              if (typeof fn.name === 'string' && fn.name !== '') current.name += fn.name
+              if (typeof fn.arguments === 'string') current.arguments += fn.arguments
+            }
+            toolCalls.set(index, current)
+          }
+          if (content === '' && state.currentId === resolveConversationId(conversationId)
+            && !target.bubble.querySelector('.tool-pending')) {
+            paintStreaming(target, '', false)
+            target.bubble.appendChild(el('div', 'tool-pending', '正在调用工具…'))
+          }
+        }
+      }
+
       while (!finished) {
         const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-
-        let boundary = buffer.indexOf('\n\n')
-        while (boundary >= 0) {
-          const chunk = buffer.slice(0, boundary)
-          buffer = buffer.slice(boundary + 2)
-          boundary = buffer.indexOf('\n\n')
-
-          for (const line of chunk.split('\n')) {
-            if (!line.startsWith('data:')) continue
-            const payload = line.slice(5).trim()
-            if (payload === '') continue
-            if (payload === '[DONE]') { finished = true; break }
-            let frame
-            try { frame = JSON.parse(payload) } catch { continue }
-            if (frame?.error !== undefined) {
-              failed = typeof frame.error === 'string' ? frame.error : (frame.error?.message ?? '上游返回错误')
-              finished = true
-              break
-            }
-            const delta = frame?.choices?.[0]?.delta
-            if (delta === undefined) continue
-
-            const piece = typeof delta.content === 'string' ? delta.content : ''
-            const thinkPiece = typeof delta.reasoning_content === 'string'
-              ? delta.reasoning_content
-              : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
-            if (piece !== '' || thinkPiece !== '') {
-              content += piece
-              reasoning += thinkPiece
-              paintStreaming(target, content, false)
-              scrollToBottom(false)
-            }
-
-            // 工具调用分片：按 index 合并
-            if (Array.isArray(delta.tool_calls)) {
-              for (const piece2 of delta.tool_calls) {
-                const index = typeof piece2.index === 'number' ? piece2.index : 0
-                const current = toolCalls.get(index) ?? { id: '', name: '', arguments: '' }
-                if (typeof piece2.id === 'string' && piece2.id !== '') current.id = piece2.id
-                const fn = piece2.function
-                if (fn !== undefined) {
-                  if (typeof fn.name === 'string' && fn.name !== '') current.name += fn.name
-                  if (typeof fn.arguments === 'string') current.arguments += fn.arguments
-                }
-                toolCalls.set(index, current)
-              }
-              // 有工具调用时给个可见反馈，而不是让用户盯着空白等
-              if (content === '' && !target.bubble.querySelector('.tool-pending')) {
-                // ⚠️ 用 `paintStreaming` 而不是 `clear(bubble)` —— 后者会把
-                // 前面轮次已经插入的工具卡片一起清掉（见 paintStreaming 的说明）
-                paintStreaming(target, '', false)
-                target.bubble.appendChild(el('div', 'tool-pending', '正在调用工具…'))
-              }
-            }
+        if (done) {
+          buffer += decoder.decode()
+          const tail = extractSsePayloads(buffer, true)
+          for (const payload of tail.payloads) {
+            processPayload(payload)
+            if (finished) break
           }
+          break
+        }
+        buffer += decoder.decode(value, { stream: true })
+        const extracted = extractSsePayloads(buffer, false)
+        buffer = extracted.rest
+        for (const payload of extracted.payloads) {
+          processPayload(payload)
           if (finished) break
         }
       }
@@ -2523,7 +2955,8 @@ async function streamOnce(allowTools = true) {
       content,
       reasoning,
       status: 'done',
-      model: state.model,
+      model: runModel,
+      conversationId: resolveConversationId(conversationId),
       createdAt: Date.now(),
       toolCalls: calls,
       toolResults: [],
@@ -2548,7 +2981,21 @@ async function streamOnce(allowTools = true) {
       })
       toolResults.push(roundMessage.toolResults[roundMessage.toolResults.length - 1])
     }
-    state.messages.push(roundMessage)
+    appendMessageIfCurrent(conversationId, roundMessage)
+    contextMessages.push({
+      role: 'assistant',
+      content: roundMessage.content,
+      tool_calls: calls.map((call) => ({
+        id: call.id,
+        type: 'function',
+        function: { name: call.name, arguments: call.arguments },
+      })),
+    })
+    for (const result of roundMessage.toolResults) {
+      if (result.id !== '') {
+        contextMessages.push({ role: 'tool', tool_call_id: result.id, content: result.content })
+      }
+    }
     /*
      * 🔴 **流式期间不要把工具轮次立刻画进列表**（用户反馈，2026-12-11）。
      *
@@ -2561,8 +3008,10 @@ async function streamOnce(allowTools = true) {
      * bubble）。整轮结束后再统一 `renderMessages()`，那时 `groupTurns`
      * 会把这一轮的所有 part 合成**一个**渲染单元。
      */
-    renderStreamingToolCards(target, roundMessage.toolResults)
-    scrollToBottom(true)
+    if (state.currentId === resolveConversationId(conversationId)) {
+      renderStreamingToolCards(target, roundMessage.toolResults)
+      scrollToBottom(true)
+    }
 
     // ⚠️ **立即落库**这条工具轮次消息。
     //
@@ -2574,7 +3023,7 @@ async function streamOnce(allowTools = true) {
     //
     // 更糟的是：前端重放上下文（`buildContext`）依赖这条消息的 `toolCalls`。
     // 不落库 ⇒ 刷新后上下文里没有工具调用记录 ⇒ 模型会**再调一次**同一个工具。
-    void saveMessage(conversationId, {
+    void saveMessageWithRecreate(conversationId, {
       role: 'assistant',
       content: roundMessage.content,
       reasoning: roundMessage.reasoning,
@@ -2585,8 +3034,12 @@ async function streamOnce(allowTools = true) {
       toolResults: roundMessage.toolResults.map((r) => ({
         id: r.id, name: r.name, arguments: r.arguments, content: r.content, ok: r.ok,
       })),
-    }).then((savedRound) => {
-      if (!savedRound.ok) {
+    }, options).then((savedRound) => {
+      roundMessage.conversationId = savedRound.conversationId ?? roundMessage.conversationId
+      if (savedRound.ok && savedRound.message !== undefined) {
+        roundMessage.id = savedRound.message.id
+        roundMessage.unsaved = false
+      } else if (!savedRound.ok) {
         roundMessage.unsaved = true
         // ⚠️ 流式期间不重渲染（会让工具轮次单独成块）；整轮结束时会统一渲染
       }
@@ -2631,8 +3084,8 @@ async function streamOnce(allowTools = true) {
     }
   }
 
+  if (state.abort === controller) state.abort = undefined
   state.streaming = false
-  state.abort = undefined
   updateComposerState()
 
   /*
@@ -2648,7 +3101,7 @@ async function streamOnce(allowTools = true) {
    * ⇒ 把「落库」与「渲染」拆开：**落库永远按 convId**，
    *   **渲染必须先核对 `state.currentId === convId`**。
    */
-  const stillHere = state.currentId === conversationId
+  const stillHere = state.currentId === resolveConversationId(conversationId)
   if (stillHere) {
     // 收尾渲染
     const status = failed !== '' ? 'error' : stopped ? 'stopped' : 'done'
@@ -2668,7 +3121,7 @@ async function streamOnce(allowTools = true) {
     status,
     model: runModel,
     // ⚠️ 同上：记住所属会话（切换后「重试保存」不会存错地方）
-    conversationId,
+    conversationId: resolveConversationId(conversationId),
     createdAt: Date.now(),
     clientToken: assistantToken,
   }
@@ -2684,7 +3137,7 @@ async function streamOnce(allowTools = true) {
   }
 
   if (stillHere) {
-    state.messages.push(assistantMessage)
+    appendMessageIfCurrent(conversationId, assistantMessage)
     renderMessages()
     updateEmptyState()
     scrollToBottom(false)
@@ -2692,7 +3145,7 @@ async function streamOnce(allowTools = true) {
 
   // 落库 assistant 消息
   await userSavePromise
-  const saved = await saveMessage(conversationId, {
+  const saved = await saveMessageWithRecreate(conversationId, {
     role: 'assistant',
     content: assistantMessage.content,
     reasoning: assistantMessage.reasoning,
@@ -2711,30 +3164,29 @@ async function streamOnce(allowTools = true) {
      *
      * ⇒ 一条消息要么带 `toolCalls`（发起调用），要么什么都不带（结论）。
      */
-  })
+  }, options)
+  assistantMessage.conversationId = saved.conversationId ?? assistantMessage.conversationId
   if (saved.ok && saved.message !== undefined) {
-    const target2 = state.messages.find((m) => m.clientToken === assistantToken)
-    if (target2 !== undefined) target2.id = saved.message.id
+    assistantMessage.id = saved.message.id
+    assistantMessage.unsaved = false
   } else {
-    const target2 = state.messages.find((m) => m.clientToken === assistantToken)
-    if (target2 !== undefined) target2.unsaved = true
-    renderMessages()
+    assistantMessage.unsaved = true
+    if (state.currentId === assistantMessage.conversationId) renderMessages()
     /*
      * ⚠️ 配额类失败（507）要说清「你的历史不会被自动删除、请自己清理」，
      * 并给足阅读时间 —— 否则用户只会看到「没保存」，不知道该怎么办。
      */
-    if (!showActionableError({ status: saved.status, body: saved.body, retryAfter: saved.retryAfter })) {
+    if (!showActionableError(saved)) {
       toast('回答未能保存到服务器（内容仍在页面上）')
     }
   }
 
   // 自动命名：只在默认标题时做一次
-  void maybeAutoTitle(conversationId, assistantMessage)
+  void maybeAutoTitle(assistantMessage.conversationId, options.firstUserContent)
 
-  if (status === 'error' && failed !== '') {
-    showNotice(failed, true)
-  } else {
-    hideNotice()
+  if (state.currentId === assistantMessage.conversationId) {
+    if (status === 'error' && failed !== '') showNotice(failed, true)
+    else if (context.omitted === 0) hideNotice()
   }
 }
 
@@ -2764,17 +3216,18 @@ function hideNotice() {
  * ⚠️ 条件必须严格：用户手动改过名之后，任何自动标题都会把它冲掉 ——
  * 那是「系统覆盖用户输入」的典型缺陷。
  */
-async function maybeAutoTitle(conversationId, assistantMessage) {
-  void assistantMessage
-  const conversation = state.conversations.find((c) => c.id === conversationId)
-  if (conversation === undefined) return
-  if (conversation.title !== '新对话') return
-  const firstUser = state.messages.find((m) => m.role === 'user')
-  if (firstUser === undefined) return
-
-  const title = deriveTitleLocal(firstUser.content)
-  const ok = await patchConversation(conversationId, { title }, false)
-  if (ok && state.currentId === conversationId) $('conv-title').textContent = title
+async function maybeAutoTitle(conversationId, firstUserContent) {
+  const actualId = resolveConversationId(conversationId)
+  const conversation = state.conversations.find((c) => c.id === actualId)
+  if (conversation === undefined || conversation.title !== '新对话') return
+  let source = typeof firstUserContent === 'string' ? firstUserContent : ''
+  if (source === '' && state.currentId === actualId) {
+    source = state.messages.find((m) => m.role === 'user')?.content ?? ''
+  }
+  if (source === '') return
+  const title = deriveTitleLocal(source)
+  const ok = await patchConversation(actualId, { title }, false)
+  if (ok && state.currentId === actualId) $('conv-title').textContent = title
 }
 
 /**
@@ -2836,6 +3289,15 @@ async function regenerate(messageId) {
    * `state.currentId` 推导，截的与重放的就是**另一个会话**的内容。
    */
   const convId = state.currentId
+  const removedCount = state.messages.length - firstAssistantIndex
+  if (!window.confirm(
+    `重新生成将删除本轮回答及其后的 ${removedCount} 条消息，且不可恢复。\n\n确定继续吗？`,
+  )) return
+  const messagesSnapshot = state.messages.slice()
+  const contextSource = messagesSnapshot.slice(0, userIndex + 1)
+  const firstUserContent = messagesSnapshot[userIndex]?.display
+    ?? messagesSnapshot[userIndex]?.content
+    ?? ''
   if (convId !== '') {
     // 从**这一轮的第一条**截断，服务端才会把整轮（含工具轮次）一起删掉
     const firstId = state.messages[firstAssistantIndex].id
@@ -2856,7 +3318,13 @@ async function regenerate(messageId) {
   renderMessages()
   scrollToBottom(true)
 
-  await streamAssistant(state.currentId, Promise.resolve())
+  await streamAssistant(convId, Promise.resolve(), {
+    model: state.model,
+    params: { ...state.params },
+    generation: state.identityGeneration,
+    contextSource,
+    firstUserContent,
+  })
 }
 
 // ─────────────────────────── 重试保存 ───────────────────────────
@@ -2877,7 +3345,7 @@ async function retrySave(message) {
     toast('这条消息属于另一个会话，请先切回那个会话再重试')
     return
   }
-  const saved = await saveMessage(targetConvId, {
+  const saved = await saveMessageWithRecreate(targetConvId, {
     role: message.role,
     content: message.content,
     reasoning: message.reasoning ?? '',
@@ -2893,19 +3361,15 @@ async function retrySave(message) {
           id: r.id, name: r.name, arguments: r.arguments, content: r.content, ok: r.ok,
         })) }
       : {}),
-  })
+  }, { model: message.model, params: { ...state.params } })
   if (!saved.ok) {
-    const exists = await api(`/chat/api/conversations/${state.currentId}`)
-    if (exists.status === 404) {
-      toast('这个会话已在服务端被删除，无法保存')
-      return
-    }
     toast(`仍然失败：${errorText(saved)}`)
     return
   }
   message.unsaved = false
+  message.conversationId = saved.conversationId ?? targetConvId
   if (saved.message !== undefined) message.id = saved.message.id
-  renderMessages()
+  if (state.currentId === message.conversationId) renderMessages()
   toast('已保存')
 }
 
@@ -2918,17 +3382,22 @@ async function retrySave(message) {
  * **丢失样式与返回路径**；用户还得手动关标签页。这里用同一个弹窗。
  */
 function openImageViewer(dataUrl) {
-  const img = $('image-viewer-img')
-  img.src = dataUrl
-  $('image-modal').hidden = false
+  const safe = safeImageDataUrl(dataUrl)
+  if (safe === '') { toast('图片地址不安全，已阻止打开'); return }
+  $('image-viewer-img').src = safe
+  openModal($('image-modal'), $('image-close'))
 }
 
 function closeImageViewer() {
-  $('image-modal').hidden = true
-  $('image-viewer-img').src = ''
+  closeModal($('image-modal'))
+  $('image-viewer-img').removeAttribute('src')
 }
 
-$('image-modal').addEventListener('click', closeImageViewer)
+$('image-modal').addEventListener('click', (event) => {
+  if (event.target === $('image-modal')) closeImageViewer()
+})
+const imageCloseButton = $('image-close')
+if (imageCloseButton !== null) imageCloseButton.addEventListener('click', closeImageViewer)
 
 // ─────────────────────────── 侧边栏 ───────────────────────────
 
@@ -2952,16 +3421,29 @@ function isMobileLayout() {
  * ⇒ 桌面端侧栏是**常驻**的，根本不需要遮罩；只有移动端的抽屉才需要
  * （点空白处关掉它）。
  */
+function syncSidebarAccessibility(open) {
+  const sidebar = $('sidebar')
+  if (sidebar !== null) {
+    sidebar.toggleAttribute('inert', !open)
+    sidebar.setAttribute('aria-hidden', open ? 'false' : 'true')
+  }
+  for (const id of ['toggle-sidebar', 'toggle-sidebar-mobile']) {
+    const button = $(id)
+    if (button !== null) button.setAttribute('aria-expanded', open ? 'true' : 'false')
+  }
+}
+
 function openSidebar() {
   $('app').classList.remove('sb-hidden')
   $('overlay').hidden = !isMobileLayout()
+  syncSidebarAccessibility(true)
   try { localStorage.setItem(SIDEBAR_STORAGE, 'open') } catch { /* ignore */ }
 }
 
 function closeSidebar() {
   $('app').classList.add('sb-hidden')
-  // 收起时遮罩必须一起消失（否则它盖在页面上且无法点掉）
   $('overlay').hidden = true
+  syncSidebarAccessibility(false)
   try { localStorage.setItem(SIDEBAR_STORAGE, 'closed') } catch { /* ignore */ }
 }
 
@@ -3016,7 +3498,7 @@ function saveParams() {
 }
 
 function openSettings() {
-  $('settings-modal').hidden = false
+  openModal($('settings-modal'), $('settings-close'))
   $('set-temp').value = String(state.params.temperature ?? DEFAULT_PARAMS.temperature)
   $('set-temp-out').textContent = Number($('set-temp').value).toFixed(1)
   $('set-maxtok').value = String(state.params.max_tokens ?? DEFAULT_PARAMS.max_tokens)
@@ -3044,7 +3526,10 @@ function renderToolList() {
   }
 }
 
-function closeSettings() { $('settings-modal').hidden = true }
+function closeSettings() {
+  closeModal($('settings-modal'))
+  $('set-key').value = ''
+}
 
 $('open-settings').addEventListener('click', openSettings)
 $('settings-close').addEventListener('click', closeSettings)
@@ -3081,39 +3566,73 @@ $('settings-reset').addEventListener('click', () => {
   toast('已恢复默认')
 })
 
-$('set-key-change').addEventListener('click', () => {
-  closeSettings()
-  state.key = ''
-  saveKey('')
-  // ⚠️ 工具定义随密钥权限变化，必须清缓存重取
-  resetToolCache()
-  /*
-   * ⚠️ 模型目录也要清空（缓存本身按密钥指纹分片，不会串；但**内存里的**
-   * `state.models` 属于上一个身份，必须立刻丢弃 —— 否则换密钥后的第一屏
-   * 会短暂显示上一个人的目录）。
-   */
-  state.models = []
-  state.modelsFailed = false
-  updateModelLabels()
-  showGate('')
-})
-
-$('set-key-clear').addEventListener('click', () => {
-  if (!window.confirm('清除这台浏览器上的密钥？\n\n聊天记录仍保存在服务端，换回同一把密钥即可看到。')) return
-  closeSettings()
+function resetIdentityState() {
+  stopStreaming()
+  connectSeq += 1
+  state.identityGeneration += 1
+  state.loadToken += 1
+  conversationsLoadSeq += 1
+  recreatedConversationIds.clear()
+  recreatingConversations.clear()
   state.key = ''
   saveKey('')
   state.conversations = []
   state.messages = []
   state.currentId = ''
-  // 换身份 ⇒ 工具清单与附件都要重置（否则残留上一个人的附件）
-  resetToolCache()
+  state.query = ''
+  state.nextCursor = undefined
+  state.hasMoreConversations = false
+  state.hasMoreMessages = false
+  state.visibleMessageLimit = 80
+  state.models = []
+  state.model = ''
+  state.modelsFailed = false
+  state.modelsLoading = false
   state.toolCatalog = []
   state.toolDefinitions = []
+  resetToolCache()
   state.attachments = []
-  renderAttachments()
+  state.params = { ...DEFAULT_PARAMS }
+  state.streaming = false
+  state.sending = false
+  state.abort = undefined
+  for (const id of ['input', 'search', 'model-search', 'set-key', 'gate-key']) {
+    const node = $(id)
+    if (node !== null) node.value = ''
+  }
+  try {
+    localStorage.removeItem(CURRENT_STORAGE)
+    localStorage.removeItem(MODEL_STORAGE)
+    localStorage.removeItem(PARAMS_STORAGE)
+  } catch { /* ignore */ }
+  syncConversationUrl('')
+  for (const id of ['model-modal', 'settings-modal', 'rename-modal']) {
+    const modal = $(id)
+    if (modal !== null && !modal.hidden) closeModal(modal)
+  }
+  closeImageViewer()
+  hideNotice()
+  const toastBox = $('toast')
+  if (toastBox !== null) { toastBox.textContent = ''; toastBox.hidden = true }
+  $('conv-title').textContent = '新对话'
+  $('rename-conv').hidden = true
   renderConversationList()
   renderMessages()
+  renderAttachments()
+  updateModelLabels()
+  updateEmptyState()
+  autoGrow()
+  updateComposerState()
+}
+
+$('set-key-change').addEventListener('click', () => {
+  resetIdentityState()
+  showGate('')
+})
+
+$('set-key-clear').addEventListener('click', () => {
+  if (!window.confirm('清除这台浏览器上的密钥？\n\n聊天记录仍保存在服务端，换回同一把密钥即可看到。')) return
+  resetIdentityState()
   showGate('')
 })
 
@@ -3132,6 +3651,7 @@ for (const [id, close] of [
 // Esc 关闭最上层弹窗 / 停止生成
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return
+  if (!$('image-modal').hidden) { closeImageViewer(); return }
   if (!$('rename-modal').hidden) { closeRename(); return }
   if (!$('settings-modal').hidden) { closeSettings(); return }
   if (!$('model-modal').hidden) { closeModelModal(); return }
@@ -3223,6 +3743,13 @@ function init() {
         }
       }, 60_000)
     }
+  })
+
+  window.addEventListener('popstate', () => {
+    if (state.key === '') return
+    const id = conversationIdFromUrl()
+    if (id !== '' && id !== state.currentId) void openConversation(id, { syncUrl: 'none' })
+    else if (id === '' && state.currentId !== '') startNewConversation({ syncUrl: 'none' })
   })
 
   if (state.key === '') {

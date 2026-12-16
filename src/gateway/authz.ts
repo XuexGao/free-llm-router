@@ -6,21 +6,23 @@
  * 本模块**只做**「这请求能不能放行 / 放行后怎么记账」，
  * 不碰上游、不碰账号池。真正的转发仍在 `gateway/server.ts`。
  *
- * ## 为什么记账要分「放行」与「记账」两步
+ * ## 配额预留/结算（PR3）
  *
- * 放行时只知道请求数，**不知道 token 数**（要等上游回完才知道）。
- * 故：
- *   - 放行 → `countUse({ rejected: false, 但 input/output 记 0 })` 占住请求数名额；
- *   - 结束后 → `settleUsage(...)` 把真实 token 补上去。
+ * 放行时不知道真实 token 数（要等上游回完），故分两步：
+ *   - 放行 → `reserveQuota(...)` 在 DO 内**原子**占请求数 + 按估算预留 token；
+ *   - 结束后 → `settleUsage(...)` 退预留、加实际值；失败/取消 → `releaseQuota(...)`。
  *
- * ⚠️ 如果只在结束时记一次，那么**流式**响应会到最后一刻才计数 ——
- * 并发请求会全部穿过配额检查（「配额形同虚设」）。先占名额是必要的。
+ * ⚠️ 预留必须 await 且判定与占用同段完成：旧实现「读计数判定 → 异步记账」
+ * 让并发请求全部穿过检查，且整表读-改-写记账会互相覆盖。
+ * `authenticate` 里的配额检查只是**预检**（给被拒者准确原因），
+ * 真正的闸门是预留那一步的原子判定。
  */
 
 import type { Env } from '../env.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import {
   type ApiKeyRecord,
+  type ApiKeyUsage,
   checkQuota,
   hashApiKey,
   isWindowExpired,
@@ -98,6 +100,7 @@ export type AuthResult =
   | { kind: 'subkey'; record: ApiKeyRecord }
   | { kind: 'none' }
   | { kind: 'subkey-denied'; record: ApiKeyRecord; reason: string; status: number }
+  | { kind: 'rate-limited'; retryAfterMs: number }
 
 /** 子密钥池（全局，存在 `cn` 分片）。 */
 function keyPool(env: Env): DurableObjectStub<AccountPoolDO> {
@@ -105,16 +108,106 @@ function keyPool(env: Env): DurableObjectStub<AccountPoolDO> {
 }
 
 /**
+ * 鉴权失败限速（PR3）：每 IP 5 分钟内失败 30 次后限速。
+ *
+ * 阈值取向：正常客户端打错密钥重试几次就改对了，30 次/5 分钟不会误伤；
+ * 而在线爆破/无效密钥洪泛会被压到每 5 分钟 30 次 DO 查找以内。
+ * 主密钥命中**不受限速**（持有者本人不该被同 IP 的攻击者锁在门外，
+ * 且主密钥比较不碰 DO）；子密钥成功鉴权会清掉该 IP 的失败计数。
+ */
+const AUTH_FAILURE_LIMIT = 30
+const AUTH_FAILURE_WINDOW_MS = 5 * 60 * 1000
+
+/**
+ * 限速命中的 isolate 内负缓存：命中后一段时间内不再打 DO。
+ *
+ * ⚠️ 只是**放大防护**，不是权威判定（权威在 DO 的滑动窗口表）：
+ * 多 isolate 各自缓存一份，过期后回 DO 复查。没有它的话，
+ * 限速期间每个请求仍要一次 DO RPC，「限速」就没省下 DO 访问。
+ */
+const authBlockedUntil = new Map<string, number>()
+const AUTH_BLOCK_CACHE_MAX = 1024
+
+function rememberAuthBlock(ip: string, retryAfterMs: number): void {
+  if (ip === '' || retryAfterMs <= 0) return
+  if (authBlockedUntil.size >= AUTH_BLOCK_CACHE_MAX) {
+    const now = Date.now()
+    for (const [k, until] of authBlockedUntil) {
+      if (until <= now) authBlockedUntil.delete(k)
+    }
+    if (authBlockedUntil.size >= AUTH_BLOCK_CACHE_MAX) authBlockedUntil.clear()
+  }
+  authBlockedUntil.set(ip, Date.now() + retryAfterMs)
+}
+
+/** 弱主密钥警告只打一次（每 isolate），避免日志刷屏。 */
+let warnedWeakApiKey = false
+
+/**
+ * 主密钥强度提示（**只警告不拒绝**）。
+ *
+ * 部署文档推荐 `openssl rand -base64 32`（44 字符）；存量部署可能用了
+ * 较短口令，强制下限会让升级后全站 401 —— 那比弱口令本身更糟。
+ * 故 <32 字符只在日志里警告一次，文档注明建议长度。
+ */
+function warnIfWeakApiKey(expected: string): void {
+  if (warnedWeakApiKey || expected.length >= 32) return
+  warnedWeakApiKey = true
+  console.warn(
+    '[auth] API_KEY 长度不足 32 字符，强度偏弱。建议用 `openssl rand -base64 32` 重新生成并轮换。',
+  )
+}
+
+/** 记录一次鉴权失败（限速计数）；失败本身不影响本次 401 结果。 */
+export async function noteAuthFailure(env: Env, ip: string): Promise<void> {
+  if (ip === '') return
+  try {
+    const verdict = await keyPool(env).recordAuthFailure(ip, AUTH_FAILURE_WINDOW_MS, AUTH_FAILURE_LIMIT)
+    if (verdict.limited) rememberAuthBlock(ip, verdict.retryAfterMs)
+  } catch {
+    // 限速记账失败不改变鉴权结果（fail-closed 的是本次请求本身）
+  }
+}
+
+/**
+ * 该 IP 是否已被鉴权失败限速（管理面主密钥路径复用同一口径）。
+ * 先看 isolate 负缓存，命中不打 DO；RPC 失败时不误杀（返回未限速）。
+ */
+export async function authFailureGate(
+  env: Env,
+  ip: string,
+): Promise<{ limited: boolean; retryAfterMs: number }> {
+  if (ip === '') return { limited: false, retryAfterMs: 0 }
+  const blockedUntil = authBlockedUntil.get(ip) ?? 0
+  if (blockedUntil > Date.now()) return { limited: true, retryAfterMs: blockedUntil - Date.now() }
+  try {
+    const verdict = await keyPool(env).checkAuthFailureRate(ip, AUTH_FAILURE_WINDOW_MS, AUTH_FAILURE_LIMIT)
+    if (verdict.limited) {
+      rememberAuthBlock(ip, verdict.retryAfterMs)
+      return { limited: true, retryAfterMs: verdict.retryAfterMs }
+    }
+  } catch {
+    // 限速检查失败不误杀正常请求
+  }
+  return { limited: false, retryAfterMs: 0 }
+}
+
+/** 成功鉴权后清掉该 IP 的失败计数（不拖累同 IP 的正常客户端）。 */
+export async function clearAuthFailuresFor(env: Env, ip: string): Promise<void> {
+  if (ip === '') return
+  authBlockedUntil.delete(ip)
+  await keyPool(env).clearAuthFailures(ip).catch(() => {})
+}
+
+/**
  * 判定 `/v1/*` 请求的身份。
  *
- * 三种结果：
- * 1. `admin` —— 命中 `API_KEY`（全量权限，**不**受任何配额限制）；
- * 2. `subkey` —— 命中一把可用的子密钥（已通过全部配额检查）；
- * 3. `subkey-denied` —— 命中了子密钥但被拒（停用/过期/IP/模型/配额）。
+ * 结果：`admin`（主密钥，不受配额限制）/ `subkey`（子密钥预检通过，
+ * 真正占额在 `reserveQuota`）/ `subkey-denied`（命中但被拒，带原因）/
+ * `none`（没命中）/ `rate-limited`（该 IP 失败太多次）。
  *
  * ⚠️ 「命中但被拒」必须与「完全没命中」区分开：前者要告诉用户**为什么**，
- * 后者只能说「密钥无效」。把两者混成同一个 401 会让用户拿着一把
- * 明明存在的 Key 却不知道该改什么。
+ * 后者只能说「密钥无效」。
  *
  * @param model - 本次请求要用的模型（`/v1/models` 传空串 = 不做模型检查）。
  */
@@ -123,47 +216,62 @@ export async function authenticate(
   env: Env,
   model: string,
 ): Promise<AuthResult> {
-  // ⚠️ 双头解析：Claude Code / Anthropic SDK 发 `x-api-key`，其余发 `Authorization`。
-  // 两个都带且值不同 ⇒ 一律拒绝（见 `clientKeyOf` 的冲突策略）。
+  const ip = clientIpOf(request)
   const parsed = clientKeyOf(request)
   if (parsed.conflict) {
-    // 退回 `none`（= 401）：**不**告诉调用方是「哪个头不对」——
-    // 那等于确认「另一个头是对的」，而滥用者可以据此判断密钥有效性。
+    // 双头冲突一律拒绝，且计入失败限速（不告诉调用方哪个头不对）
+    await noteAuthFailure(env, ip)
     return { kind: 'none' }
   }
   const provided = parsed.key
   if (provided === '') return { kind: 'none' }
 
-  // ① 先比主密钥。⚠️ 顺序有意义：主密钥的处理**不碰 DO**
-  //（省一次往返，且主密钥不依赖任何存储状态 —— 即使 DO 挂了管理端仍可用）。
+  // ① 先比主密钥（不碰 DO、不受失败限速拖累：持有者不该被同 IP 攻击者锁门外）
   const expected = env.API_KEY
   if (expected !== undefined && expected !== '' && constantTimeEqual(provided, expected)) {
+    warnIfWeakApiKey(expected)
     return { kind: 'admin' }
   }
 
-  // ② 再按哈希找子密钥。
-  //
-  // ⚠️ `sk-` 前缀不是必要条件（用户可能自定义），但先做一次廉价前缀判断
-  // 可以避免把明显的垃圾串拿去算 SHA-256 —— 那是每个请求都要付的成本。
+  // ② 失败限速：先查 isolate 负缓存（零 DO 访问），再查 DO 滑动窗口
+  if (ip !== '') {
+    const blockedUntil = authBlockedUntil.get(ip) ?? 0
+    if (blockedUntil > Date.now()) {
+      return { kind: 'rate-limited', retryAfterMs: blockedUntil - Date.now() }
+    }
+    try {
+      const verdict = await keyPool(env).checkAuthFailureRate(ip, AUTH_FAILURE_WINDOW_MS, AUTH_FAILURE_LIMIT)
+      if (verdict.limited) {
+        rememberAuthBlock(ip, verdict.retryAfterMs)
+        return { kind: 'rate-limited', retryAfterMs: verdict.retryAfterMs }
+      }
+    } catch {
+      // 限速检查失败不放行也不误杀：继续走正常查找（查找本身 fail-closed）
+    }
+  }
+
+  // ③ 按哈希找子密钥
   const pool = keyPool(env)
   let record: ApiKeyRecord | undefined
   try {
     record = await pool.findApiKeyByHash(await hashApiKey(provided))
   } catch {
     // DO 暂时不可用：**fail-closed**（拒绝），不 fail-open。
-    // 放行会让「配额」在 DO 抖动时静默失效。
     return { kind: 'none' }
   }
-  if (record === undefined) return { kind: 'none' }
+  if (record === undefined) {
+    await noteAuthFailure(env, ip)
+    return { kind: 'none' }
+  }
 
-  // ③ 配额 / 范围检查。
+  // ④ 配额 / 范围**预检**（准确原因）；原子闸门在 reserveQuota
   const now = Date.now()
-  const ip = clientIpOf(request)
-  let usage = await pool.getApiKeyUsage(record.id).catch(() => undefined)
+  // ⚠️ 显式标注为 ApiKeyUsage：DO stub 的 RPC 返回类型会给对象结果交叉上
+  // Disposable（引入 @types/node 后带必填 [Symbol.dispose]），而
+  // resetUsageWindow 返回纯 ApiKeyUsage，不标注则下方重赋值被判不兼容。
+  // 这里只读用量字段、不持有 RPC 资源，按纯数据类型接收即可。
+  let usage: ApiKeyUsage | undefined = await pool.getApiKeyUsage(record.id).catch(() => undefined)
   if (usage === undefined) return { kind: 'none' }
-
-  // ⚠️ 窗口过期要**先重置再判**：否则上一窗口用满的计数会让新窗口
-  // 一开局就是「已超限」，密钥永久失效。
   if (isWindowExpired(usage, record.limits, now)) usage = resetUsageWindow(usage, now)
 
   const verdict = checkQuota(record, usage, ip, model, now)
@@ -171,74 +279,147 @@ export async function authenticate(
     const status = verdict.reason === 'requests' || verdict.reason === 'tokens' ? 429 : 403
     return { kind: 'subkey-denied', record, reason: verdict.message, status }
   }
+
+  // 成功鉴权清失败计数：打错几次后改对的正常客户端不被拖累
+  if (ip !== '') {
+    authBlockedUntil.delete(ip)
+    await pool.clearAuthFailures(ip).catch(() => {})
+  }
   return { kind: 'subkey', record }
-}
-
-/**
- * 放行后立即「占名额」（请求数 +1，token 先记 0）。
- *
- * ⚠️ 必须**不 await** 由调用方 `waitUntil` 或忽略：它不该拖慢首字节时间。
- * 但失败要打日志 —— 静默失败会让配额静默失效（本项目反复强调的形态）。
- */
-export function countUse(
-  env: Env,
-  record: ApiKeyRecord,
-  request: Request,
-  model: string,
-): Promise<void> {
-  return keyPool(env)
-    .recordApiKeyUse({
-      id: record.id,
-      ip: clientIpOf(request),
-      model,
-      input: 0,
-      output: 0,
-    })
-    .catch((error: unknown) => {
-      console.error(
-        '[apikey] 记账失败（配额可能失真）：',
-        error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      )
-    })
-}
-
-/**
- * 请求结束后补齐真实 token 用量。
- *
- * ⚠️ 只加 token，**不再加请求数** —— 请求数已在放行时占过名额。
- * 重复加会让「请求数」直接翻倍。
- */
-export function settleUsage(
-  env: Env,
-  record: ApiKeyRecord,
-  input: number,
-  output: number,
-  model: string,
-  ip: string,
-): Promise<void> {
-  if (input <= 0 && output <= 0) return Promise.resolve()
-  return keyPool(env)
-    .adjustApiKeyTokens({ id: record.id, ip, model, input, output })
-    .catch((error: unknown) => {
-      console.error('[apikey] token 记账失败：', error instanceof Error ? error.message : String(error))
-    })
 }
 
 /**
  * 子密钥上下文（传给网关记账用）。
  *
- * ## ⚠️ 为什么把 IP 一起带上，而不是让网关自己从 request 里读
- *
- * `/v1/responses` 的实现是**新造一个 Request** 再转交给
- * `/v1/chat/completions`（见 responses.ts 的「复用」策略）。那个新对象
- * 只带了 `content-type`，`CF-Connecting-IP` **不会**跟过去 ——
- * 若让网关自己读，会一直记到空 IP，面板上「最后来源 IP」永远是空的
- *（而且很难归因：看着像「面板没渲染」，实际是数据源就错了）。
- *
- * ⇒ 在鉴权处读一次（那里拿的是**原始** request），随上下文传下去。
+ * ⚠️ IP 必须随上下文传：`/v1/responses` 新造的 Request 不带
+ * `CF-Connecting-IP`，网关自己读会一直记到空 IP（见旧版说明）。
+ * 预留 id 同理随上下文走，结算/释放靠它定位，防双记。
  */
 export interface SubkeyContext {
   record: ApiKeyRecord
   /** 客户端的真实来源 IP（已从原始请求读出）。 */
   ip: string
+  /** 本次请求的配额预留 id（reserveQuota 成功后写入）。 */
+  reservationId?: string
+  /** 是否已结算（本地幂等闸，DO 侧还有状态机兜底）。 */
+  settled?: boolean
+}
+
+/**
+ * 估算一次对话请求的 token 占用（预留口径）。
+ *
+ * 输入按请求体文本粗估（约 3 字符/token，中文偏保守、图片 base64
+ * 长串截断计价避免把带图请求估爆）；输出按 `max_tokens` /
+ * `max_completion_tokens`，没传时按 2048 预留，封顶 32768。
+ *
+ * ⚠️ 这是**占位估算**不是计费：结算时以实际 usage 为准多退少补。
+ * 估算偏大只会让贴近上限的请求被误拒，不会让额度被打穿。
+ */
+export function estimateRequestTokens(rawBody: unknown): number {
+  let text = ''
+  try {
+    text = JSON.stringify(rawBody, (_key, value: unknown) =>
+      typeof value === 'string' && value.length > 4096 ? value.slice(0, 4096) : value) ?? ''
+  } catch {
+    text = ''
+  }
+  const input = Math.ceil(text.length / 3)
+  const body = rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+    ? rawBody as Record<string, unknown>
+    : {}
+  const rawMax = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens
+  const output = typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0
+    ? Math.min(Math.floor(rawMax), 32_768)
+    : 2048
+  return input + output
+}
+
+/**
+ * 原子预留配额（放行闸门）。成功后把 reservationId 写进上下文。
+ *
+ * ⚠️ 同一上下文重复调用直接放行（聚合/适配器复用同一上下文，
+ * 不能重复占额）。DO 不可用时 fail-closed 拒绝，不静默放行。
+ */
+export async function reserveQuota(
+  env: Env,
+  subkey: SubkeyContext,
+  model: string,
+  estimatedTokens: number,
+): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  if (subkey.reservationId !== undefined) return { ok: true }
+  let result: Awaited<ReturnType<AccountPoolDO['reserveApiKeyQuota']>>
+  try {
+    result = await keyPool(env).reserveApiKeyQuota({
+      id: subkey.record.id,
+      ip: subkey.ip,
+      model,
+      estimatedTokens,
+    })
+  } catch (error) {
+    console.error('[apikey] 配额预留失败：', error instanceof Error ? error.message : String(error))
+    return { ok: false, status: 503, message: '配额服务暂不可用，请稍后重试' }
+  }
+  if (result === undefined || typeof result.ok !== 'boolean') {
+    console.error('[apikey] 配额预留返回形状异常（fail-closed）')
+    return { ok: false, status: 503, message: '配额服务暂不可用，请稍后重试' }
+  }
+  if (!result.ok) {
+    const status = result.reason === 'requests' || result.reason === 'tokens' ? 429 : 403
+    return { ok: false, status, message: result.message }
+  }
+  subkey.reservationId = result.reservationId
+  return { ok: true }
+}
+
+/**
+ * 结算预留：退占用、加实际 token。**即使实际为 0 也要调**
+ * （否则预留一直占着）。本地 + DO 双层幂等，绝不双记。
+ */
+export function settleUsage(
+  env: Env,
+  subkey: SubkeyContext,
+  input: number,
+  output: number,
+  model: string,
+): Promise<void> {
+  if (subkey.settled === true) return Promise.resolve()
+  subkey.settled = true
+  const pool = keyPool(env)
+  const task = subkey.reservationId !== undefined
+    ? pool.settleApiKeyReservation({
+        reservationId: subkey.reservationId, input, output, ip: subkey.ip, model,
+      })
+    : input > 0 || output > 0
+      ? pool.adjustApiKeyTokens({ id: subkey.record.id, ip: subkey.ip, model, input, output })
+      : Promise.resolve(true)
+  return task.then(
+    () => undefined,
+    (error: unknown) => {
+      console.error('[apikey] token 结算失败：', error instanceof Error ? error.message : String(error))
+    },
+  )
+}
+
+/**
+ * 释放预留（失败/取消、未产生 usage 时退 token 占用）。
+ *
+ * ⚠️ 不退请求数（请求确实放行过，与旧口径一致）。
+ * 释放后若又成功（聚合换渠道），settleUsage 仍能补记实际 token。
+ */
+export function releaseQuota(
+  env: Env,
+  subkey: SubkeyContext,
+  ctx?: ExecutionContext,
+): void {
+  if (subkey.reservationId === undefined || subkey.settled === true) return
+  const task = keyPool(env)
+    .releaseApiKeyReservation(subkey.reservationId)
+    .then(
+      () => undefined,
+      (error: unknown) => {
+        console.error('[apikey] 配额释放失败：', error instanceof Error ? error.message : String(error))
+      },
+    )
+  if (ctx !== undefined) ctx.waitUntil(task)
+  else void task
 }

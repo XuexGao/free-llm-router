@@ -32,14 +32,43 @@ function escapeHtml(value) {
         if (health.status() === 200) break;
         const body = (await health.text()).slice(0, 1200);
         lastHealthError = 'HTTP ' + health.status() + ': ' + body;
-        if (health.status() >= 500) break;
+        // PR8：5xx 多为冷启动/部署传播中，重试至 deadline，不立即判失败
       } catch (error) { lastHealthError = error.message; }
       await new Promise(resolve => setTimeout(resolve, 10000));
     }
     assert(health && health.status() === 200, 'Preview did not become ready: ' + lastHealthError);
     const healthJson = await health.json();
     assert(healthJson && healthJson.ok === true, '/healthz did not return { ok: true }.');
+    const expectedSha = (process.env.EXPECTED_SHA || '').trim();
+    if (expectedSha && healthJson.version && healthJson.version !== 'dev') {
+      assert(healthJson.version === expectedSha, '/healthz version ' + healthJson.version + ' != expected ' + expectedSha);
+      results.push({ name: 'Preview version matches SHA', detail: 'BUILD_SHA=' + expectedSha });
+    }
     results.push({ name: 'Preview health endpoint', detail: 'GET /healthz returned 200 and { ok: true }' });
+    const unauth = await page.request.get(new URL('/v1/models', base).toString());
+    assert(unauth.status() === 401 || unauth.status() === 403, 'Unauthenticated /v1/models returned HTTP ' + unauth.status());
+    results.push({ name: 'Unauthenticated /v1/models rejected', detail: 'HTTP ' + unauth.status() });
+    const testKey = (process.env.PREVIEW_TEST_KEY || '').trim();
+    if (testKey) {
+      const auth = { authorization: 'Bearer ' + testKey };
+      const models = await page.request.get(new URL('/v1/models', base).toString(), { headers: auth });
+      assert(models.status() === 200, 'Authenticated /v1/models returned HTTP ' + models.status());
+      results.push({ name: 'Authenticated /v1/models', detail: 'HTTP 200 with preview test key' });
+      const created = await page.request.post(new URL('/chat/api/conversations', base).toString(), {
+        headers: { ...auth, 'content-type': 'application/json' },
+        data: { title: 'preview-e2e-probe' },
+      });
+      assert(created.status() === 200 || created.status() === 201, 'Create conversation HTTP ' + created.status());
+      const conv = (await created.json()).conversation;
+      assert(conv && conv.id, 'Conversation id missing');
+      const listed = await page.request.get(new URL('/chat/api/conversations', base).toString(), { headers: auth });
+      assert(listed.status() === 200, 'List conversations HTTP ' + listed.status());
+      const removed = await page.request.delete(new URL('/chat/api/conversations/' + conv.id, base).toString(), { headers: auth });
+      assert(removed.status() === 200, 'Delete conversation HTTP ' + removed.status());
+      results.push({ name: 'Chat DO write/read/delete', detail: 'Conversation round-trip via ChatStoreDO' });
+    } else {
+      results.push({ name: 'Authenticated checks skipped', detail: 'PREVIEW_TEST_KEY not configured; only unauthenticated checks ran' });
+    }
     const panel = await page.request.get(new URL('/panel/', base).toString());
     assert(panel.status() === 200, '/panel/ returned HTTP ' + panel.status());
     results.push({ name: 'Management panel route', detail: 'GET /panel/ returned 200' });
@@ -72,7 +101,7 @@ function escapeHtml(value) {
   const report = {
     generatedAt: new Date().toISOString(),
     previewUrl: base,
-    scope: 'Preview-only checks; no API key, provider credential, or production data is used.',
+    scope: 'Preview-only checks; optional preview test subkey only, never production credentials.',
     results
   };
   fs.writeFileSync(path.join(outDir, 'report.json'), JSON.stringify(report, null, 2));
