@@ -18,7 +18,6 @@ import assert from 'node:assert/strict'
 
 import { CLAIM_POLL_ATTEMPTS, CLAIM_POLL_GAP_MS } from '../src/taskrunner/verify.ts'
 import { planByName, planGrowth, zeroCostActions } from '../src/taskrunner/plans.ts'
-import { registeredActions } from '../src/taskrunner/actions.ts'
 import { NEEDS_REAL_CHAT, registeredActions } from '../src/taskrunner/actions.ts'
 import { sanitizeRunContext } from '../src/taskrunner/steps.ts'
 import type { Env } from '../src/env.ts'

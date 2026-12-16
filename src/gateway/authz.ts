@@ -22,6 +22,7 @@ import type { Env } from '../env.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import {
   type ApiKeyRecord,
+  type ApiKeyUsage,
   checkQuota,
   hashApiKey,
   isWindowExpired,
@@ -265,7 +266,11 @@ export async function authenticate(
 
   // ④ 配额 / 范围**预检**（准确原因）；原子闸门在 reserveQuota
   const now = Date.now()
-  let usage = await pool.getApiKeyUsage(record.id).catch(() => undefined)
+  // ⚠️ 显式标注为 ApiKeyUsage：DO stub 的 RPC 返回类型会给对象结果交叉上
+  // Disposable（引入 @types/node 后带必填 [Symbol.dispose]），而
+  // resetUsageWindow 返回纯 ApiKeyUsage，不标注则下方重赋值被判不兼容。
+  // 这里只读用量字段、不持有 RPC 资源，按纯数据类型接收即可。
+  let usage: ApiKeyUsage | undefined = await pool.getApiKeyUsage(record.id).catch(() => undefined)
   if (usage === undefined) return { kind: 'none' }
   if (isWindowExpired(usage, record.limits, now)) usage = resetUsageWindow(usage, now)
 

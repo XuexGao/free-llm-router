@@ -265,13 +265,15 @@ test('⚠️ PKCE 新流程（带 code）是**合法回调**，只是我们暂�
   // 依据：`trae-oauth.ts:249-259`（出处 `Trae2api-cn/src/main.py:478-484`）：
   // TRAE 授权页并存两套流程。把带 code 的回调一律判为「无效」，
   // 一旦上游切换流程就会把合法回调误判为失败，且文案指向错误方向。
-  for (const params of [
+  // 标注为字符串字典：各用例键名不同，不标注会被推成带可选 undefined 的联合类型
+  const cases: Array<Record<string, string>> = [
     { code: 'ac-1' },
     { authCode: 'ac-2' },
     { authCodeInfo: JSON.stringify({ code: 'ac-3' }) },
     // ⚠️ authCodeInfo 也可能是**纯 code 字符串**（非 JSON），两种都要认
     { authCodeInfo: 'ac-4' },
-  ]) {
+  ]
+  for (const params of cases) {
     const parsed = parseTraeCallback(callbackUrl({ ...params, userInfo: JSON.stringify({ UserID: 'u' }) }))
     assert.equal(parsed.ok, false, `${JSON.stringify(params)} 应判为 PKCE 流程`)
     if (parsed.ok) continue

@@ -165,8 +165,9 @@ test('⚠️ 必须有**独立的登录页**（不在面板顶部塞密钥框）
 test('⚠️ 能力标签不该列「列模型」「对话」（全部供应商都支持，是噪音）', () => {
   const js = panelAsset('/panel/app.js')?.body ?? ''
   const capsBlock = /const CAPS = \[([\s\S]*?)\n\]/.exec(js)
-  assert.notEqual(capsBlock, null, '应有 CAPS 定义')
+  assert.ok(capsBlock, '应有 CAPS 定义')
   const body = capsBlock[1]
+  assert.ok(body !== undefined, 'CAPS 定义应有捕获组')
   // ⚠️ 断言的是**数组元素**（形如 ['listModels', ...]），不是注释文字 ——
   // 注释里解释「为什么不列」时会出现这两个词，不能误判。
   assert.ok(!/\[\s*'listModels'/.test(body), '不该列「列模型」')
@@ -270,8 +271,10 @@ test('⚠️ 关闭按钮与主题切换必须是图标（不是文字）', () =
   assert.ok(html.includes('icon-btn'), '应有图标按钮样式类')
   // 关闭按钮应是 ✕ 而不是「关闭」二字
   const closeBlock = /<button id="modal-close"[^>]*>([^<]*)</.exec(html)
-  assert.notEqual(closeBlock, null, '应有关闭按钮')
-  assert.ok(!closeBlock[1].includes('关闭'), `关闭按钮应是图标，当前是「${closeBlock[1]}」`)
+  assert.ok(closeBlock, '应有关闭按钮')
+  const closeText = closeBlock[1]
+  assert.ok(closeText !== undefined, '关闭按钮应有内容捕获组')
+  assert.ok(!closeText.includes('关闭'), `关闭按钮应是图标，当前是「${closeText}」`)
 })
 
 test('⚠️ 弹窗模型页必须有一键关闭/开启', () => {
@@ -448,7 +451,7 @@ test('⚠️ 面板不得使用可能缺字形的 Unicode 图标（手机上会�
   //
   // ⚠️ 必须先**剥掉注释**再查：注释里会**提到**这些字符作为反例
   //（「不要用 `⏻`」），直接 includes 会把说明文字误判成违规用法。
-  const stripComments = (t) =>
+  const stripComments = (t: string): string =>
     t.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
   const htmlCode = stripComments(html)
   const jsCode = stripComments(js)
@@ -468,8 +471,10 @@ test('⚠️ 面板不得使用可能缺字形的 Unicode 图标（手机上会�
   // `[\s\S]{0,400}` —— 后者会因为块内注释变长而误报（注释也是维护的一部分，
   // 不该反过来限制注释长度）。
   const iconBlock = /const THEME_ICON = \{([\s\S]*?)\n\}/.exec(js)
-  assert.notEqual(iconBlock, null, '应有 THEME_ICON 定义')
-  assert.ok(iconBlock?.[1].includes('<svg'), '主题图标必须是 SVG')
+  assert.ok(iconBlock, '应有 THEME_ICON 定义')
+  const iconBody = iconBlock[1]
+  assert.ok(iconBody !== undefined, 'THEME_ICON 定义应有捕获组')
+  assert.ok(iconBody.includes('<svg'), '主题图标必须是 SVG')
 })
 
 test('⚠️ 所有表格必须包在 .table-wrap 里（否则手机上横向溢出）', () => {
@@ -1052,7 +1057,9 @@ test('✅ CodeArts 新版 OAuth 必须接入通用「粘贴回调链接」流程
   const js = panelAsset('/panel/app.js')?.body ?? ''
   const set = /const MANUAL_CALLBACK_PROVIDERS = new Set\(\[([^\]]*)\]\)/.exec(js)
   assert.ok(set !== null, '应有 MANUAL_CALLBACK_PROVIDERS')
-  assert.ok(set[1].includes('codearts'), 'CodeArts 必须走通用手动回调流程')
+  const setBody = set[1]
+  assert.ok(setBody !== undefined, 'MANUAL_CALLBACK_PROVIDERS 应有捕获组')
+  assert.ok(setBody.includes('codearts'), 'CodeArts 必须走通用手动回调流程')
   assert.ok(
     js.includes("codearts: 'http://127.0.0.1:端口/oauth/callback?code=…'"),
     '必须有 CodeArts 的 code URL 占位提示',
@@ -1274,36 +1281,72 @@ test('⚠️ KPI 卡的浅色规则必须**两套都加**（显式 light + 跟�
 // ⚠️ 桩只实现面板实际用到的那几个 API（见下方统计），
 // 故意**不做**通用伪装 —— 用到没实现的方法要立刻报错，而不是静默返回 undefined。
 
+/** 极简 DOM 元素桩的形状（只列面板实际用到的成员）。 */
+interface FakeClassList {
+  _s: Set<string>
+  add(...c: string[]): void
+  remove(...c: string[]): void
+  toggle(c: string, on?: boolean): void
+  contains(c: string): boolean
+}
+
+interface FakeElement {
+  tagName: string
+  children: FakeElement[]
+  style: Record<string, string>
+  dataset: Record<string, string>
+  classList: FakeClassList
+  readonly firstChild: FakeElement | null
+  readonly childNodes: FakeElement[]
+  textContent: string
+  _text?: string
+  _attrs: Record<string, string>
+  appendChild(c: FakeElement): FakeElement
+  removeChild(c: FakeElement): FakeElement
+  insertBefore(c: FakeElement): FakeElement
+  addEventListener(): void
+  removeEventListener(): void
+  setAttribute(k: string, v: string | number): void
+  getAttribute(k: string): string | null
+  getBoundingClientRect(): { top: number; height: number; left: number; width: number }
+  querySelectorAll(): FakeElement[]
+  querySelector(): null
+  cloneNode(): FakeElement
+  readonly isConnected: boolean
+  hidden: boolean
+  title: string
+}
+
 /** 极简 DOM 元素桩。 */
-function makeEl(tag) {
-  const el = {
+function makeEl(tag: string): FakeElement {
+  const el: FakeElement = {
     tagName: String(tag).toUpperCase(),
     children: [],
     style: {},
     dataset: {},
     classList: {
-      _s: new Set(),
-      add(...c) { for (const x of c) this._s.add(x) },
-      remove(...c) { for (const x of c) this._s.delete(x) },
-      toggle(c, on) { if (on === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c) } else if (on) this._s.add(c); else this._s.delete(c) },
-      contains(c) { return this._s.has(c) },
+      _s: new Set<string>(),
+      add(...c: string[]) { for (const x of c) this._s.add(x) },
+      remove(...c: string[]) { for (const x of c) this._s.delete(x) },
+      toggle(c: string, on?: boolean) { if (on === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c) } else if (on) this._s.add(c); else this._s.delete(c) },
+      contains(c: string) { return this._s.has(c) },
     },
     get firstChild() { return this.children[0] ?? null },
     // ⚠️ DOM 里子节点数组叫 `childNodes`，而面板代码用 `children` ——
     // 两者都要有（我第一版只给了 children，测试读 childNodes 就拿到 undefined）。
     get childNodes() { return this.children },
     get textContent() { return this._text ?? '' },
-    set textContent(v) { this._text = String(v); this.children = [] },
-    appendChild(c) { this.children.push(c); return c },
-    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c },
-    insertBefore(c) { this.children.unshift(c); return c },
+    set textContent(v: string) { this._text = String(v); this.children = [] },
+    appendChild(c: FakeElement) { this.children.push(c); return c },
+    removeChild(c: FakeElement) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c },
+    insertBefore(c: FakeElement) { this.children.unshift(c); return c },
     addEventListener() {},
     removeEventListener() {},
     // ⚠️ SVG 元素用 `setAttribute`/`getAttribute` 而不是属性赋值 ——
     // `sparkline` 完全依赖它们，桩里必须真的存下来（否则断言读不到 d）。
     _attrs: {},
-    setAttribute(k, v) { this._attrs[k] = String(v) },
-    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null },
+    setAttribute(k: string, v: string | number) { this._attrs[k] = String(v) },
+    getAttribute(k: string) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? (this._attrs[k] ?? null) : null },
     getBoundingClientRect() { return { top: 0, height: 0, left: 0, width: 0 } },
     querySelectorAll() { return [] },
     querySelector() { return null },
@@ -1317,44 +1360,101 @@ function makeEl(tag) {
   return el
 }
 
+/** 注入给面板 JS 的 fetch 桩形状（只列面板实际读的字段）。 */
+interface PanelFetchResponse {
+  ok: boolean
+  status: number
+  text: () => Promise<string>
+  json?: () => Promise<unknown>
+}
+
+type PanelFetch = (...args: unknown[]) => Promise<PanelFetchResponse>
+
+interface PanelLocation {
+  href: string
+  search?: string
+}
+
+/** 用量趋势/小时渲染函数的入参形状（与下方用例喂的数据一致）。 */
+interface UsageBar {
+  day: string
+  count: number
+  failed: number
+  input: number
+  output: number
+  tokens: number
+}
+
+interface UsageHour {
+  hour: string
+  count: number
+  failed: number
+  input: number
+  output: number
+}
+
+/**
+ * 从面板 JS 里取出的函数集合。
+ *
+ * ⚠️ 每次只按 `fnSource` 取其中几个，故这里列的是**全部用例取用过的并集**；
+ * 单个用例只访问自己取的那几个（取错名字会在运行时立刻抛错，不会静默通过）。
+ */
+interface PanelRuntime {
+  loadUsage: () => Promise<void>
+  renderUsageTrend: (bars: UsageBar[], days: number) => void
+  renderUsageHours: (hours: UsageHour[], days: number) => void
+  renderUsageRanges: () => void
+  sparkline: (vals: number[], color: string) => FakeElement
+  bootstrap: () => Promise<void>
+  __store: Map<string, string>
+  __location: PanelLocation
+}
+
 /**
  * 在最小 DOM 桩里加载面板 JS，并跑一个渲染函数。
  *
  * @param fnSource - 要执行的代码（可访问面板里的函数与变量）
  */
-function runPanelJs(fnSource, options = {}) {
+function runPanelJs(
+  fnSource: string,
+  options: { fetch?: PanelFetch; location?: PanelLocation } = {},
+): PanelRuntime {
   const src = panelAsset('/panel/app.js')?.body ?? ''
-  const els = new Map()
+  const els = new Map<string, FakeElement>()
   const document = {
-    getElementById: (id) => {
-      if (!els.has(id)) els.set(id, makeEl('div'))
-      return els.get(id)
+    getElementById: (id: string): FakeElement => {
+      let el = els.get(id)
+      if (el === undefined) {
+        el = makeEl('div')
+        els.set(id, el)
+      }
+      return el
     },
-    createElement: (tag) => makeEl(tag),
+    createElement: (tag: string) => makeEl(tag),
     // ⚠️ SVG 必须走 `createElementNS`（命名空间）—— `sparkline` 用它建 svg/path。
     // 桩里直接复用同一个元素实现即可（我们只关心属性与子节点）。
-    createElementNS: (_ns, tag) => makeEl(tag),
-    querySelectorAll: () => [],
-    querySelector: () => null,
+    createElementNS: (_ns: string, tag: string) => makeEl(tag),
+    querySelectorAll: (): FakeElement[] => [],
+    querySelector: (): null => null,
     // ⚠️ 面板用 `document.addEventListener` 注册全局 Escape 关闭弹窗 ——
     // 桩必须实现它，否则 `runPanelJs` 一加载就抛错（实测踩到）。
     addEventListener() {},
     removeEventListener() {},
     documentElement: makeEl('html'),
-    importNode: (n) => n,
+    importNode: (n: FakeElement) => n,
   }
-  const store = new Map([['wb_api_key', 'k']])
+  const store = new Map<string, string>([['wb_api_key', 'k']])
   const localStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => store.set(k, String(v)),
-    removeItem: (k) => store.delete(k),
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, String(v)),
+    removeItem: (k: string) => store.delete(k),
   }
   const window = { open() {}, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) }
   // ⚠️ 允许注入 fetch/location：`bootstrap()` 的分支判定（401 与网络错误要
   // 区分对待）只能靠**真的跑一次**来验证 —— 静态断言抓不到「把所有 !ok 都
   // 当成密钥失效」这类逻辑错误（那正是本次要修的缺陷）。
-  const fetchStub = options.fetch ?? (async () => ({ ok: true, status: 200, text: async () => '{}', json: async () => ({}) }))
-  const locationStub = options.location ?? { href: 'http://x/panel/', search: '' }
+  const fetchStub: PanelFetch = options.fetch ?? (async () => ({ ok: true, status: 200, text: async () => '{}', json: async () => ({}) }))
+  const locationStub: PanelLocation = options.location ?? { href: 'http://x/panel/', search: '' }
   // ⚠️ 用 `new Function` 包一层：面板 JS 里全是函数声明与 const，
   // 直接 eval 会把它们塞进当前作用域，和测试变量撞名。
   // ⚠️⚠️ **必须把定时器换成空实现**。
@@ -1371,7 +1471,9 @@ function runPanelJs(fnSource, options = {}) {
     'document', 'localStorage', 'window', 'fetch', 'navigator', 'location', 'alert', 'confirm', 'URL', 'AbortController', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
     src + '\n;return { ' + fnSource + ' };',
   )
-  const rt = factory(document, localStorage, window, fetchStub, { userAgent: 'test' }, locationStub, () => {}, () => true, URL, AbortController, noTimer, noTimer, noTimer, noTimer)
+  // 面板 JS 是运行时执行的字符串，TS 无从推导其导出形状；
+  // 故按 PanelRuntime（用例实际取用的函数并集）做一次窄断言。
+  const rt = factory(document, localStorage, window, fetchStub, { userAgent: 'test' }, locationStub, () => {}, () => true, URL, AbortController, noTimer, noTimer, noTimer, noTimer) as unknown as PanelRuntime
   // 把桩暴露出来，便于断言「有没有跳转、密钥有没有被删」
   rt.__store = store
   rt.__location = locationStub
@@ -1451,12 +1553,16 @@ test('⚠️ sparkline 的边界：少于 2 个点必须返回空（不能编造
   // ② 全平 → 有 path 且 d 里**不含 NaN**
   const flat = rt.sparkline([7, 7, 7], 'green')
   assert.equal(flat.childNodes.length, 1, '全平也应画出线（中线）')
-  const flatD = flat.childNodes[0].getAttribute('d')
+  const flatPath = flat.childNodes[0]
+  assert.ok(flatPath, '全平时应有 path 子节点')
+  const flatD = flatPath.getAttribute('d')
   assert.ok(!/NaN/.test(String(flatD)), `⚠️ 全平时不得出现 NaN（实际 ${flatD}）`)
   // ③ 正常 → 有 path 且点数正确（3 个点 ⇒ 2 段 L）
   const norm = rt.sparkline([1, 5, 3], 'purple')
   assert.equal(norm.childNodes.length, 1, '正常序列应画出线')
-  const d = String(norm.childNodes[0].getAttribute('d'))
+  const normPath = norm.childNodes[0]
+  assert.ok(normPath, '正常序列应有 path 子节点')
+  const d = String(normPath.getAttribute('d'))
   assert.ok(d.startsWith('M'), 'path 应以 M 开头')
   assert.equal((d.match(/L/g) ?? []).length, 2, '3 个点应有 2 段直线')
 })
@@ -1595,8 +1701,10 @@ test('⚠️ 不得用「容器 gap + 子元素 margin」造成双重间距', ()
     //    真正要禁的是**非零**下边距与 gap 叠加。
     const mb = body.match(/(?:^|;)\s*margin-bottom\s*:\s*([^;]+)/)
     if (mb) {
-      assert.ok(/^0(\s|px|rem|em|%)*$/.test(mb[1].trim()),
-        `⚠️ ${cls} 是视图直接子元素，不得有**非零** margin-bottom（会与容器 gap 叠成双间距），实际 ${mb[1].trim()}`)
+      const mbValue = mb[1]
+      assert.ok(mbValue !== undefined, 'margin-bottom 应有值捕获组')
+      assert.ok(/^0(\s|px|rem|em|%)*$/.test(mbValue.trim()),
+        `⚠️ ${cls} 是视图直接子元素，不得有**非零** margin-bottom（会与容器 gap 叠成双间距），实际 ${mbValue.trim()}`)
     }
   }
 })
@@ -2301,8 +2409,10 @@ test('🔴 opencode 的 placeholder 示例必须能被它自己的 parseCredenti
   const js = panelAsset('/panel/app.js')?.body ?? ''
   const m = /opencode:\s*'(\{[^']*\})'/.exec(js)
   assert.ok(m, '应能从表里取出 opencode 的示例串')
+  const example = m[1]
+  assert.ok(example !== undefined, 'opencode 示例应有捕获组')
   const oc = await import('../src/providers/opencode.ts')
-  const cred = oc.parseCredential(JSON.parse(m[1]))
+  const cred = oc.parseCredential(JSON.parse(example))
   assert.equal(cred.provider, 'opencode')
   assert.ok(cred.accessToken.length > 0, '⚠️ 示例必须解析出非空凭据（否则导入「成功」但无账号）')
 })

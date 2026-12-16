@@ -261,6 +261,7 @@ test('🔴 /admin/accounts 的 reason 必须按「当前是否真被惩罚」过
     + '不能直接回 `reason: a.reason`（那会把陈旧文案当成当前状态）')
 
   const cond = m[1]
+  assert.ok(cond !== undefined, '正则捕获组（过滤条件）必须存在')
   for (const k of ['isActive(a.until', 'isActive(a.breakerUntil', 'isActive(a.degradeUntil']) {
     assert.ok(cond.includes(k),
       `⚠️ 过滤条件必须覆盖 ${k}（只看 coolKind 会漏掉按截止时刻生效的惩罚态）`)

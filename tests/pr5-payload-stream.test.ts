@@ -56,7 +56,7 @@ test('normalizeChatBody 校验 messages 非空且不修改原消息/tool_calls',
   const outAssistant = (out.messages as Array<Record<string, unknown>>)[1]!
   assert.notEqual(outAssistant, messages[1], '消息对象必须复制')
   assert.equal((outAssistant.tool_calls as unknown[]).length, 1)
-  assert.equal(messages[1]!.tool_calls.length, 2, '原 tool_calls 不得被清理改动')
+  assert.equal(messages[1]?.tool_calls?.length, 2, '原 tool_calls 不得被清理改动')
   assert.equal(messages.length, 4, '原 messages 不得被删行')
 })
 
@@ -315,7 +315,7 @@ test('cleanupToolPairing 只认此前有效声明，重复结果与重复 id 都
   assert.equal(cleaned[1]!.content, '第一次回答')
   assert.equal(cleaned[2]!.content, '完成')
   assert.equal(messages.length, 6, '原数组不修改')
-  assert.equal(messages[1]!.tool_calls.length, 4, '原消息对象不修改')
+  assert.equal(messages[1]?.tool_calls?.length, 4, '原消息对象不修改')
   assert.notEqual(cleaned[0], messages[1], '被改写的消息必须复制')
 })
 

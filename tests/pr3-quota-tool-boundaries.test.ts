@@ -11,12 +11,10 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
 
 import {
   checkAuthFailureRate,
   clearAuthFailures,
-  migrate,
   readApiKeyUsageRow,
   recordAuthFailure,
   releaseApiKeyReservation,
@@ -31,36 +29,12 @@ import { isAllowedFetchUrl, regexCatastropheRisk, runTool } from '../src/chat/to
 import { runMicroPython } from '../src/chat/micropython.ts'
 import { acquireToolLease, migrateChat, releaseToolLease, takeToolQuotas } from '../src/chat/sql.ts'
 import { nodeSqlAdapter } from '../src/chat/sql-adapter.ts'
+import { createRequire } from 'node:module'
+import { makeSql, type DatabaseSyncLike } from './helpers/sql.ts'
 
 const require = createRequire(import.meta.url)
 
-interface DatabaseSyncLike {
-  exec(query: string): void
-  prepare(query: string): {
-    all(...bindings: unknown[]): unknown[]
-    run(...bindings: unknown[]): { changes: number | bigint }
-  }
-}
 
-/** 把 node:sqlite 包成 DO SqlStorage 形状（与 PR2 测试同一 harness）。 */
-function makeSql(): SqlStorage {
-  const { DatabaseSync } = require('node:sqlite') as {
-    DatabaseSync: new (path: string) => DatabaseSyncLike
-  }
-  const db = new DatabaseSync(':memory:')
-  const sql = {
-    exec(query: string, ...bindings: unknown[]) {
-      if (/^\s*select/i.test(query)) {
-        const rows = db.prepare(query).all(...bindings)
-        return { toArray: () => rows, rowsWritten: 0 }
-      }
-      const result = db.prepare(query).run(...bindings)
-      return { toArray: () => [], rowsWritten: Number(result.changes) }
-    },
-  } as unknown as SqlStorage
-  migrate(sql)
-  return sql
-}
 
 const NOW = 1_800_000_000_000
 

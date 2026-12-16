@@ -238,7 +238,7 @@ test('单次请求：URL 与三个头必须与参考实现一致，成功后回 
   assert.equal(outcome.status, 'ready')
 
   const call = mock.calls[0]
-  assert.notEqual(call, undefined)
+  assert.ok(call !== undefined, '应记录到一次请求')
   assert.ok(call.url.startsWith(`${CODEARTS_TICKET_ENDPOINT}?ticket_id=ticket-1&secret=secret-1`), call.url)
   assert.equal(call.method, 'GET')
   assert.equal(call.headers.get('plugin-name'), CODEARTS_LOGIN_PLUGIN_NAME)

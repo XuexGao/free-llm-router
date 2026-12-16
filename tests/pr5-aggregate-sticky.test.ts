@@ -7,7 +7,6 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 
 import {
@@ -21,42 +20,15 @@ import {
 } from '../src/gateway/server.ts'
 import {
   deleteSessionIfUid,
-  migrate,
   readSession,
   releaseSessionLease,
   tryAcquireSessionLease,
   writeSession,
   type SqlStorage,
 } from '../src/store/db.ts'
+import { makeSql } from './helpers/sql.ts'
 
-const require = createRequire(import.meta.url)
 
-interface DatabaseSyncLike {
-  exec(query: string): void
-  prepare(query: string): {
-    all(...bindings: unknown[]): unknown[]
-    run(...bindings: unknown[]): { changes: number | bigint }
-  }
-}
-
-function makeSql(): SqlStorage {
-  const { DatabaseSync } = require('node:sqlite') as {
-    DatabaseSync: new (path: string) => DatabaseSyncLike
-  }
-  const db = new DatabaseSync(':memory:')
-  const sql = {
-    exec(query: string, ...bindings: unknown[]) {
-      if (/^\s*select/i.test(query)) {
-        const rows = db.prepare(query).all(...bindings)
-        return { toArray: () => rows, rowsWritten: 0 }
-      }
-      const result = db.prepare(query).run(...bindings)
-      return { toArray: () => [], rowsWritten: Number(result.changes) }
-    },
-  } as unknown as SqlStorage
-  migrate(sql)
-  return sql
-}
 
 test('🔴 粘性键绑租户：不同子密钥同一 user 不碰撞，同租户稳定', async () => {
   const a1 = await deriveSessionKey({ user: 'alice' }, 'key-a')

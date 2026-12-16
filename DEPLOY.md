@@ -244,3 +244,35 @@ npx wrangler delete workbuddy-gateway
 # 验证探针（不需要可删）
 npx wrangler delete workbuddy-egress-probe
 ```
+## 发布、版本标记与回滚（PR8）
+
+- 版本标记：每次生产部署打 tag `v<package.json version>-<yyyymmdd>`（如 `v0.1.0-20261216`），
+  并以 `npx wrangler deploy --var BUILD_SHA:$(git rev-parse HEAD)` 注入版本，
+  部署后 `curl https://<域名>/healthz` 核对 `version` 与 tag 对应 commit 一致。
+  升版本时同步改 `package.json` 的 `version` 并在同一 commit 打 tag，不要只改一边。
+- 部署后冒烟清单：`/healthz` 200 且 version 正确 → 面板可登录 → `/v1/models` 带子密钥 200、
+  不带 401 → 一次最小 chat 请求成功 → `/chat/` 可打开并能列会话 → Cron 下一整点无异常日志。
+- 回滚：`git checkout <上一个 tag> && npx wrangler deploy --var BUILD_SHA:$(git rev-parse HEAD)`，
+  再跑冒烟清单。或用 Cloudflare 控制台 Workers → Deployments 回滚到上一版本。
+- **不可回滚清单**（回滚代码救不回，部署前单独评估）：
+  - DO 迁移 tag 一旦应用不可改/删（新增类只能追加 tag）；
+  - 已写入的新格式状态（配额 SQL 表、加密登录会话、备份快照格式）旧代码可能不认识；
+  - 已轮换的一次性 refresh token、已消费的回调 state；
+  - `CREDENTIAL_KEY` 更换后旧密文不可解（见下轮换流程）。
+- source maps 已开启上传（`upload_source_maps: true`），线上堆栈可映射回 TS 源码。
+
+## 备份、恢复与密钥轮换（PR8）
+
+- 导出：`BASE_URL=https://<域名> API_KEY=<主密钥> BACKUP_PASSPHRASE=<≥16 字符口令> npm run export:do cn`
+  生成加密文件 `do-export-cn.enc`（账号状态 + 凭据密文，口令 AES-256-GCM 再加密）。
+  `global` 域同理传 `global`。建议存到 R2/离线介质，**口令与 `CREDENTIAL_KEY` 分开保管**。
+- 校验：`BACKUP_PASSPHRASE=... node scripts/do-export.mjs --decrypt do-export-cn.enc`
+  只打印账号/凭据条数，不落明文。恢复演练至少每季度在 Preview 做一次。
+- 恢复：解密得到快照 JSON 后，以主密钥 `POST /admin/backup/import`
+  （body `{realm, snapshot}`）导入；upsert 语义，不删快照外账号。导入后跑冒烟清单。
+- `CREDENTIAL_KEY` 轮换（双钥过渡，当前为人工清单）：
+  1. 先导出备份并校验；2. 新部署同时配置新钥为 `CREDENTIAL_KEY`、旧钥为待实现的
+  `CREDENTIAL_KEY_OLD`（代码支持双钥读、新钥写后再执行，**未支持前不要直接换钥**）；
+  3. 全量重加密凭据与登录会话后移除旧钥；4. 冒烟 + 再导出一份新备份。
+  在双钥支持落地前，`CREDENTIAL_KEY` 丢失 = 凭据全量不可解，只能逐个重新登录，
+  因此它必须与备份口令一起进密码管理器离线保存。

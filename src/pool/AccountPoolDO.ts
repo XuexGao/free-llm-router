@@ -39,6 +39,9 @@ import {
 } from './state.js'
 import {
   deleteAccount,
+  exportBackupSnapshot,
+  importBackupSnapshot,
+  type BackupSnapshot,
   deleteSession,
   deleteSessionIfUid,
   releaseSessionLease,
@@ -267,6 +270,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql)
     })
+  }
+
+  /** 导出备份快照（账号状态 + 凭据密文，PR8）。仅管理面调用。 */
+  async exportBackup(now: number): Promise<BackupSnapshot> {
+    await this.flushPendingWrites()
+    return exportBackupSnapshot(this.ctx.storage.sql, now)
+  }
+
+  /** 恢复备份快照（upsert，PR8）。仅管理面调用。 */
+  async importBackup(snap: BackupSnapshot): Promise<{ accounts: number; credentials: number }> {
+    return importBackupSnapshot(this.ctx.storage.sql, snap)
   }
 
   /** 写入 / 覆盖一个账号的完整状态。 */

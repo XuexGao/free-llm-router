@@ -398,7 +398,11 @@ test('⚠️ 从某条消息起截断（重新生成不能留下并列的两条�
   const { sql, db } = freshSql()
   const cid = 'c000000000000000000000111'
   insertConversation(sql, { id: cid, title: 't', model: 'm', params: '{}', now: NOW })
-  const ids = ['111', '112', '113', '114'].map((suffix) => `m000000000000000000000${suffix}`)
+  // 定长元组：下面按下标取 id 时类型是 string（而非 string | undefined）
+  const ids: [string, string, string, string] = [
+    'm000000000000000000000111', 'm000000000000000000000112',
+    'm000000000000000000000113', 'm000000000000000000000114',
+  ]
   appendMessage(sql, {
     id: ids[0], conversationId: cid, role: 'user', content: 'U1', reasoning: '',
     status: 'done', model: 'm', createdAt: NOW, clientToken: '',

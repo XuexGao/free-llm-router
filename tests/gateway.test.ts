@@ -482,7 +482,9 @@ test('映射表覆盖所有 ErrorKind（不漏分支）', () => {
     const m = mapErrorToPunishment(k)
     assert.equal(typeof m.punish, 'boolean', `${k} 缺少 punish`)
     assert.equal(typeof m.rotate, 'boolean', `${k} 缺少 rotate`)
-    assert.ok(typeof m.dimension === 'string' && m.dimension !== '', `${k} 缺少 dimension`)
+    // dimension 的静态类型已是字面量联合（不含空串），标注为 string 以保留运行时非空断言
+    const dimension: string = m.dimension
+    assert.ok(typeof dimension === 'string' && dimension !== '', `${k} 缺少 dimension`)
   }
 })
 
@@ -1982,7 +1984,8 @@ test('🔴 Responses 流式必须用**持久** TextDecoder（中文会被切坏�
         controller.close()
       },
     })
-    return new Response(m.toResponsesSse(stream, 'test-model', 'resp_1'))
+    // toResponsesSse 签名：(上游流, 请求, 模型, 响应 id)，请求参数不可省
+    return new Response(m.toResponsesSse(stream, {}, 'test-model', 'resp_1'))
       .text()
       .then((out) => {
         assert.ok(!out.includes('\uFFFD'), '🔴 逐字节喂入中文不得产生替换字符（U+FFFD）')
@@ -2460,7 +2463,7 @@ test('🔴 peekModel 不得对 clone 的 reader 调 cancel()（会永久挂住�
   // 比原来那个 CPU 问题严重得多。
   //
   // ⇒ 读够就 `break`，**不 cancel**：tee 的另一半由下游完整消费。
-  const src = srcNoComments(readFileSync('src/index.ts', 'utf8'))
+  const src = srcNoComments(readFileSync('src/gateway/peek-model.ts', 'utf8')) // PR8 拆分后位置
   const i = src.indexOf('async function peekModel')
   assert.ok(i > 0, '应有 peekModel')
   const end = src.indexOf('\nasync function', i + 10)

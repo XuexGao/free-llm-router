@@ -22,6 +22,8 @@ import {
   expiryLabel,
   pickSoonestProvider,
   rankCandidates,
+  type AggregateCandidate,
+  type ProviderCatalog,
 } from '../src/gateway/aggregate.js'
 import {
   canonicalDisplayName,
@@ -43,7 +45,7 @@ import {
   providerIds,
   requireProvider,
 } from '../src/providers/index.ts'
-import { ProviderError, splitModelName } from '../src/providers/types.ts'
+import { ProviderError, splitModelName, type ProviderModel } from '../src/providers/types.ts'
 import * as minimaxModule from '../src/providers/minimax.ts'
 import { anthropicSseToOpenAiSse } from '../src/providers/anthropic.ts'
 import { planGrowth, REAL_CHAT_ACTIONS } from '../src/taskrunner/plans.ts'
@@ -89,6 +91,18 @@ function stripComments(source: string): string {
     .split('\n')
     .filter((line) => !line.trim().startsWith('//'))
     .join('\n')
+}
+
+/**
+ * 取源码从 `start` 起、到第一个顶格 `}` 之前的一段（粗切函数体做文本断言）。
+ *
+ * `split` 的首段运行时恒存在，但 `noUncheckedIndexedAccess` 下类型是
+ * `string | undefined`，故在此统一用非空守卫收窄，调用方不必逐处重复。
+ */
+function sourceBlock(source: string, start: number): string {
+  const block = source.slice(start).split('\n}\n')[0]
+  assert.ok(block !== undefined, '源码切片应有首段')
+  return block
 }
 
 test('无前缀的裸模型名回落到默认供应商（保持既有用户兼容）', () => {
@@ -692,7 +706,7 @@ test('🔴 lobsterai 必须挂上 refresh（同型缺陷）', () => {
   const i = src.indexOf('async function refresh(')
   // ⚠️ 窗口要够宽 —— 函数含大段「为什么」注释，3000 字符会截在说明里
   //（我第一版就是 3000，导致「必须保留旧 extras」误报失败）。
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
   assert.ok(!/headers:\s*\{[^}]*Authorization/.test(block), '⚠️ 续期不得带 Authorization')
   // ⚠️ keyfrom 必须用凭据里的**存储值**，不取当前时刻（对齐 Go 的 KeyfromBody）
   assert.ok(/firstKeyfrom: credential\.extras\['first_keyfrom'\]/.test(block),
@@ -744,7 +758,7 @@ test('🔴 zcode 签到前**必须**补发客户端活跃上报（否则 preview
   const src = readFileSync('src/providers/zcode.ts', 'utf8')
   assert.ok(src.includes('ZCODE_EVENT_REPORT_URL'), '应有活跃上报端点常量')
   const i = src.indexOf('async function checkin(')
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
   // ⚠️ 上报必须在**查 preview 之前**
   const reportAt = block.indexOf('ZCODE_EVENT_REPORT_URL')
   const previewAt = block.indexOf('ZCODE_BILLING_PREVIEW_URL')
@@ -837,7 +851,7 @@ test('🔴 qoder 排队必须有**总墙钟预算**（只有次数上限会让�
   assert.ok(budget >= 30_000, `总预算 ${budget}ms 太短，正常排队（20–25s）会被误判为繁忙`)
   // 循环里必须真的用上它
   const i = src.indexOf('async function chat(')
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
   assert.ok(/DATE|Date\.now\(\) - queueStartedAt/.test(block), '要记录起始时刻')
   assert.ok(/overBudget/.test(block), '⚠️ 必须有超预算判据')
   // ⚠️ 排队超时要**如实说明是排队**，且标记为可重试（容量问题，换号/稍后有效）
@@ -863,7 +877,7 @@ test('🔴 Worker 入口必须有异常边界（否则只回裸 `error code: 110
     '⚠️ handle 必须有 catch')
   // 必须打**完整堆栈**（只打 message 会让排查失去线索）
   const i = src.indexOf('async function handle(')
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
   assert.ok(/error\.stack/.test(block), '⚠️ 必须打完整堆栈')
   // ⚠️ 回给客户端**可读原因**，不是裸内部码
   assert.ok(/internal_error/.test(block), '应回可识别的错误码')
@@ -934,7 +948,7 @@ test('🔴 zcode 余额：`balances: []` **不是**异常，且要认顶层无 `
   //    我第一版把「0 个桶」判成「形状无法识别」并**抛错** ⇒ 同样查不出。
   const src = readFileSync('src/providers/zcode.ts', 'utf8')
   const i = src.indexOf('async function balance(')
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
 
   // ① 必须兼容「顶层无 data」
   assert.ok(/parsed\.balances \?\? parsed\.data\?\.balances/.test(block),
@@ -1114,7 +1128,7 @@ test('🔴 loomy 第二步必须复用 findLoginSession（不能自己解析 get
   // 我把「包装层的形状」搞错了，而这类错误只表现为「查不到」。
   const src = readFileSync('src/index.ts', 'utf8')
   const i = src.indexOf("path === '/admin/providers/login/loomy/sms'")
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
   assert.ok(/await findLoginSession\(env, state\)/.test(block),
     '⚠️ loomy 第二步必须用 findLoginSession（它才是那个包装层）')
   assert.ok(!/for \(const r of \[/.test(block),
@@ -1330,7 +1344,7 @@ test('🔴 空响应必须显式报错（含「找不到错误帧」的兜底）
   // ⚠️ 这是本项目 §7.2「失败必须显式」明确禁止的形态：**空回复比报错更糟**。
   const src = readFileSync('src/gateway/server.ts', 'utf8')
   const i = src.indexOf('async function nonStreamingResponse')
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
 
   // ① 判据不得把 usage 当「有内容」的判据
   // ⚠️ 判据要**排除注释**（我的说明里正引用那个错误写法作反面教材）。
@@ -1590,21 +1604,32 @@ test('⚠️ 价格倍率解析：`·` 分隔符必需，促销箭头取后者',
 
 // ─────────────────── 聚合：虚拟模型与临期优先 ───────────────────
 
+/**
+ * 造一条完整的目录模型夹具。
+ *
+ * 聚合只关心 `id` / `name`（倍率从展示名解析、图片能力取 `supportsImage`），
+ * 其余字段按契约的「未知」口径填：窗口与输出上限 `0` = 未知，
+ * `supportsImage` / `isFree` 为 `false`（与原夹具缺字段时的假值判断一致）。
+ */
+function catalogModel(id: string, name: string): ProviderModel {
+  return { id, name, contextWindow: 0, maxOutput: 0, supportsImage: false, isFree: false }
+}
+
 test('🔴 构建虚拟模型：同一真实模型跨渠道归到一条，且顺序稳定', () => {
-  const cats = [
+  const cats: ProviderCatalog[] = [
     { provider: 'buddy', models: [
-      { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' },
-      { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' },
+      catalogModel('deepseek-v4.1-flash', 'DeepSeek-V4.1-Flash'),
+      catalogModel('glm-5.3-flash', 'GLM-5.3-Flash'),
     ] },
     { provider: 'lobsterai', models: [
-      { id: 'deepseek-flash', name: 'DeepSeek V4.1 Flash · x0.8' },
-      { id: 'glm-5.3-flashx', name: 'GLM-5.3-FlashX · x1.2' },
+      catalogModel('deepseek-flash', 'DeepSeek V4.1 Flash · x0.8'),
+      catalogModel('glm-5.3-flashx', 'GLM-5.3-FlashX · x1.2'),
     ] },
-    { provider: 'raccoon', models: [{ id: 'sn-deepseek-v4-1-flash', name: 'DeepSeek V4.1 Flash · x2.0' }] },
+    { provider: 'raccoon', models: [catalogModel('sn-deepseek-v4-1-flash', 'DeepSeek V4.1 Flash · x2.0')] },
     // ⚠️ loomy 的 `auto` 必须被丢弃（通用名，且是聚合的保留名）
     { provider: 'loomy', models: [
-      { id: 'auto', name: 'Auto' },
-      { id: 'DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash · x1.0' },
+      catalogModel('auto', 'Auto'),
+      catalogModel('DeepSeek-V4.1-Flash', 'DeepSeek V4.1 Flash · x1.0'),
     ] },
   ]
   const vms = buildVirtualModels(cats)
@@ -1627,11 +1652,11 @@ test('🔴 构建虚拟模型：同一真实模型跨渠道归到一条，且顺
 })
 
 test('🔴 临期优先：最快作废的先烧；「长期」排最后但仍可选中', () => {
-  const base = [
-    { provider: 'buddy', realId: 'm', realName: 'M', price: 1 },
-    { provider: 'cheap', realId: 'm', realName: 'M · x0.5', price: 0.5 },
-    { provider: 'forever', realId: 'm', realName: 'M', price: 1 },
-    { provider: 'unknown', realId: 'm', realName: 'M', price: 1 },
+  const base: AggregateCandidate[] = [
+    { provider: 'buddy', realId: 'm', realName: 'M', price: 1, supportsImage: false },
+    { provider: 'cheap', realId: 'm', realName: 'M · x0.5', price: 0.5, supportsImage: false },
+    { provider: 'forever', realId: 'm', realName: 'M', price: 1, supportsImage: false },
+    { provider: 'unknown', realId: 'm', realName: 'M', price: 1, supportsImage: false },
   ]
   const now = Date.now()
   const expiry = {
@@ -1654,10 +1679,10 @@ test('🔴 临期优先：最快作废的先烧；「长期」排最后但仍可
 
 test('🔴 同到期时刻时按价格排序（便宜的先用）', () => {
   const now = Date.now()
-  const base = [
-    { provider: 'pricey', realId: 'm', realName: 'M · x4.0', price: 4 },
-    { provider: 'cheap', realId: 'm', realName: 'M · x0.5', price: 0.5 },
-    { provider: 'free', realId: 'm', realName: 'M 免费', price: 0 },
+  const base: AggregateCandidate[] = [
+    { provider: 'pricey', realId: 'm', realName: 'M · x4.0', price: 4, supportsImage: false },
+    { provider: 'cheap', realId: 'm', realName: 'M · x0.5', price: 0.5, supportsImage: false },
+    { provider: 'free', realId: 'm', realName: 'M 免费', price: 0, supportsImage: false },
   ]
   const ranked = rankCandidates(base, () => now + 60_000)
   assert.deepEqual(ranked.map((c) => c.provider), ['free', 'cheap', 'pricey'])
@@ -1709,14 +1734,18 @@ test('⚠️ 脏目录不得让聚合整体失败（空 id 必须丢弃）', () 
   // 于是断言 `length === 1` 失败 —— 那是夹具过时，不是「丢弃脏数据」失效。
   const vms = buildVirtualModels([
     { provider: 'x', models: [
-      { id: '', name: '' },
-      { id: '   ', name: 'blank' },
-      { id: 'deepseek-v4-1-flash', name: '' },
+      catalogModel('', ''),
+      catalogModel('   ', 'blank'),
+      catalogModel('deepseek-v4-1-flash', ''),
     ] },
   ])
   assert.equal(vms.length, 1, '⚠️ 空/空白 id 必须丢弃，否则会产出无效目录')
+  const vm = vms[0]
+  assert.ok(vm !== undefined, '应剩一条虚拟模型')
+  const candidate = vm.candidates[0]
+  assert.ok(candidate !== undefined, '虚拟模型应有候选渠道')
   // 展示名为空时回落到 id
-  assert.equal(vms[0].candidates[0].realId, 'deepseek-v4-1-flash')
+  assert.equal(candidate.realId, 'deepseek-v4-1-flash')
 })
 
 // ─────────────────── Gemini（Cloud Code Assist） ───────────────────
@@ -2328,13 +2357,13 @@ test('🔴 聚合只暴露白名单里的两个规范名（用户要求：其它
   // ⚠️ 为什么用**白名单**而不是黑名单：各渠道模型池会随上游增删，
   // 黑名单意味着「上游每加一个新模型，聚合目录就自动多一行」——
   // 那正是用户不想要的。
-  const cats = [
+  const cats: ProviderCatalog[] = [
     { provider: 'buddy', models: [
-      { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' },
-      { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' },
+      catalogModel('deepseek-v4.1-flash', 'DeepSeek-V4.1-Flash'),
+      catalogModel('glm-5.3-flash', 'GLM-5.3-Flash'),
       // 这两个都**不在**白名单，必须被过滤掉
-      { id: 'kimi-k2.5', name: 'Kimi-K2.5' },
-      { id: 'gpt-5.3-astro', name: 'GPT-5.3-Astro' },
+      catalogModel('kimi-k2.5', 'Kimi-K2.5'),
+      catalogModel('gpt-5.3-astro', 'GPT-5.3-Astro'),
     ] },
   ]
   const vms = buildVirtualModels(cats)
@@ -2422,7 +2451,9 @@ test('🔴 workbuddy 的存储 key 必须带前缀（只有 buddy 是裸 uid）'
   const src = readFileSync('src/index.ts', 'utf8')
   const m = /const BARE_UID_PROVIDERS: ReadonlySet<string> = new Set\(\[([^\]]*)\]\)/.exec(src)
   assert.ok(m !== null, '应有 BARE_UID_PROVIDERS')
-  const ids = m[1].split(',').map((x) => x.trim().replace(/['"]/g, '')).filter(Boolean)
+  const group = m[1]
+  assert.ok(group !== undefined, 'BARE_UID_PROVIDERS 应有捕获组')
+  const ids = group.split(',').map((x) => x.trim().replace(/['"]/g, '')).filter(Boolean)
   assert.deepEqual(ids, ['buddy'], '⚠️ 只有 buddy 用裸 uid；workbuddy 必须带 workbuddy: 前缀')
 })
 
@@ -2587,7 +2618,7 @@ test('🔴 Raccoon IAM 自愈的**端到端**行为（真实执行，非文本�
   // 返回值」这类改动都可能表面正确、实际不工作。
   const calls: Array<{ url: string; method: string }> = []
   const realFetch = globalThis.fetch
-  // @ts-expect-error 测试桩：只为记录调用顺序与模拟上游
+  // 测试桩：只为记录调用顺序与模拟上游（入参取宽类型，兼容 fetch 的各种入参形态）
   globalThis.fetch = async (url: unknown, init: { method?: string } | undefined) => {
     const u = String(url)
     calls.push({ url: u, method: init?.method ?? 'GET' })
@@ -2619,6 +2650,7 @@ test('🔴 Raccoon IAM 自愈的**端到端**行为（真实执行，非文本�
       refresh_token: '',
       user_id: 'pu-test',
     })
+    assert.ok(raccoonProvider.balance !== undefined, 'raccoon 应声明 balance 能力')
     const bal = await raccoonProvider.balance(cred, AbortSignal.timeout(5_000))
     assert.equal(bal.total, 2854, '确认后应拿到真实余额（证明重发成功）')
     assert.ok(
@@ -2773,7 +2805,7 @@ test('🔴 qoder 的静态目录表有 priceFactor，映射时必须传递出去
   const src = readFileSync('src/providers/qoder.ts', 'utf8')
   const i = src.indexOf('return models.map((m) => ({')
   assert.ok(i > 0, '应能找到 toProviderModels 的映射')
-  const block = src.slice(i).split('\n}\n')[0]
+  const block = sourceBlock(src, i)
   assert.ok(/priceFactor/.test(block),
     '🔴 映射必须带 priceFactor（静态表里有，漏传则面板恒空白）')
 })

@@ -86,6 +86,10 @@ import type { ProviderModel } from './providers/types.js'
 import type { LoginCredential } from './upstream/auth.js'
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
 import { handleResponses } from './gateway/responses.js'
+import { loginCallbackPage, parseCodeArtsCallbackQuery } from './login/callback-page.js'
+import { peekModel } from './gateway/peek-model.js'
+import type { BackupSnapshot } from './store/db.js'
+export { parseCodeArtsCallbackQuery } from './login/callback-page.js'
 import { handleCountTokens, handleMessages } from './gateway/messages.js'
 import { handleChatCompletions, isAuthLikeFailure } from './gateway/server.js'
 import {
@@ -822,67 +826,6 @@ async function restoreLoginSession(
 }
 
 /**
- * 渲染**浏览器回跳登录**的结果页（codearts 与 trae 共用）。
- *
- * ## 为什么是**纯静态 HTML**
- *
- * 页面必须**不带任何脚本**：面板的 CSP 是 `default-src 'none'; script-src 'self'`，
- * 而这里复用同一套安全头（`securityHeaders()`）。要放脚本就得放开
- * `unsafe-inline`，那等于放弃 XSS 防护（`src/panel/index.ts` 的原注释）。
- * 用户只需要「看一眼说明 + 点回面板」，静态 HTML 完全够用。
- *
- * ⚠️ 所有插值都经 `escapeHtml`：`detail` 可能包含**上游原文**
- * （如 ticket 端点返回的错误文案），不转义就是反射型 XSS。
- *
- * ## ⚠️ 为什么两家必须共用（而不是各写一份）
- *
- * codearts 与 trae 的回调页做的是**同一件事**（告诉用户「回面板去，凭据由面板
- * 写」），差异只有标题与说明文字。各写一份必然漂移 —— 上一轮 codearts 的页面
- * 就出现过「文案说有脚本、实际没有」这种只有一处改到的问题。
- * 故这里只保留**一个**渲染函数，两家传不同文案。
- */
-function loginCallbackPage(input: {
-  status: number
-  ok: boolean
-  title: string
-  detail: string
-}): Response {
-  const color = input.ok ? '#1a7f37' : '#b42318'
-  const body = `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escapeHtml(input.title)}</title>
-</head>
-<body style="margin:0;padding:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,'Segoe UI',sans-serif">
-<main style="max-width:640px;margin:12vh auto;padding:28px 32px;background:#161b22;border:1px solid #30363d;border-radius:12px">
-<h1 style="margin:0 0 12px;font-size:20px;color:${color}">${escapeHtml(input.title)}</h1>
-<p style="margin:0 0 18px;line-height:1.7;font-size:14px;color:#c9d1d9">${escapeHtml(input.detail)}</p>
-<p style="margin:0 0 8px;line-height:1.7;font-size:14px;color:#8b949e">
-凭据由<b>面板</b>负责写入（本页不写任何凭据）。请回到面板查看结果，无需关闭本页。
-</p>
-<p style="margin:18px 0 0"><a href="/panel/" style="color:#58a6ff;font-size:14px">返回管理面板</a></p>
-</main>
-</body>
-</html>`
-  return new Response(body, {
-    status: input.status,
-    headers: { ...securityHeaders(), 'content-type': 'text/html; charset=utf-8' },
-  })
-}
-
-/** HTML 转义（回调页会插入上游原文，必须转义）。 */
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
-
-/**
  * 浏览器落点：`GET /login/codearts/callback/<state>?secret=…`（**免鉴权**）。
  *
  * ## 为什么不鉴权（以及凭什么安全）
@@ -912,72 +855,6 @@ function escapeHtml(text: string): string {
  *   它既读回这里的结果、也能自己再打一次 ticket 端点。
  * 这样即使 `waitUntil` 被 Worker 提前回收（它只是尽力而为），登录也不会失败。
  */
-/**
- * 从华为回调的 query 里解出 `state` 与 `secret`（**纯函数**）。
- *
- * ## ⚠️ 为什么必须抽出来（而不是留在回调处理器里）
- *
- * 「手动粘贴回调链接」那条路径（`/admin/providers/login/submit-callback`）也要
- * 解析**同一种** URL。若在那边再写一遍参数提取，就会出现两份实现 ——
- * 而本仓库反复踩过「同一个 bug 只修一半」（`parseSseLine` 那次最典型：
- * 一处容忍 `data:` 无空格、另一处不容忍，于是错误帧永远扫不到）。
- *
- * 故判据只此一份：回调处理器与手动提交都调它。
- *
- * ## 三种完成信号都要认（实测）
- *
- * 1. `?secret=<值>` —— 标准形态；
- * 2. `?fingerprint=<base64(URL)>` —— 解出内层 URL，从它的 query 取 token；
- *    ⚠️ 实测它**未必带 token**（可能只是 `/doer/login?...` 自身地址）；
- * 3. `?token=` / `access_token` / `accessToken` / `authCode` —— 直接回传。
- *
- * @returns `secret` 为**空串**表示「还没完成」（不是错误）
- */
-export function parseCodeArtsCallbackQuery(
-  search: URLSearchParams,
-): { state: string; secret: string; fingerprintToken: string } {
-  let state = search.get('state') ?? ''
-  let secret = search.get('secret') ?? ''
-
-  // ② `fingerprint` 内层 URL 的 token（解不出就留空，不当作错误）
-  let fingerprintToken = ''
-  const fingerprintRaw = search.get('fingerprint') ?? ''
-  if (fingerprintRaw !== '') {
-    try {
-      // Workers 里没有 Buffer，用 atob 解 base64（含 URL-safe 变体）
-      const normalized = fingerprintRaw.replaceAll('-', '+').replaceAll('_', '/')
-      const decoded = atob(normalized)
-      const inner = new URLSearchParams(new URL(decoded).search)
-      fingerprintToken = inner.get('token')
-        ?? inner.get('access_token')
-        ?? inner.get('accessToken')
-        ?? inner.get('authCode')
-        ?? ''
-    } catch {
-      // 解码失败：不当作错误（它可能只是我们看不懂的中间态），继续走 secret 分支
-    }
-  }
-
-  // ⚠️ 最坏情况：上游把 `?secret=` 直接拼在了已有 query 后面，
-  // 于是 state 变成 `"<state>?secret=<secret>"`。剥出来，否则两边都拿不到。
-  const questionMark = state.indexOf('?')
-  if (questionMark >= 0) {
-    const inner = new URLSearchParams(state.slice(questionMark + 1))
-    if (secret === '') secret = inner.get('secret') ?? ''
-    state = state.slice(0, questionMark)
-  }
-
-  // ③ 直接回传 token
-  const directToken = search.get('token')
-    ?? search.get('access_token')
-    ?? search.get('accessToken')
-    ?? search.get('authCode')
-    ?? ''
-  if (directToken !== '') secret = secret === '' ? directToken : secret
-
-  return { state, secret, fingerprintToken }
-}
-
 async function handleCodeArtsCallback(
   env: Env,
   ctx: ExecutionContext,
@@ -1492,86 +1369,6 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
  * 读不到 model 时返回空串（由调用方决定怎么处理 —— 不要在这里报错，
  * 因为「model 缺失」的真实报错应该由网关层给出更准确的文案）。
  */
-async function peekModel(request: Request): Promise<string> {
-  // ## 🔴 为什么不再 `request.clone().json()`（CPU 优化，2026-12-07）
-  //
-  // 用户报「用着用着就报 CPU 占用高」。实测（Node，同构 JSON）：
-  //
-  // | body 大小 | 完整解析一次 | 解析两次 |
-  // |---|---|---|
-  // | 64 KiB  | 0.45 ms | 0.90 ms |
-  // | 256 KiB | 1.23 ms | 2.47 ms |
-  // | 1 MiB   | **4.84 ms** | **9.68 ms** |
-  //
-  // 而这里**只是为了拿一个 `model` 字段**就把整个 body 解析一遍，紧接着
-  // `handleChatCompletions` 里的 `readJsonCapped` **又解析一遍**。
-  // 1 MiB 的请求（带图片/长上下文很常见）光这一步就吃掉 9.7 ms ——
-  // **几乎等于 Free 计划全部 10 ms CPU 预算**，后面还要转发、记账、渲染 SSE。
-  //
-  // ⇒ 改为**只读前 64 KiB 做轻量扫描**：`model` 是 OpenAI 协议的必填字段，
-  //   客户端几乎总是把它写在 body 最前面（我们的校验也要求它必填）。
-  //   扫不到就返回空串（后续 `readJsonCapped` 还会读到真实值并给出准确的 400）。
-  //
-  // ⚠️ 扫描失败**绝不能**影响正确性：这里只是「尽早知道模型名用于鉴权/记账」，
-  //   真正的一致性判据在 `handleChatCompletions` 里。
-  const PEEK_BYTES = 64 * 1024
-  try {
-    const reader = request.clone().body?.getReader()
-    if (reader === undefined) return ''
-    let received = 0
-    const chunks: Uint8Array[] = []
-    // 🔴 **绝不能 `await reader.cancel()`**（我踩过，2026-12-07）
-    //
-    // 实测：`request.clone()` 的 reader 在只读了一部分后调 `cancel()`，
-    // 这个 Promise **永不 resolve**（Node 上 3 秒超时实测挂住）。
-    // 后果不是「泄漏一点内存」，而是**每个对话请求直接卡死**。
-    //
-    // ⇒ 读够就 `break`，**不 cancel**：tee 的另一半由下游 `readJsonCapped`
-    //   完整消费，未读数据的清理交给 GC 与请求结束时的回收。
-    while (received < PEEK_BYTES) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value === undefined) continue
-      chunks.push(value)
-      received += value.length
-    }
-    // 拼接（只到上限附近，字节量很小）
-    const head = new Uint8Array(Math.min(received, PEEK_BYTES))
-    let offset = 0
-    for (const c of chunks) {
-      const take = Math.min(c.length, head.length - offset)
-      if (take <= 0) break
-      head.set(c.subarray(0, take), offset)
-      offset += take
-    }
-    // ⚠️ 用 `stream: true` 的 TextDecoder：多字节字符可能正好切在窗口边界，
-    // 不带它会产出 U+FFFD 并把后面的字段名一起搅掉。
-    const text = new TextDecoder().decode(head)
-    return scanModelField(text)
-  } catch {
-    return ''
-  }
-}
-
-/**
- * 从（可能是截断的）JSON 文本里扫出 `"model":"…"`。
- *
- * ⚠️ 用正则而不是 `JSON.parse`：截断的文本本来就不是合法 JSON，
- * 而我们要的只是**一个字段**，不必付出解析整棵树的代价。
- * 匹配失败返回空串 —— 调用方会退化成「先按无模型名鉴权」，
- * 真实校验仍在 `handleChatCompletions`。
- */
-function scanModelField(text: string): string {
-  const m = /"model"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)
-  if (m === null) return ''
-  try {
-    // 反转义（`\"` / `\\` / `\uXXXX` 等）
-    return JSON.parse(`"${m[1] ?? ''}"`) as string
-  } catch {
-    return m[1] ?? ''
-  }
-}
-
 /** 子密钥守卫的结果。 */
 interface V1Guard {
   /** 非 `undefined` 时应直接返回它（鉴权失败）。 */
@@ -1670,7 +1467,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 免鉴权：存活探针（不含任何敏感信息） ──
   if (path === '/healthz') {
-    return json({ ok: true, service: 'free-llm-router' })
+    return json({ ok: true, service: 'free-llm-router', version: env.BUILD_SHA ?? 'dev' })
   }
 
   // ── 管理面板静态资源（**免鉴权**，但统统加安全响应头） ──
@@ -4387,6 +4184,26 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const uids = await pool.listCredentialUids()
     return json({ realm, count: uids.length, uids })
+  }
+
+  // ── 备份导出/恢复（PR8，仅主密钥管理面；快照含凭据密文） ──
+  if (path === '/admin/backup/export' && request.method === 'POST') {
+    const realm = resolveRealm(url)
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    return json({ ok: true, realm, snapshot: await pool.exportBackup(Date.now()) })
+  }
+  if (path === '/admin/backup/import' && request.method === 'POST') {
+    const capped = await readJsonCapped(request, resolveMaxRequestBytes(env))
+    if (!capped.ok) return capped.response
+    const body = capped.value as { realm?: unknown; snapshot?: unknown }
+    const realm = body.realm === 'global' ? 'global' : 'cn'
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    try {
+      const restored = await pool.importBackup(body.snapshot as BackupSnapshot) // 形状由 importBackupSnapshot 运行时校验
+      return json({ ok: true, realm, restored })
+    } catch (error) {
+      return json({ error: { message: error instanceof Error ? error.message : String(error), type: 'invalid_backup' } }, 400)
+    }
   }
 
   // ── 账号池状态 ──

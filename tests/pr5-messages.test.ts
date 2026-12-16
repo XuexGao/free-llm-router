@@ -95,9 +95,9 @@ test('历史 thinking 块 → reasoning_content；redacted 占位降级不 400',
     },
     { role: 'user', content: '继续' },
   ]) as Array<Record<string, unknown>>
-  assert.equal(msgs[0].content, '答案')
-  assert.match(String(msgs[0].reasoning_content), /先想想/)
-  assert.match(String(msgs[0].reasoning_content), /\[redacted_thinking omitted\]/)
+  assert.equal(msgs[0]?.content, '答案')
+  assert.match(String(msgs[0]?.reasoning_content), /先想想/)
+  assert.match(String(msgs[0]?.reasoning_content), /\[redacted_thinking omitted\]/)
   assert.ok(!JSON.stringify(msgs).includes('加密数据'), '密文不转发')
   // thinking 出现在 user 里是放错位置 → 400
   assert400(
@@ -166,9 +166,9 @@ test('document 纯文本来源映射为文本（text 与 content 两种）', () 
       { type: 'document', source: { type: 'content', content: [{ type: 'text', text: '第二份' }] } },
     ],
   }]) as Array<Record<string, unknown>>
-  assert.match(String(msgs[0].content), /文档正文/)
-  assert.match(String(msgs[0].content), /说明/, 'title 元数据保留')
-  assert.match(String(msgs[0].content), /第二份/)
+  assert.match(String(msgs[0]?.content), /文档正文/)
+  assert.match(String(msgs[0]?.content), /说明/, 'title 元数据保留')
+  assert.match(String(msgs[0]?.content), /第二份/)
 })
 
 test('document base64/url/file 与 search_result/未知块 → 400 不跳过', () => {
@@ -202,10 +202,10 @@ test('tool_result.is_error=true：[tool_error] 前缀 + is_error 字段；false 
       { type: 'tool_result', tool_use_id: 'c2', content: '正常结果', is_error: false },
     ],
   }]) as Array<Record<string, unknown>>
-  assert.equal(msgs[0].content, '[tool_error] 命令失败')
-  assert.equal(msgs[0].is_error, true)
-  assert.equal(msgs[1].content, '正常结果')
-  assert.ok(!('is_error' in msgs[1]), 'false 不加标记')
+  assert.equal(msgs[0]?.content, '[tool_error] 命令失败')
+  assert.equal(msgs[0]?.is_error, true)
+  assert.equal(msgs[1]?.content, '正常结果')
+  assert.ok(msgs[1] !== undefined && !('is_error' in msgs[1]), 'false 不加标记')
   assert400(
     () => messagesToChat([{
       role: 'user',
@@ -229,7 +229,7 @@ test('tools：服务端工具/缺 input_schema → 400；strict 保留', () => {
     input_schema: { type: 'object', properties: {} },
     strict: true,
   }]) as Array<{ function: Record<string, unknown> }>
-  assert.equal(tools[0].function.strict, true)
+  assert.equal(tools[0]?.function.strict, true)
 })
 
 test('tool_choice：disable_parallel_tool_use → parallel_tool_calls=false；未知/缺 name → 400', () => {
@@ -302,7 +302,7 @@ test('流式并行工具：index 交错分片各开块、参数不串、各自 s
     chunkFrame({}, 'tool_calls'),
   ]), 'm', 'msg_par', { pingIntervalMs: 0 })
   const events = parseEvents(await new Response(out).text())
-  assert.equal(events[0].event, 'message_start')
+  assert.equal(events[0]?.event, 'message_start')
   assert.equal(events.at(-1)?.event, 'message_stop')
   const tools = [...collectTools(events).values()]
   assert.deepEqual(tools, [

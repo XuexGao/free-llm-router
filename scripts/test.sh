@@ -6,8 +6,8 @@
 # （`import './headers.js'` 指向 `headers.ts`）—— 这是 TypeScript 的标准做法，
 # 但 Node 不认，会报 ERR_MODULE_NOT_FOUND。
 #
-# 故先用 esbuild 打包成真正的 .mjs 再跑测试。esbuild 来自 wrangler 的依赖，
-# 无需额外安装。
+# 故先用 esbuild 打包成真正的 .mjs 再跑测试。esbuild 是直接 devDependency（PR8），
+# 不再依赖 wrangler 的传递依赖。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,4 +30,10 @@ for f in tests/*.test.ts; do
     --outfile="$OUT/$name.test.mjs" --log-level=warning
 done
 
-node --test "$OUT"/*.test.mjs
+# COVERAGE=1 时输出 Node 内置覆盖率（PR8，只报告不设门禁：
+# 打包后行号对应 .mjs，绝对值仅作趋势参考）。
+if [ "${COVERAGE:-}" = "1" ]; then
+  node --experimental-test-coverage --test "$OUT"/*.test.mjs
+else
+  node --test "$OUT"/*.test.mjs
+fi

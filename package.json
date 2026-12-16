@@ -8,13 +8,22 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "tail": "wrangler tail",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "build:check": "wrangler deploy --dry-run --outdir=.build",
-    "test": "bash scripts/test.sh"
+    "test": "bash scripts/test.sh",
+    "test:coverage": "COVERAGE=1 bash scripts/test.sh",
+    "check:bundle": "node scripts/check-bundle.mjs",
+    "check:frontend": "node scripts/check-frontend.mjs",
+    "export:do": "node scripts/do-export.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261208.1",
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.25.12",
     "typescript": "^5.6.3",
     "wrangler": "^4.173.1"
+  },
+  "engines": {
+    "node": ">=22 <23"
   }
 }

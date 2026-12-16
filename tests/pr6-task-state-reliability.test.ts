@@ -10,7 +10,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 
 import {
   isIrreversibleAction,
@@ -30,7 +29,6 @@ import {
   normalizeAccountState,
 } from '../src/pool/state.ts'
 import {
-  migrate,
   readCredential,
   writeAccount,
   writeCredential,
@@ -48,33 +46,10 @@ import {
 import { runBatchedWithBudget } from '../src/cron-batch.ts'
 import { validateProviderContracts, LOGIN_WIRING, providerIds } from '../src/providers/index.ts'
 import { deriveMpMachineId, FINGERPRINT_REGISTRY, CLIENT_VERSION } from '../src/upstream/headers.ts'
+import { makeSql } from './helpers/sql.ts'
 
-const require = createRequire(import.meta.url)
 const NOW = 1_800_000_000_000
 
-function makeSql(): SqlStorage {
-  const { DatabaseSync } = require('node:sqlite') as {
-    DatabaseSync: new (path: string) => {
-      prepare(query: string): {
-        all(...bindings: unknown[]): unknown[]
-        run(...bindings: unknown[]): { changes: number | bigint }
-      }
-    }
-  }
-  const db = new DatabaseSync(':memory:')
-  const sql = {
-    exec(query: string, ...bindings: unknown[]) {
-      if (/^\s*select/i.test(query)) {
-        const rows = db.prepare(query).all(...bindings)
-        return { toArray: () => rows, rowsWritten: 0 }
-      }
-      const result = db.prepare(query).run(...bindings)
-      return { toArray: () => [], rowsWritten: Number(result.changes) }
-    },
-  } as unknown as SqlStorage
-  migrate(sql)
-  return sql
-}
 
 function source(path: string): string {
   return readFileSync(`${process.cwd()}/${path}`, 'utf8')

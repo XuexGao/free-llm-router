@@ -354,7 +354,7 @@ test('三个 JS 资源都能取到（且是真实代码）', () => {
     ['/chat/markdown.js', 'renderMarkdown'],
     ['/chat/highlight.js', 'highlightCode'],
     ['/chat/tools.js', 'runTool'],
-  ]) {
+  ] as const) {
     const asset = chatAsset(path)
     assert.notEqual(asset, undefined, `${path} 应命中`)
     assert.ok(asset?.contentType.includes('javascript'), `${path} 需声明 application/javascript`)

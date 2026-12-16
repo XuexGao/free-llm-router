@@ -50,6 +50,8 @@ export interface Env {
    * 413 错误**，而不是在上游被拒（那里的报错通常与体积无关、极难归因）。
    */
   MAX_REQUEST_BYTES?: string
+  /** 构建版本标记（部署时以 --var BUILD_SHA:<git sha> 注入，/healthz 回显）。 */
+  BUILD_SHA?: string
 }
 
 /** CN 域默认上游（与 Go 侧 `internal/upstream/client.go:693-695` 一致）。 */

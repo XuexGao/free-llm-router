@@ -210,6 +210,55 @@ export function listCredentialUids(sql: SqlStorage): string[] {
     .map((r) => r.uid)
 }
 
+// ─────────────────────────── 备份快照（PR8） ───────────────────────────
+
+/**
+ * 账号池备份快照：账号状态 + **凭据密文**（不含明文、不含登录会话/租约/
+ * 配额等易失状态）。恢复到新 DO 后凭同一 CREDENTIAL_KEY 即可解密；
+ * 快照文件本身仍须加密保管（见 scripts/do-export.mjs 与 DEPLOY.md）。
+ */
+export interface BackupSnapshot {
+  version: 1
+  exportedAt: number
+  accounts: Array<{ uid: string; realm: string; state: string; updatedAt: number }>
+  credentials: Array<{ uid: string; ciphertext: string; updatedAt: number }>
+}
+
+export function exportBackupSnapshot(sql: SqlStorage, now: number): BackupSnapshot {
+  const accounts = sql.exec<{ uid: string; realm: string; state: string; updated_at: number }>(
+    'SELECT uid, realm, state, updated_at FROM accounts ORDER BY uid',
+  ).toArray().map((r) => ({ uid: r.uid, realm: r.realm, state: r.state, updatedAt: r.updated_at }))
+  const credentials = sql.exec<{ uid: string; ciphertext: string; updated_at: number }>(
+    'SELECT uid, ciphertext, updated_at FROM credentials ORDER BY uid',
+  ).toArray().map((r) => ({ uid: r.uid, ciphertext: r.ciphertext, updatedAt: r.updated_at }))
+  return { version: 1, exportedAt: now, accounts, credentials }
+}
+
+/** 恢复快照（upsert，不删快照外账号）。形状不合法抛错，绝不半写后静默。 */
+export function importBackupSnapshot(sql: SqlStorage, snap: BackupSnapshot): { accounts: number; credentials: number } {
+  if (snap.version !== 1 || !Array.isArray(snap.accounts) || !Array.isArray(snap.credentials)) {
+    throw new Error('备份快照版本或形状不合法')
+  }
+  for (const a of snap.accounts) {
+    if (typeof a.uid !== 'string' || a.uid === '' || typeof a.state !== 'string') throw new Error('备份快照账号行不合法')
+    JSON.parse(a.state) // 状态必须是合法 JSON，坏行整批拒绝
+  }
+  for (const c of snap.credentials) {
+    if (typeof c.uid !== 'string' || c.uid === '' || typeof c.ciphertext !== 'string' || c.ciphertext === '') {
+      throw new Error('备份快照凭据行不合法')
+    }
+  }
+  for (const a of snap.accounts) {
+    sql.exec(
+      `INSERT INTO accounts (uid, realm, state, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(uid) DO UPDATE SET realm = excluded.realm, state = excluded.state, updated_at = excluded.updated_at`,
+      a.uid, a.realm === 'global' ? 'global' : 'cn', a.state, a.updatedAt,
+    )
+  }
+  for (const c of snap.credentials) writeCredential(sql, c.uid, c.ciphertext, c.updatedAt)
+  return { accounts: snap.accounts.length, credentials: snap.credentials.length }
+}
+
 // ─────────────────────────── 登录会话 ───────────────────────────
 
 /** 写登录会话（幂等 upsert）。 */
