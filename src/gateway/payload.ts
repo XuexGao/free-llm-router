@@ -61,10 +61,352 @@ export function normalizeToolChoice(body: Record<string, unknown>): void {
  * 补齐 `stream_options.include_usage`。
  *
  * 只有**显式没带**时才补：用户显式设了 `include_usage: false` 就尊重它。
+ *
+ * ⚠️ 这是低层小工具的旧语义。统一入口 {@link normalizeChatBody} 会出于
+ * 配额与用量记账需要强制 `include_usage: true`，两者不要混淆。
  */
 export function ensureStreamOptions(body: Record<string, unknown>): void {
   if (body.stream_options !== undefined) return
   body.stream_options = { include_usage: true }
+}
+
+/** 是否为普通对象（数组与 `null` 不算）。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** 校验正安全整数；非法值明确报错，绝不静默删字段改变语义。 */
+function assertPositiveInteger(value: unknown, field: string): void {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`参数 ${field} 必须是正整数`)
+  }
+}
+
+/**
+ * 复制消息及其中会被清理改写的层级。
+ *
+ * 只复制到消息对象、`tool_calls` 数组、调用对象与 `function` 对象：
+ * 这已足够保证归一化/配对清理不改调用方的原对象；`content` 等大字段
+ * 不做无谓深拷贝。
+ */
+function copyMessages(messages: unknown[]): unknown[] {
+  return messages.map((raw) => {
+    if (!isRecord(raw)) return raw
+    const message = { ...raw }
+    if (Array.isArray(raw.tool_calls)) {
+      message.tool_calls = raw.tool_calls.map((call) => {
+        if (!isRecord(call)) return call
+        const copiedCall = { ...call }
+        if (isRecord(call.function)) copiedCall.function = { ...call.function }
+        return copiedCall
+      })
+    }
+    return message
+  })
+}
+
+/** 复制工具定义中会被校验/引用的层级，避免与调用方共享可变对象。 */
+function copyTools(tools: unknown[]): unknown[] {
+  return tools.map((raw) => {
+    if (!isRecord(raw)) return raw
+    const tool = { ...raw }
+    if (isRecord(raw.function)) {
+      const fn = { ...raw.function }
+      if (isRecord(fn.parameters)) fn.parameters = { ...fn.parameters }
+      tool.function = fn
+    }
+    return tool
+  })
+}
+
+/**
+ * 校验 `tools` 并返回工具名集合。
+ *
+ * 只接受 Chat Completions 的函数工具形状。名称重复会让具名
+ * `tool_choice` 的指向不明确，故一并明确报错。
+ */
+function validateTools(body: Record<string, unknown>): Set<string> {
+  const names = new Set<string>()
+  if (body.tools === undefined) return names
+  if (!Array.isArray(body.tools)) throw new Error('参数 tools 必须是数组')
+
+  body.tools = copyTools(body.tools)
+  for (const raw of body.tools as unknown[]) {
+    if (!isRecord(raw) || raw.type !== 'function' || !isRecord(raw.function)) {
+      throw new Error('参数 tools 中的每一项都必须是 function 工具')
+    }
+    const name = raw.function.name
+    if (typeof name !== 'string' || name.trim() === '') {
+      throw new Error('参数 tools[].function.name 必须是非空字符串')
+    }
+    if (names.has(name)) throw new Error(`参数 tools 中存在重复的工具名：${name}`)
+    names.add(name)
+    if (raw.function.description !== undefined && typeof raw.function.description !== 'string') {
+      throw new Error('参数 tools[].function.description 必须是字符串')
+    }
+    if (
+      raw.function.parameters !== undefined
+      && !isRecord(raw.function.parameters)
+      && typeof raw.function.parameters !== 'boolean'
+    ) {
+      throw new Error('参数 tools[].function.parameters 必须是 JSON Schema 对象')
+    }
+    if (raw.function.strict !== undefined && typeof raw.function.strict !== 'boolean') {
+      throw new Error('参数 tools[].function.strict 必须是布尔值')
+    }
+    // 个别客户端会把 strict 放在工具顶层；保留原位置，但形状仍须合法。
+    if (raw.strict !== undefined && typeof raw.strict !== 'boolean') {
+      throw new Error('参数 tools[].strict 必须是布尔值')
+    }
+  }
+  return names
+}
+
+/**
+ * `tool_choice` 的**语义归一化**（所有 provider 派发前统一调用）。
+ *
+ * - `auto` / `none` / `required` 原样保留；
+ * - `{type:'function', name}` 与 `{type:'function', function:{name}}`
+ *   统一成后者；
+ * - 未知字符串/对象、具名工具不存在都明确抛错，避免静默降级后
+ *   模型行为与客户端预期不一致。
+ *
+ * ⚠️ 与 {@link normalizeToolChoice} 不同：后者是 Buddy 专属降级，
+ * 会把对象形式改成 `auto`；本函数保留具名选择语义。
+ */
+export function normalizeToolChoiceSemantics(body: Record<string, unknown>): void {
+  const choice = body.tool_choice
+  if (choice === undefined) return
+
+  // 工具名从已校验的 tools 读取；单独调用本函数时也做同样的存在性检查。
+  const toolNames = new Set<string>()
+  if (Array.isArray(body.tools)) {
+    for (const raw of body.tools) {
+      if (!isRecord(raw) || !isRecord(raw.function)) continue
+      if (typeof raw.function.name === 'string' && raw.function.name.trim() !== '') {
+        toolNames.add(raw.function.name)
+      }
+    }
+  }
+
+  if (typeof choice === 'string') {
+    if (choice !== 'auto' && choice !== 'none' && choice !== 'required') {
+      throw new Error(`参数 tool_choice 不支持字符串值：${choice}`)
+    }
+    if (choice === 'required' && toolNames.size === 0) {
+      throw new Error('参数 tool_choice 为 required 时必须同时提供 tools')
+    }
+    return
+  }
+
+  if (!isRecord(choice) || choice.type !== 'function') {
+    throw new Error('参数 tool_choice 必须是 auto、none、required 或 function 工具选择对象')
+  }
+  if (choice.function !== undefined && !isRecord(choice.function)) {
+    throw new Error('参数 tool_choice.function 必须是对象')
+  }
+  const flatName = choice.name
+  const nestedName = isRecord(choice.function) ? choice.function.name : undefined
+  if (flatName !== undefined && (typeof flatName !== 'string' || flatName.trim() === '')) {
+    throw new Error('参数 tool_choice.name 必须是非空字符串')
+  }
+  if (nestedName !== undefined && (typeof nestedName !== 'string' || nestedName.trim() === '')) {
+    throw new Error('参数 tool_choice.function.name 必须是非空字符串')
+  }
+  if (flatName !== undefined && nestedName !== undefined && flatName !== nestedName) {
+    throw new Error('参数 tool_choice.name 与 tool_choice.function.name 不一致')
+  }
+  const name = (nestedName ?? flatName) as string | undefined
+  if (name === undefined) throw new Error('参数 tool_choice 必须指定工具名')
+  if (!toolNames.has(name)) throw new Error(`参数 tool_choice 引用的工具不存在：${name}`)
+  body.tool_choice = { type: 'function', function: { name } }
+}
+
+/** 校验并复制 `response_format`，保留结构化输出语义。 */
+function normalizeResponseFormat(body: Record<string, unknown>): void {
+  const format = body.response_format
+  if (format === undefined) return
+  if (!isRecord(format)) throw new Error('参数 response_format 必须是对象')
+
+  const type = format.type
+  if (type !== 'text' && type !== 'json_object' && type !== 'json_schema') {
+    throw new Error('参数 response_format.type 必须是 text、json_object 或 json_schema')
+  }
+  const copied = { ...format }
+  if (type !== 'json_schema') {
+    body.response_format = copied
+    return
+  }
+
+  // Chat 规范是嵌套 json_schema；也接受 Responses 风格的扁平写法并归一化。
+  const rawSchema = format.json_schema ?? {
+    name: format.name,
+    schema: format.schema,
+    ...(format.description === undefined ? {} : { description: format.description }),
+    ...(format.strict === undefined ? {} : { strict: format.strict }),
+  }
+  if (!isRecord(rawSchema)) throw new Error('参数 response_format.json_schema 必须是对象')
+  if (typeof rawSchema.name !== 'string' || rawSchema.name.trim() === '') {
+    throw new Error('参数 response_format.json_schema.name 必须是非空字符串')
+  }
+  if (!isRecord(rawSchema.schema)) {
+    throw new Error('参数 response_format.json_schema.schema 必须是 JSON Schema 对象')
+  }
+  if (rawSchema.description !== undefined && typeof rawSchema.description !== 'string') {
+    throw new Error('参数 response_format.json_schema.description 必须是字符串')
+  }
+  if (rawSchema.strict !== undefined && typeof rawSchema.strict !== 'boolean') {
+    throw new Error('参数 response_format.json_schema.strict 必须是布尔值')
+  }
+  copied.json_schema = { ...rawSchema, schema: { ...rawSchema.schema } }
+  // 扁平字段已收进 json_schema，避免同一语义在两处并存。
+  delete copied.name
+  delete copied.schema
+  delete copied.description
+  delete copied.strict
+  body.response_format = copied
+}
+
+/**
+ * 拒绝网关无法保证、且会明确改变输出语义的参数。
+ *
+ * 保守口径：无语义的 `null` 视为未设置并删除；`metadata` 不影响生成，
+ * 合法对象保留、其他形状删除，均不因它返回 400。
+ */
+function rejectUnsupportedParameters(body: Record<string, unknown>): void {
+  if (body.n !== undefined) {
+    assertPositiveInteger(body.n, 'n')
+    if ((body.n as number) > 1) throw new Error('参数 n 大于 1 时网关无法保证多候选输出，不支持')
+  }
+
+  if (body.modalities !== undefined) {
+    if (!Array.isArray(body.modalities) || body.modalities.length === 0) {
+      throw new Error('参数 modalities 必须是非空数组')
+    }
+    for (const modality of body.modalities) {
+      if (modality !== 'text' && modality !== 'audio') {
+        throw new Error(`参数 modalities 不支持的值：${String(modality)}`)
+      }
+    }
+    if (body.modalities.includes('audio')) {
+      throw new Error('参数 modalities 包含 audio 时网关无法保证音频输出，不支持')
+    }
+    body.modalities = [...body.modalities]
+  }
+
+  for (const field of ['audio', 'prediction', 'web_search_options'] as const) {
+    if (body[field] === null) {
+      delete body[field]
+    } else if (body[field] !== undefined) {
+      throw new Error(`参数 ${field} 会改变输出语义，网关无法保证，不支持`)
+    }
+  }
+
+  if (body.logprobs !== undefined) {
+    if (typeof body.logprobs !== 'boolean') throw new Error('参数 logprobs 必须是布尔值')
+    if (body.logprobs) throw new Error('参数 logprobs 为 true 时上游不保证返回对数概率，不支持')
+  }
+  if (body.top_logprobs !== undefined && body.top_logprobs !== null) {
+    if (
+      typeof body.top_logprobs !== 'number'
+      || !Number.isSafeInteger(body.top_logprobs)
+      || body.top_logprobs < 0
+    ) {
+      throw new Error('参数 top_logprobs 必须是非负整数')
+    }
+    if (body.top_logprobs > 0) {
+      throw new Error('参数 top_logprobs 大于 0 时上游不保证返回对数概率，不支持')
+    }
+    delete body.top_logprobs
+  } else if (body.top_logprobs === null) {
+    delete body.top_logprobs
+  }
+
+  if (body.store !== undefined) {
+    if (typeof body.store !== 'boolean') throw new Error('参数 store 必须是布尔值')
+    if (body.store) throw new Error('参数 store 为 true 时网关无法保证服务端存储语义，不支持')
+  }
+
+  if (body.metadata !== undefined) {
+    if (isRecord(body.metadata)) body.metadata = { ...body.metadata }
+    else delete body.metadata
+  }
+}
+
+/**
+ * 所有 provider 路径在派发前统一调用的参数归一化。
+ *
+ * 职责边界：
+ * - 校验并保留可保证的 Chat 参数语义；
+ * - `max_completion_tokens` 翻译为 `max_tokens`，非法值明确抛错；
+ * - `developer` 降级为 `system`，工具历史清理成合法配对；
+ * - 强制 `stream_options.include_usage=true`：即使客户端显式写
+ *   `false` 也覆盖，因为网关的配额与用量记账依赖末帧 usage；
+ * - 不改 `stream`：客户端流式语义由 server 读取，provider 内部
+ *   是否强制流式由各 provider 自己决定。
+ *
+ * @returns 新请求体；不修改调用方的消息与工具对象
+ */
+export function normalizeChatBody(input: unknown): Record<string, unknown> {
+  if (!isRecord(input)) throw new Error('请求体必须是 JSON 对象')
+  const body: Record<string, unknown> = { ...input }
+
+  if (!Array.isArray(body.messages)) throw new Error('messages 必须是数组')
+  if (body.messages.length === 0) throw new Error('messages 不能为空')
+  body.messages = cleanupToolPairing(copyMessages(body.messages))
+  if ((body.messages as unknown[]).length === 0) {
+    throw new Error('messages 清理后不能为空')
+  }
+
+  rejectUnsupportedParameters(body)
+
+  if (body.max_tokens !== undefined) assertPositiveInteger(body.max_tokens, 'max_tokens')
+  if (body.max_completion_tokens !== undefined) {
+    // 先校验再复用翻译：非法别名不能被旧翻译函数静默删掉。
+    assertPositiveInteger(body.max_completion_tokens, 'max_completion_tokens')
+    translateMaxCompletionTokens(body)
+  }
+
+  validateTools(body)
+  normalizeToolChoiceSemantics(body)
+
+  if (
+    body.parallel_tool_calls !== undefined
+    && typeof body.parallel_tool_calls !== 'boolean'
+  ) {
+    throw new Error('参数 parallel_tool_calls 必须是布尔值')
+  }
+
+  normalizeResponseFormat(body)
+
+  if (body.reasoning_effort === null) {
+    delete body.reasoning_effort
+  } else if (body.reasoning_effort !== undefined) {
+    const efforts = new Set([
+      'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
+      // 本项目既有 provider 已使用的扩展档位，统一入口不能把它们误杀。
+      'off', 'on', 'disabled', 'tiered',
+    ])
+    if (typeof body.reasoning_effort !== 'string' || !efforts.has(body.reasoning_effort)) {
+      throw new Error('参数 reasoning_effort 不是受支持的思考档位')
+    }
+  }
+
+  if (body.stream_options === undefined) {
+    body.stream_options = { include_usage: true }
+  } else {
+    if (!isRecord(body.stream_options)) throw new Error('参数 stream_options 必须是对象')
+    if (
+      body.stream_options.include_usage !== undefined
+      && typeof body.stream_options.include_usage !== 'boolean'
+    ) {
+      throw new Error('参数 stream_options.include_usage 必须是布尔值')
+    }
+    // 配额/用量需要 usage，故显式 false 也覆盖；其他字段原样保留。
+    body.stream_options = { ...body.stream_options, include_usage: true }
+  }
+
+  return body
 }
 
 /**
@@ -83,30 +425,19 @@ export function ensureStreamOptions(body: Record<string, unknown>): void {
  * @returns 清理后的消息数组（无改动时返回原数组）
  */
 export function cleanupToolPairing(messages: unknown[]): unknown[] {
-  // 第一遍：收集所有 assistant 消息声明的 tool_call id
+  // 顺序即语义：只有**此前**已声明且有效的调用，才能被后续 tool 消息回答。
+  // 不能先扫全表收集 id，否则声明前的 tool 消息会被误认为合法配对。
   const declared = new Set<string>()
-  for (const raw of messages) {
-    if (raw === null || typeof raw !== 'object') continue
-    const msg = raw as Record<string, unknown>
-    if (msg.role !== 'assistant') continue
-    const calls = msg.tool_calls
-    if (!Array.isArray(calls)) continue
-    for (const call of calls) {
-      if (call === null || typeof call !== 'object') continue
-      const id = (call as Record<string, unknown>).id
-      if (typeof id === 'string' && id !== '') declared.add(id)
-    }
-  }
-
+  const answered = new Set<string>()
   const out: unknown[] = []
   let changed = false
 
   for (const raw of messages) {
-    if (raw === null || typeof raw !== 'object') {
+    if (!isRecord(raw)) {
       out.push(raw)
       continue
     }
-    const msg = raw as Record<string, unknown>
+    const msg = raw
 
     // ⚠️ **丢弃 `role: 'developer'` 消息**（实测缺陷，用户报两处 11128）。
     //
@@ -147,34 +478,56 @@ export function cleanupToolPairing(messages: unknown[]): unknown[] {
       continue
     }
 
-    // 剔除孤儿 tool 消息（tool_call_id 未被子集声明）
     if (msg.role === 'tool') {
       const id = msg.tool_call_id
-      if (typeof id !== 'string' || id === '' || !declared.has(id)) {
+      if (
+        typeof id !== 'string'
+        || id === ''
+        || !declared.has(id)
+        || answered.has(id)
+      ) {
+        // 声明前、对应调用已被剔除、或重复回答同一调用：都不是合法历史。
         changed = true
-        continue // 丢弃
+        continue
       }
+      answered.add(id)
+      out.push(msg)
+      continue
     }
 
-    // 剔除 assistant 消息里**名字为空**的 tool_call（Go 侧记录过它跨 provider 传染）
-    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
-      const kept = (msg.tool_calls as unknown[]).filter((call) => {
-        if (call === null || typeof call !== 'object') return false
-        const c = call as Record<string, unknown>
-        const fn = c.function
-        if (fn === null || typeof fn !== 'object') return false
-        const name = (fn as Record<string, unknown>).name
-        // ⚠️ 名称为空的 tool_call 会让整条会话报废（上游报 11133 且不指出字段）
-        return typeof name === 'string' && name !== ''
-      })
+    if (msg.role === 'assistant' && msg.tool_calls !== undefined) {
+      if (!Array.isArray(msg.tool_calls)) {
+        changed = true
+        const copied = { ...msg }
+        delete copied.tool_calls
+        out.push(copied)
+        continue
+      }
+
+      const kept: unknown[] = []
+      for (const call of msg.tool_calls) {
+        if (!isRecord(call) || !isRecord(call.function)) continue
+        const id = call.id
+        const name = call.function.name
+        // ⚠️ 缺 id、空名或重复 id 的调用都不能进入合法历史；空名还会
+        // 让整条会话报废（上游报 11133 且不指出字段）。
+        if (typeof id !== 'string' || id === '' || declared.has(id)) continue
+        if (typeof name !== 'string' || name.trim() === '') continue
+        declared.add(id)
+        kept.push(call)
+      }
+
       if (kept.length !== msg.tool_calls.length) {
         changed = true
-        if (kept.length === 0) {
-          delete msg.tool_calls
-        } else {
-          msg.tool_calls = kept
-        }
+        // 不修改原消息对象：需要删/换 tool_calls 时复制消息再改。
+        const copied = { ...msg }
+        if (kept.length === 0) delete copied.tool_calls
+        else copied.tool_calls = kept
+        out.push(copied)
+      } else {
+        out.push(msg)
       }
+      continue
     }
 
     out.push(msg)
@@ -190,12 +543,6 @@ export interface PrepareResult {
   applied: string[]
 }
 
-/**
- * 完整准备管线。
- *
- * ⚠️ 顺序即语义：先翻译字段名（影响后续判断），再清理工具配对
- * （配对错误会让整个请求失败，必须最先修好内容）。
- */
 /**
  * 请求里**是否带图片**（纯函数）。
  *
@@ -238,48 +585,40 @@ export function requestHasImage(body: unknown): boolean {
   return false
 }
 
+/**
+ * Buddy 完整准备管线：先统一归一化，再做 Buddy 特化。
+ */
 export function prepareChatBody(input: unknown): PrepareResult {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('请求体必须是 JSON 对象')
-  }
-  const body = { ...(input as Record<string, unknown>) }
+  if (!isRecord(input)) throw new Error('请求体必须是 JSON 对象')
   const applied: string[] = []
 
-  // ① 强制 stream（上游要求）
+  // 先记录统一归一化将发生的改写，保持既有 applied 名称与顺序尽量不变。
+  // cleanupToolPairing 不修改原对象，故可安全用它判断历史是否被清理。
+  const toolPairingChanged = Array.isArray(input.messages)
+    && cleanupToolPairing(input.messages) !== input.messages
+  const streamOptionsChanged = input.stream_options === undefined
+    || (isRecord(input.stream_options) && input.stream_options.include_usage !== true)
+  const toolChoiceWasObject = isRecord(input.tool_choice)
+
+  // ① 统一参数归一化：校验、别名翻译、工具历史、强制 usage。
+  const body = normalizeChatBody(input)
+
+  // ② Buddy 特化：上游要求 stream=true。
   if (body.stream !== true) {
     body.stream = true
     applied.push('stream=true')
   }
-
-  // ② max_completion_tokens → max_tokens
-  if (body.max_completion_tokens !== undefined) {
-    translateMaxCompletionTokens(body)
+  if (input.max_completion_tokens !== undefined) {
     applied.push('max_completion_tokens→max_tokens')
   }
+  if (streamOptionsChanged) applied.push('stream_options.include_usage')
 
-  // ③ stream_options 补默认
-  if (body.stream_options === undefined) {
-    ensureStreamOptions(body)
-    applied.push('stream_options.include_usage')
-  }
-
-  // ④ tool_choice 归一化（对象形式会 400）
+  // ③ Buddy 特化：tool_choice 只认字符串，具名对象降级为 auto。
   if (body.tool_choice !== undefined) {
-    const before = typeof body.tool_choice
     normalizeToolChoice(body)
-    if (before === 'object') applied.push('tool_choice→auto')
+    if (toolChoiceWasObject) applied.push('tool_choice→auto')
   }
-
-  // ⑤ 工具配对清理（不完整配对会让之后每条消息都 400）
-  if (Array.isArray(body.messages)) {
-    const cleaned = cleanupToolPairing(body.messages)
-    if (cleaned !== body.messages) {
-      body.messages = cleaned
-      applied.push('tool-pairing')
-    }
-  } else {
-    throw new Error('messages 必须是数组')
-  }
+  if (toolPairingChanged) applied.push('tool-pairing')
 
   return { body: JSON.stringify(body), applied }
 }

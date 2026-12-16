@@ -137,6 +137,16 @@ export function migrate(sql: SqlStorage): void {
       expires_at INTEGER NOT NULL
     )
   `)
+
+  // 会话粘性在途租约（PR5）：同一会话并发请求不要全压到同一账号，
+  // 上游会把先前的流踢掉。租约只决定「能不能用粘性优先」，拿不到就摊开选号。
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS session_leases (
+      key        TEXT PRIMARY KEY,
+      owner      TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    )
+  `)
 }
 
 // ─────────────────────────── 凭据 ───────────────────────────
@@ -315,6 +325,41 @@ export function writeSession(sql: SqlStorage, key: string, uid: string, expiresA
 /** 删除会话绑定。 */
 export function deleteSession(sql: SqlStorage, key: string): void {
   sql.exec('DELETE FROM sessions WHERE key = ?', key)
+}
+
+/**
+ * 条件解绑：只删仍指向 `uid` 的绑定。
+ *
+ * 并发请求可能已经把会话改绑到健康账号；失败请求无条件删会把新绑定也删掉。
+ */
+export function deleteSessionIfUid(sql: SqlStorage, key: string, uid: string): boolean {
+  const cursor = sql.exec('DELETE FROM sessions WHERE key = ? AND uid = ?', key, uid)
+  return cursor.rowsWritten > 0
+}
+
+/** 抢会话在途租约；同 owner 可续租，过期可接管。 */
+export function tryAcquireSessionLease(
+  sql: SqlStorage,
+  key: string,
+  owner: string,
+  expiresAt: number,
+  now: number,
+): boolean {
+  sql.exec('DELETE FROM session_leases WHERE key = ? AND expires_at <= ?', key, now)
+  const cursor = sql.exec(
+    `INSERT INTO session_leases (key, owner, expires_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at
+       WHERE session_leases.owner = excluded.owner`,
+    key,
+    owner,
+    expiresAt,
+  )
+  return cursor.rowsWritten > 0
+}
+
+/** 释放会话在途租约（只删自己那把）。 */
+export function releaseSessionLease(sql: SqlStorage, key: string, owner: string): void {
+  sql.exec('DELETE FROM session_leases WHERE key = ? AND owner = ?', key, owner)
 }
 
 /** 清理过期会话，返回清理条数（用于观测）。 */

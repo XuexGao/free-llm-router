@@ -139,10 +139,12 @@ test('stream_options 缺省时补 include_usage（否则末帧没有 usage）', 
   assert.deepEqual(body.stream_options, { include_usage: true })
 })
 
-test('⚠️ 用户显式设置的 stream_options 被尊重（不覆盖）', () => {
+test('⚠️ ensureStreamOptions 本身尊重显式 false（统一入口另行强制 usage）', () => {
   const body: Record<string, unknown> = { stream_options: { include_usage: false } }
   ensureStreamOptions(body)
-  assert.deepEqual(body.stream_options, { include_usage: false }, '显式 false 应被尊重')
+  assert.deepEqual(body.stream_options, { include_usage: false }, '低层小工具不覆盖显式 false')
+  // normalizeChatBody/prepareChatBody 出于配额与用量需要强制 true，
+  // 该差异由 tests/pr5-payload-stream.test.ts 锁定。
 })
 
 // ─────────────────────── 工具配对清理 ───────────────────────
@@ -217,7 +219,7 @@ test('畸形消息不会让清理崩溃', () => {
 // ─────────────────────── 完整管线 ───────────────────────
 
 test('⚠️ prepareChatBody 强制 stream=true（上游要求）', () => {
-  const result = prepareChatBody({ model: 'x', messages: [] })
+  const result = prepareChatBody({ model: 'x', messages: [{ role: 'user', content: 'hi' }] })
   const body = JSON.parse(result.body) as Record<string, unknown>
   assert.equal(body.stream, true)
 })
@@ -544,6 +546,7 @@ test('⚠️ 非流式聚合：reasoning_content 不能混进正文', () => {
 test('非流式聚合：空流不崩，且不编造 id', () => {
   const out = aggregateSse('', { model: 'm', now: 0 })
   assert.equal(out.choices[0]?.message.content, '')
+  assert.equal(out.choices[0]?.finish_reason, null, '空流不得编造 finish_reason')
   assert.ok(out.id.startsWith('chatcmpl-'), '空流也应有一个 id')
 })
 
@@ -732,9 +735,13 @@ test('🔴 会话粘性 key 只能来自**客户端显式标识**，绝不从内
 })
 test('⚠️ 会话粘性只在首轮生效（换号后还粘回去会死循环）', () => {
   const src = readFileSync('src/gateway/server.ts', 'utf8')
-  // 两条路径都必须是「tried 为空才用粘性」
-  const hits = [...src.matchAll(/tried\.length === 0[^\n]*sessionKey/g)].length
-  assert.ok(hits >= 2, `两条路径都应限定首轮，实际匹配 ${hits} 处`)
+  // PR5：粘性键按 provider 分维度（scopedSessionKey），且只有拿到 inflight
+  // 租约（stickyOwned）的请求才读绑定；两条路径都必须限定首轮。
+  const hits = [...src.matchAll(/getSession\(scopedSessionKey/g)].length
+  assert.ok(hits >= 2, `两条路径都应读 provider 维度的粘性绑定，实际匹配 ${hits} 处`)
+  const firstRound = [...src.matchAll(/tried\.length === 0/g)].length
+  assert.ok(firstRound >= 2, `两条路径都应限定首轮，实际匹配 ${firstRound} 处`)
+  assert.ok(/tried\.length === 0 && stickyOwned/.test(src), 'Buddy 路径只有租约持有者才读粘性绑定')
 })
 
 test('⚠️ 绑定会话必须在成功后（首帧到达）才做，且用 waitUntil 托住', () => {

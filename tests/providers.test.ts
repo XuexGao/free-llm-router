@@ -1359,10 +1359,15 @@ test('⚠️ aggregateSse 确实会把 tool_calls 放进 message（上一条测�
   // tool_calls 真的在 `choice.message.tool_calls`（而不是别处）。
   // 这个前提若变了，那条断言就会变成**无意义的空转**。
   const src = readFileSync('src/gateway/stream.ts', 'utf8')
-  assert.ok(/if \(toolCalls\.length > 0\) choice\.message\.tool_calls = toolCalls/.test(src),
+  // PR5：aggregateSse 按 choice index 分状态聚合，tool_calls 仍挂在
+  // choice.message 上（行为断言见 tests/pr5-payload-stream.test.ts）。
+  assert.ok(/message\.tool_calls = \[\.\.\.state\.toolCalls\.entries\(\)\]/.test(src),
     '⚠️ aggregateSse 必须把 tool_calls 挂在 choice.message 上')
-  assert.ok(/finish_reason = toolCalls\.length > 0 \? 'tool_calls' : 'stop'/.test(src),
-    "⚠️ 有工具调用时 finish_reason 应为 'tool_calls'")
+  // PR5：上游没给 finish_reason 时保持 null，绝不编造 stop/tool_calls。
+  assert.ok(!/finish_reason = toolCalls\.length > 0 \? 'tool_calls' : 'stop'/.test(src),
+    '⚠️ 不得编造 finish_reason')
+  assert.ok(/finish_reason: state\.finishReason/.test(src),
+    'finish_reason 应透传上游给的值（缺失为 null）')
 })
 
 test('🔴 客户端取消**不得**记成账号失败（否则用户的取消会熔断健康账号）', () => {

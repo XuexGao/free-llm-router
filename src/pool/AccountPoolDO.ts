@@ -39,6 +39,9 @@ import {
 import {
   deleteAccount,
   deleteSession,
+  deleteSessionIfUid,
+  releaseSessionLease,
+  tryAcquireSessionLease,
   listAccounts,
   listCredentialUids,
   migrate,
@@ -544,6 +547,21 @@ export class AccountPoolDO extends DurableObject<Env> {
   /** 解绑会话（绑定的账号失败时调用）。 */
   async unbindSession(key: string): Promise<void> {
     deleteSession(this.ctx.storage.sql, key)
+  }
+
+  /** 条件解绑：只删仍指向失败账号的绑定，不误删并发请求的新绑定。 */
+  async unbindSessionIf(key: string, uid: string): Promise<boolean> {
+    return deleteSessionIfUid(this.ctx.storage.sql, key, uid)
+  }
+
+  /** 抢会话在途租约（同会话并发时只有持有者可用粘性优先）。 */
+  async acquireSessionLease(key: string, owner: string, now: number, ttlMs = 10 * 60_000): Promise<boolean> {
+    return tryAcquireSessionLease(this.ctx.storage.sql, key, owner, now + ttlMs, now)
+  }
+
+  /** 释放会话在途租约。 */
+  async releaseSessionLease(key: string, owner: string): Promise<void> {
+    releaseSessionLease(this.ctx.storage.sql, key, owner)
   }
 
   /** 清理过期会话。 */

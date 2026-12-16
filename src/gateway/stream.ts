@@ -780,10 +780,148 @@ export interface AggregatedCompletion {
   model: string
   choices: Array<{
     index: number
-    message: { role: 'assistant'; content: string; reasoning_content?: string; tool_calls?: unknown[] }
+    message: {
+      role: 'assistant'
+      content: string
+      reasoning_content?: string
+      refusal?: string
+      annotations?: unknown[]
+      tool_calls?: unknown[]
+    }
     finish_reason: string | null
   }>
   usage?: unknown
+}
+
+/** 单个 choice 的聚合状态；多 choice 绝不共用正文或工具调用。 */
+interface AggregatedChoiceState {
+  index: number
+  content: string
+  reasoning: string
+  refusal: string
+  annotations: unknown[]
+  annotationKeys: Set<string>
+  toolCalls: Map<number, Record<string, unknown>>
+  nextToolIndex: number
+  finishReason: string | null
+}
+
+function newAggregatedChoice(index: number): AggregatedChoiceState {
+  return {
+    index,
+    content: '',
+    reasoning: '',
+    refusal: '',
+    annotations: [],
+    annotationKeys: new Set(),
+    toolCalls: new Map(),
+    nextToolIndex: 0,
+    finishReason: null,
+  }
+}
+
+/** 收集 annotations，并按 JSON 形状去重（同一引用帧重复出现时不翻倍）。 */
+function collectAnnotations(state: AggregatedChoiceState, value: unknown): void {
+  if (!Array.isArray(value)) return
+  for (const annotation of value) {
+    let key: string
+    try {
+      key = JSON.stringify(annotation) ?? String(annotation)
+    } catch {
+      key = String(annotation)
+    }
+    if (state.annotationKeys.has(key)) continue
+    state.annotationKeys.add(key)
+    state.annotations.push(annotation)
+  }
+}
+
+/**
+ * 合并 id/name 这类标识字段的分片。
+ *
+ * 上游有两种发法：首帧给完整值、后续重复完整值；或把值拆成片段。
+ * 前缀关系可区分两者：新值以旧值为前缀则取新值，旧值以新值为前缀则保留，
+ * 否则按片段拼接。arguments 不走这里，它始终是增量拼接。
+ */
+function mergeIdentifier(current: string, incoming: string): string {
+  if (incoming === '') return current
+  if (current === '' || incoming.startsWith(current)) return incoming
+  if (current.startsWith(incoming)) return current
+  return current + incoming
+}
+
+/** 把一个 delta/message 载荷并入指定 choice。 */
+function mergeAggregatedPayload(
+  state: AggregatedChoiceState,
+  payload: Record<string, unknown>,
+): void {
+  const content = payload['content']
+  if (typeof content === 'string') {
+    state.content += content
+  } else if (Array.isArray(content)) {
+    // 非流式 message 的 content 可能是部件数组；只提取文本/拒绝部件。
+    for (const part of content) {
+      if (part === null || typeof part !== 'object') continue
+      const item = part as Record<string, unknown>
+      if ((item['type'] === 'text' || item['type'] === 'output_text') && typeof item['text'] === 'string') {
+        state.content += item['text']
+      }
+      if (item['type'] === 'refusal' && typeof item['refusal'] === 'string') {
+        state.refusal += item['refusal']
+      }
+      collectAnnotations(state, item['annotations'])
+    }
+  }
+
+  const reasoning = typeof payload['reasoning_content'] === 'string'
+    ? payload['reasoning_content']
+    : payload['reasoning']
+  if (typeof reasoning === 'string') state.reasoning += reasoning
+  if (typeof payload['refusal'] === 'string') state.refusal += payload['refusal']
+  collectAnnotations(state, payload['annotations'])
+
+  const toolCalls = payload['tool_calls']
+  if (!Array.isArray(toolCalls)) return
+  for (const rawCall of toolCalls) {
+    if (rawCall === null || typeof rawCall !== 'object') continue
+    const call = rawCall as Record<string, unknown>
+    const rawIndex = call['index']
+    const index = typeof rawIndex === 'number' && Number.isSafeInteger(rawIndex) && rawIndex >= 0
+      ? rawIndex
+      : state.nextToolIndex
+    state.nextToolIndex = Math.max(state.nextToolIndex, index + 1)
+
+    let slot = state.toolCalls.get(index)
+    if (slot === undefined) {
+      slot = { index, id: '', type: 'function', function: { name: '', arguments: '' } }
+      state.toolCalls.set(index, slot)
+    }
+    if (typeof call['id'] === 'string') {
+      slot['id'] = mergeIdentifier(String(slot['id'] ?? ''), call['id'])
+    }
+    if (typeof call['type'] === 'string' && call['type'] !== '') slot['type'] = call['type']
+    // 保留调用上的扩展字段，但核心字段已在上方按分片语义合并。
+    for (const [key, value] of Object.entries(call)) {
+      if (key !== 'index' && key !== 'id' && key !== 'type' && key !== 'function') slot[key] = value
+    }
+
+    const rawFunction = call['function']
+    if (rawFunction === null || typeof rawFunction !== 'object') continue
+    const fn = slot['function'] as Record<string, unknown>
+    const incoming = rawFunction as Record<string, unknown>
+    if (typeof incoming['name'] === 'string') {
+      fn['name'] = mergeIdentifier(String(fn['name'] ?? ''), incoming['name'])
+    }
+    if (typeof incoming['arguments'] === 'string') {
+      fn['arguments'] = String(fn['arguments'] ?? '') + incoming['arguments']
+    } else if (incoming['arguments'] !== undefined && fn['arguments'] === '') {
+      // 个别非流式帧把 arguments 给成对象；转回规范要求的 JSON 字符串。
+      try { fn['arguments'] = JSON.stringify(incoming['arguments']) } catch { /* 忽略不可序列化值 */ }
+    }
+    for (const [key, value] of Object.entries(incoming)) {
+      if (key !== 'name' && key !== 'arguments') fn[key] = value
+    }
+  }
 }
 
 /**
@@ -803,6 +941,9 @@ export interface AggregatedCompletion {
  *
  * ⚠️ 与流式路径的取舍不同：这里**必须缓冲**（非流式的语义就是「一次给完」）。
  * 故它只用于非流式请求；流式路径仍然逐帧透传（10ms CPU 纪律）。
+ *
+ * 保真规则：多 choice 按 index 分开；稀疏 tool_call index 输出紧凑数组；
+ * 上游没给 finish_reason 时保持 `null`，绝不编造 `stop`/`tool_calls`。
  */
 export function aggregateSse(
   rawSse: string,
@@ -813,25 +954,13 @@ export function aggregateSse(
     object: 'chat.completion',
     created: Math.floor(meta.now / 1000),
     model: meta.model,
-    choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: null }],
+    choices: [],
   }
+  const states = new Map<number, AggregatedChoiceState>()
 
-  let content = ''
-  let reasoning = ''
-  const toolCalls: Array<Record<string, unknown>> = []
-  const choice = result.choices[0]
-  if (choice === undefined) return result
-
-  // ⚠️ **必须复用 `parseSseLine`**，不能自己写一套 `data: ` 前缀判断。
-  //
-  // 实测踩到（就是这条 bug 导致 CodeArts 非流式恒为空回答）：
-  // 我第一版写的是 `line.startsWith('data: ')`（**带空格**），
-  // 而部分上游发的是 `data:{...}`（**不带空格**）——
-  // 于是每一帧都被 `continue` 掉，聚合结果恒为 `content:''`，
-  // 客户端看到「模型返回空」，而流式路径（用的是 `parseSseLine`）却正常。
-  //
-  // 教训：同一件事只能有一个实现。两条路径共用 `parseSseLine` 后，
-  // 「带不带空格」「`[DONE]` 怎么判」「非 JSON 帧怎么办」都不会再分叉。
+  // ⚠️ **必须复用统一 SSE 解析器**，不能自己写一套 `data: ` 前缀判断。
+  // 部分上游发 `data:{...}`（不带空格），手写判断会把每一帧都跳过，
+  // 聚合结果恒为 content:''，而流式路径却正常。
   for (const ev of parseSseText(rawSse)) {
     if (ev.data === '[DONE]') continue
     let frame: Record<string, unknown>
@@ -840,6 +969,7 @@ export function aggregateSse(
     } catch {
       continue // 非 JSON 帧不参与聚合（错误识别走 findUpstreamError）
     }
+    if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) continue
 
     // 顶层 id / usage 取最后一次出现的值
     if (typeof frame['id'] === 'string' && frame['id'] !== '') result.id = frame['id']
@@ -847,46 +977,68 @@ export function aggregateSse(
 
     const choices = frame['choices']
     if (!Array.isArray(choices)) continue
-    for (const c of choices) {
-      if (c === null || typeof c !== 'object') continue
-      const ch = c as Record<string, unknown>
-      const delta = ch['delta']
-      if (delta !== null && typeof delta === 'object') {
-        const d = delta as Record<string, unknown>
-        if (typeof d['content'] === 'string') content += d['content']
-        if (typeof d['reasoning_content'] === 'string') reasoning += d['reasoning_content']
-        if (Array.isArray(d['tool_calls'])) {
-          // ⚠️ 工具调用的 arguments 是**分片**到达的，必须按 index 合并，
-          // 否则客户端拿到的是被截断的 JSON（无法解析）。
-          for (const tc of d['tool_calls']) {
-            if (tc === null || typeof tc !== 'object') continue
-            const t = tc as Record<string, unknown>
-            const idx = typeof t['index'] === 'number' ? t['index'] : toolCalls.length
-            const slot = (toolCalls[idx] ??= { index: idx, id: '', type: 'function', function: { name: '', arguments: '' } })
-            const fn = slot['function'] as Record<string, unknown>
-            if (typeof t['id'] === 'string' && t['id'] !== '') slot['id'] = t['id']
-            const tf = t['function']
-            if (tf !== null && typeof tf === 'object') {
-              const f = tf as Record<string, unknown>
-              if (typeof f['name'] === 'string' && f['name'] !== '') fn['name'] = f['name']
-              if (typeof f['arguments'] === 'string') fn['arguments'] = String(fn['arguments'] ?? '') + f['arguments']
-            }
-          }
+    for (let position = 0; position < choices.length; position += 1) {
+      const rawChoice = choices[position]
+      if (rawChoice === null || typeof rawChoice !== 'object') continue
+      const choice = rawChoice as Record<string, unknown>
+      const rawIndex = choice['index']
+      const index = typeof rawIndex === 'number' && Number.isSafeInteger(rawIndex) && rawIndex >= 0
+        ? rawIndex
+        : position
+      let state = states.get(index)
+      if (state === undefined) {
+        state = newAggregatedChoice(index)
+        states.set(index, state)
+      }
+
+      // delta 是流式增量；message 是非流式帧混入时的完整载荷；
+      // 个别上游还会把 message 嵌在 delta 下，三者都按同一规则聚合。
+      const delta = choice['delta']
+      if (delta !== null && typeof delta === 'object' && !Array.isArray(delta)) {
+        const deltaRecord = delta as Record<string, unknown>
+        mergeAggregatedPayload(state, deltaRecord)
+        const nestedMessage = deltaRecord['message']
+        if (nestedMessage !== null && typeof nestedMessage === 'object' && !Array.isArray(nestedMessage)) {
+          mergeAggregatedPayload(state, nestedMessage as Record<string, unknown>)
         }
       }
-      const fr = ch['finish_reason']
-      if (typeof fr === 'string' && fr !== '') choice.finish_reason = fr
+      const message = choice['message']
+      if (message !== null && typeof message === 'object' && !Array.isArray(message)) {
+        mergeAggregatedPayload(state, message as Record<string, unknown>)
+      }
+      // annotations 有时挂在 choice 本身而不是 delta/message 上。
+      collectAnnotations(state, choice['annotations'])
+
+      const finishReason = choice['finish_reason']
+      if (typeof finishReason === 'string' && finishReason !== '') {
+        state.finishReason = finishReason
+      }
     }
   }
 
-  choice.message.content = content
-  if (reasoning !== '') choice.message.reasoning_content = reasoning
-  if (toolCalls.length > 0) choice.message.tool_calls = toolCalls
-  // ⚠️ 流里没给 finish_reason 时**不能编造** —— 但也不能留 null 让客户端困惑。
-  // 有 tool_calls 说明是工具调用，否则按正常结束。
-  if (choice.finish_reason === null) {
-    choice.finish_reason = toolCalls.length > 0 ? 'tool_calls' : 'stop'
-  }
+  // 空流/只有 usage 帧时仍给一个 index 0 的空 choice，finish_reason 保持 null。
+  if (states.size === 0) states.set(0, newAggregatedChoice(0))
+
+  result.choices = [...states.values()]
+    .sort((a, b) => a.index - b.index)
+    .map((state) => {
+      const message: AggregatedCompletion['choices'][number]['message'] = {
+        role: 'assistant',
+        content: state.content,
+      }
+      if (state.reasoning !== '') message.reasoning_content = state.reasoning
+      if (state.refusal !== '') message.refusal = state.refusal
+      if (state.annotations.length > 0) message.annotations = state.annotations
+      if (state.toolCalls.size > 0) {
+        // Map 按 index 排序后天然紧凑，不会留下稀疏数组的 null 洞；
+        // 每项仍保留自己的 index 字段供客户端对应。
+        message.tool_calls = [...state.toolCalls.entries()]
+          .sort(([a], [b]) => a - b)
+          .map(([, call]) => call)
+      }
+      return { index: state.index, message, finish_reason: state.finishReason }
+    })
+
   if (result.id === '') result.id = `chatcmpl-${Math.random().toString(36).slice(2, 15)}`
   return result
 }
@@ -962,7 +1114,7 @@ export function findUpstreamError(raw: string): string | undefined {
  *    用户至少看到模型在推理，不该报「空响应」。
  */
 export function isContentless(choice: {
-  message?: { content?: unknown; reasoning_content?: unknown; tool_calls?: unknown }
+  message?: { content?: unknown; reasoning_content?: unknown; refusal?: unknown; tool_calls?: unknown }
 } | undefined): boolean {
   if (choice === undefined) return true
   const message = choice.message
@@ -971,6 +1123,8 @@ export function isContentless(choice: {
   if (content !== '') return false
   const reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : ''
   if (reasoning !== '') return false
+  const refusal = typeof message.refusal === 'string' ? message.refusal : ''
+  if (refusal !== '') return false
   const toolCalls = message.tool_calls
   if (Array.isArray(toolCalls) && toolCalls.length > 0) return false
   return true

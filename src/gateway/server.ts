@@ -27,7 +27,7 @@
 import { resolveMaxRequestBytes, resolveUpstream, type Env } from '../env.js'
 import { classify, decideError, readTextCapped, redactErrorText, type ErrorDecision, type ErrorKind } from '../upstream/client.js'
 import { deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
-import { prepareChatBody, requestHasImage, sanitizeChatBody } from './payload.js'
+import { normalizeChatBody, prepareChatBody, requestHasImage, sanitizeChatBody } from './payload.js'
 import { SseParser, aggregateSse, findUpstreamError, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, heartbeatFrame, mayBeErrorFrame, mayHaveUsage, parseSseText, sseHeaders } from './stream.js'
 import { jsonError, parseRetryAfterMs, readJsonCapped } from './http.js'
 import {
@@ -380,27 +380,39 @@ interface Candidate {
  * 但真正的 CPU 杀手是**每帧**的净化（见 `stream.ts`），不是这个
  * 每请求只跑一次的函数。
  */
-async function deriveSessionKey(rawBody: unknown): Promise<string> {
+export async function deriveSessionKey(rawBody: unknown, tenantId = 'master'): Promise<string> {
   if (rawBody === null || typeof rawBody !== 'object') return ''
   const body = rawBody as Record<string, unknown>
 
   // ① `user` 字段（最可靠，规范里就是干这个的）
   const user = body.user
   if (typeof user === 'string' && user.trim() !== '') {
-    return `u:${(await sha256Hex(user.trim())).slice(0, 32)}`
+    // PR5：粘性键必须绑租户（子密钥 id / 主密钥），否则不同子密钥用同一个
+    // `user` 值会互相碰撞、共用同一账号绑定（跨租户串话与惊群）。
+    return `u:${(await sha256Hex(`${tenantId}\u0000user\u0000${user.trim()}`)).slice(0, 32)}`
   }
 
   // ② 部分客户端显式带的会话 id（snake_case 与 camelCase 都认）
   for (const key of ['conversation_id', 'conversationId']) {
     const v = body[key]
     if (typeof v === 'string' && v.trim() !== '') {
-      return `c:${(await sha256Hex(v.trim())).slice(0, 32)}`
+      return `c:${(await sha256Hex(`${tenantId}\u0000conversation\u0000${v.trim()}`)).slice(0, 32)}`
     }
   }
 
   // ⚠️ **没有显式会话标识 ⇒ 不做粘性**。
   // 绝不回落到「内容指纹」—— 那会把独立请求误判成同一会话（见上方说明）。
   return ''
+}
+
+/**
+ * 会话粘性键的 provider 维度（PR5）。
+ *
+ * 同一会话在不同供应商上绑定的账号互不相关；不分维度时后一家 bindSession
+ * 会覆盖前一家的绑定，回到前一家又粘到不存在/不相关的 uid 上。
+ */
+export function sessionKeyForProvider(sessionKey: string, providerId: string): string {
+  return sessionKey === '' ? '' : `${sessionKey}|p:${providerId}`
 }
 
 /** SHA-256 → 小写 hex（WebCrypto）。 */
@@ -645,6 +657,22 @@ export async function handleChatCompletions(
   }
 
   /*
+   * 🔴 **统一参数归一化**（PR5）：所有路径（buddy / provider / 聚合）在派发前
+   * 共用同一套语义归一化 —— max_completion_tokens、tool_choice 形态、
+   * developer 角色、工具配对、include_usage。此前只有 Buddy 走 prepareChatBody，
+   * provider 路径直展开原始 body，同一请求换一家行为就变、usage 还会缺失少记配额。
+   * 不支持且改变语义的参数在这里明确 400（不占配额、不打上游、不罚账号）。
+   */
+  let normalizedBody: Record<string, unknown>
+  try {
+    normalizedBody = normalizeChatBody(rawBodyRecord)
+  } catch (error) {
+    return {
+      response: jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error'),
+    }
+  }
+
+  /*
    * 🔴 **配额原子预留**（PR3）：请求体已完整解析、模型白名单已权威校验，
    * 这时才能按真实 body 估算 token 并占额。判定与占用在 DO 内同段完成，
    * 并发请求打不穿 maxRequests/maxTokens；失败/取消路径 releaseQuota，
@@ -652,7 +680,7 @@ export async function handleChatCompletions(
    * Responses/Messages 经本函数复用，同一上下文只预留一次。
    */
   if (subkey !== undefined) {
-    const reserved = await reserveQuota(env, subkey, parsedModel, estimateRequestTokens(rawBody))
+    const reserved = await reserveQuota(env, subkey, parsedModel, estimateRequestTokens(normalizedBody))
     if (!reserved.ok) {
       return { response: jsonError(reserved.status, reserved.message, 'rate_limit_exceeded') }
     }
@@ -660,7 +688,7 @@ export async function handleChatCompletions(
 
   // 会话粘性 key（空串 = 无法判定会话，此时不做粘性）。
   // ⚠️ 在这里算一次、两条路径共用 —— 不各算一份（会分叉）。
-  const sessionKey = await deriveSessionKey(rawBody)
+  const sessionKey = await deriveSessionKey(normalizedBody, subkey?.record.id ?? 'master')
 
   // ⚠️ 上面已校验过：`model` 必为非空字符串，这里不再做判空兜底。
   // 若这里再写 `?? ''`，就等于把校验悄悄绕开，回到缺陷形态。
@@ -705,8 +733,8 @@ export async function handleChatCompletions(
       // 本分支在它**之前**执行（必须早于 `splitModelName`），
       // 引用未初始化的 `const` 会抛 TDZ 错误。判据与外层**逐字一致**：
       // OpenAI 规范里 `stream` 缺省是 `false`（非流式）。
-      wantsStream: (rawBody as Record<string, unknown>).stream === true,
-      rawBody, request, env, realm, ctx, sessionKey, subkey,
+      wantsStream: normalizedBody.stream === true,
+      rawBody: normalizedBody, request, env, realm, ctx, sessionKey, subkey,
     })
     // 聚合全部候选失败：退 token 预留（请求数保留，与旧口径一致）
     if (aggregateResult.response.status >= 400 && subkey !== undefined) releaseQuota(env, subkey, ctx)
@@ -738,7 +766,7 @@ export async function handleChatCompletions(
    *
    * 故判据是**严格等 true**：只有显式 `stream: true` 才走流式。
    */
-  const wantsStream = (rawBody as Record<string, unknown>).stream === true
+  const wantsStream = normalizedBody.stream === true
 
   // ⚠️ **用户关闭的供应商必须拒绝路由**（关闭 = 彻底关掉，不只是从目录里消失）。
   //
@@ -795,7 +823,7 @@ export async function handleChatCompletions(
   //
   // ⇒ 判据改为「buddy / workbuddy 两个变体」，与默认供应商彻底解耦。
   if (providerId !== 'buddy' && providerId !== 'workbuddy') {
-    const providerResult = await handleProviderChat({ providerId, model, wantsStream, rawBody, request, env, realm, ctx, tried: [], sessionKey, subkey })
+    const providerResult = await handleProviderChat({ providerId, model, wantsStream, rawBody: normalizedBody, request, env, realm, ctx, tried: [], sessionKey, subkey })
     if (providerResult.response.status >= 400 && subkey !== undefined) releaseQuota(env, subkey, ctx)
     return providerResult
   }
@@ -812,10 +840,7 @@ export async function handleChatCompletions(
   // 冷却而选不到号，对外表现为「没有可用账号」，与真实原因毫无关系。
   //
   // 故这是「一个前缀写错 → 整个模型被拉黑 6 小时」的放大器，必须在这里切断。
-  const upstreamBody =
-    model !== rawModel && rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
-      : rawBody
+  const upstreamBody = model !== rawModel ? { ...normalizedBody, model } : normalizedBody
 
   let prepared: string
   try {
@@ -829,6 +854,18 @@ export async function handleChatCompletions(
 
   const bases = resolveUpstream(env)
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+  // PR5：粘性键加 provider 维度 + 在途租约（同会话并发只有持有者用粘性，
+  // 其余摊开选号，避免全压同一账号把先前的流踢掉）。
+  const scopedSessionKey = sessionKeyForProvider(sessionKey, providerId)
+  const sessionLeaseOwner = scopedSessionKey === '' ? undefined : crypto.randomUUID()
+  const stickyOwned = scopedSessionKey === '' || sessionLeaseOwner === undefined
+    ? false
+    : await pool.acquireSessionLease(scopedSessionKey, sessionLeaseOwner, Date.now()).catch(() => false)
+  const releaseStickyLease = async (): Promise<void> => {
+    if (scopedSessionKey !== '' && sessionLeaseOwner !== undefined) {
+      await pool.releaseSessionLease(scopedSessionKey, sessionLeaseOwner).catch(() => {})
+    }
+  }
 
   // ⚠️ `tried` 必须**跨重试保留**，否则会在两个账号之间无限来回
   // （Go 侧 account-pool.ts:905-914 记录过这个缺陷）。
@@ -857,7 +894,7 @@ export async function handleChatCompletions(
     // 拿它们的凭据去打 WorkBuddy 端点必然 401（看起来像「凭据坏了」）。
     // 会话粘性：只首轮用（换号后还粘回去会死循环）
     const buddyPreferred =
-      tried.length === 0 && sessionKey !== '' ? await pool.getSession(sessionKey, now) : ''
+      tried.length === 0 && stickyOwned ? await pool.getSession(scopedSessionKey, now) : ''
     // ⚠️ 这一段是 **WorkBuddy 专用**路径（见上面「非 WorkBuddy 走独立接口」
     // 那个分支），故这里的供应商恒为 `buddy`，不能写 `DEFAULT_PROVIDER` ——
     // 否则默认值一换成 Trae，这里就会去挑 **Trae 账号**然后用 WorkBuddy 的
@@ -867,6 +904,7 @@ export async function handleChatCompletions(
       buddyPreferred === undefined ? '' : buddyPreferred,
     )
     if (candidate === undefined) {
+      await releaseStickyLease()
       // 没有可用账号了：若之前有过失败，报最后一次的真实原因（更有信息量）
       if (lastError !== undefined) {
         return {
@@ -938,6 +976,7 @@ export async function handleChatCompletions(
          * ⚠️ 症状：用户点一次「停止」，后台却继续按候选数量打 N 个上游请求；
          * 池子里还会逐个 `applyFailure`，把健康账号一个个弄成冷却。
          */
+        await releaseStickyLease()
         return {
           response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request'),
         }
@@ -1046,14 +1085,20 @@ export async function handleChatCompletions(
       response: await streamResponse(upstream.body, {
         ...makeStreamHooks({
           pool, ctx, env, subkey, uid: candidate.uid, modelLabel: model,
-          sessionKey, startedAt: startedAt, tried,
+          sessionKey: scopedSessionKey, startedAt: startedAt, tried,
+          ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+          stickyOwned,
         }),
         clientGone: () => request.signal.aborted,
       }, wantsStream ? undefined : { model }),
     }
   }
 
-  // 所有轮转都失败：退 token 预留（请求数保留，与旧口径一致）
+  // 所有轮转都失败：解绑粘性（绑定的号已证明不可用）+ 释放租约 + 退 token 预留
+  if (stickyOwned && scopedSessionKey !== '') {
+    for (const uid of tried) await pool.unbindSessionIf(scopedSessionKey, uid).catch(() => {})
+  }
+  await releaseStickyLease()
   if (subkey !== undefined) releaseQuota(env, subkey, ctx)
   //
   // ⚠️ **失败也要记用量**（见 `recordFailedRequest` 的说明）：
@@ -1134,6 +1179,10 @@ function makeStreamHooks(input: {
   sessionKey: string
   startedAt: number
   tried: readonly string[]
+  /** 会话在途租约 owner（PR5）；终态时释放。 */
+  sessionLeaseOwner?: string
+  /** 是否持有粘性租约：没拿到时不 bind/unbind，避免覆盖并发持有者的绑定。 */
+  stickyOwned?: boolean
 }): StreamHooks {
   const { pool, ctx, env, subkey, uid, modelLabel, sessionKey, startedAt, tried } = input
   let terminalDone = false
@@ -1144,7 +1193,7 @@ function makeStreamHooks(input: {
   return {
     onFirstContent: () => {
       track(pool.noteSuccess(uid, Date.now()).catch(() => {}))
-      if (sessionKey !== '') {
+      if (sessionKey !== '' && input.stickyOwned !== false) {
         track(pool.bindSession(sessionKey, uid, Date.now()).catch(() => {}))
       }
     },
@@ -1161,6 +1210,11 @@ function makeStreamHooks(input: {
           console.error('[usage] 记录用量失败：', error instanceof Error ? error.message : String(error))
         }))
       } else {
+        // PR5：绑定的账号失败就解绑（条件解绑，不误删并发新绑定），
+        // 否则下一轮还粘回死账号。取消不解绑（账号本身没问题）。
+        if (terminal.status === 'error' && sessionKey !== '' && input.stickyOwned !== false) {
+          track(pool.unbindSessionIf(sessionKey, uid).catch(() => {}))
+        }
         if (terminal.status === 'error' && terminal.decision?.punish === true) {
           track(pool.applyFailure({
             uid,
@@ -1182,6 +1236,9 @@ function makeStreamHooks(input: {
         } else {
           releaseQuota(env, subkey, ctx)
         }
+      }
+      if (sessionKey !== '' && input.sessionLeaseOwner !== undefined) {
+        track(pool.releaseSessionLease(sessionKey, input.sessionLeaseOwner).catch(() => {}))
       }
     },
   }
@@ -1477,6 +1534,8 @@ async function handleProviderChat(input: {
   sessionKey: string
   /** 子密钥上下文（透传下来记账用；主密钥时为 `undefined`）。 */
   subkey?: SubkeyContext
+  /** 聚合探测选定的账号（PR5：探测与实际选号一致，首轮优先用它）。 */
+  preferredUid?: string
 }): Promise<GatewayResult> {
   const { providerId, model, wantsStream, rawBody, request, env, realm, ctx, sessionKey, subkey } = input
 
@@ -1531,6 +1590,17 @@ async function handleProviderChat(input: {
       : (rawBody as Record<string, unknown>)
   const tried = input.tried
   let lastError: { status: number; message: string; kind?: string; decision?: ErrorDecision } | undefined
+  // PR5：provider 维度粘性键 + 在途租约（同 buddy 路径口径）
+  const scopedSessionKey = sessionKeyForProvider(sessionKey, providerId)
+  const sessionLeaseOwner = scopedSessionKey === '' ? undefined : crypto.randomUUID()
+  const stickyOwned = scopedSessionKey === '' || sessionLeaseOwner === undefined
+    ? false
+    : await pool.acquireSessionLease(scopedSessionKey, sessionLeaseOwner, Date.now()).catch(() => false)
+  const releaseStickyLease = async (): Promise<void> => {
+    if (scopedSessionKey !== '' && sessionLeaseOwner !== undefined) {
+      await pool.releaseSessionLease(scopedSessionKey, sessionLeaseOwner).catch(() => {})
+    }
+  }
 
   for (let attempt = 0; attempt <= MAX_ROTATE; attempt += 1) {
     const now = Date.now()
@@ -1540,7 +1610,11 @@ async function handleProviderChat(input: {
     // ⚠️ **会话粘性**：优先用该会话已绑定的账号（命中上游 prompt cache）。
     // `preferred` 只是「排到最前」，不可用时自然回落 —— 不会因为它挂了就报「无可用账号」。
     // ⚠️ 只在**首轮**（`tried` 为空）用粘性：已经在换号了还粘回去会死循环。
-    const preferred = tried.length === 0 ? (sessionKey === '' ? '' : await pool.getSession(sessionKey, now)) : ''
+    const preferred = tried.length === 0
+      ? (input.preferredUid !== undefined && input.preferredUid !== ''
+          ? input.preferredUid
+          : stickyOwned ? await pool.getSession(scopedSessionKey, now) : '')
+      : ''
     const picked = await pool.pick({ realm: activeRealm, provider: providerId, model, exclude: tried, now, ...(preferred !== undefined && preferred !== '' ? { preferred } : {}) })
     if (picked === undefined) break
     tried.push(picked.uid)
@@ -1607,7 +1681,9 @@ async function handleProviderChat(input: {
               response: await streamResponse(retry.body, {
                 ...makeStreamHooks({
                   pool, ctx, env, subkey, uid: picked.uid, modelLabel: `${providerId}/${model}`,
-                  sessionKey, startedAt: startedAt2, tried,
+                  sessionKey: scopedSessionKey, startedAt: startedAt2, tried,
+                  ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+                  stickyOwned,
                 }),
                 clientGone: () => request.signal.aborted,
               }, wantsStream ? undefined : { model }),
@@ -1657,6 +1733,7 @@ async function handleProviderChat(input: {
       const clientGone = request.signal.aborted
       if (clientGone) {
         // 🔴 同上：取消 = 整轮结束，不再试任何候选（见 buddy 路径的详细说明）。
+        await releaseStickyLease()
         return {
           response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request'),
         }
@@ -1758,7 +1835,9 @@ async function handleProviderChat(input: {
               response: await streamResponse(retry.body, {
                 ...makeStreamHooks({
                   pool, ctx, env, subkey, uid: picked.uid, modelLabel: `${providerId}/${model}`,
-                  sessionKey, startedAt: startedAt2, tried,
+                  sessionKey: scopedSessionKey, startedAt: startedAt2, tried,
+                  ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+                  stickyOwned,
                 }),
                 clientGone: () => request.signal.aborted,
               }, wantsStream ? undefined : { model }),
@@ -1884,13 +1963,19 @@ async function handleProviderChat(input: {
       response: await streamResponse(upstream.body, {
         ...makeStreamHooks({
           pool, ctx, env, subkey, uid: picked.uid, modelLabel: `${providerId}/${model}`,
-          sessionKey, startedAt: startedAt, tried,
+          sessionKey: scopedSessionKey, startedAt: startedAt, tried,
+          ...(sessionLeaseOwner === undefined ? {} : { sessionLeaseOwner }),
+          stickyOwned,
         }),
         clientGone: () => request.signal.aborted,
       }, wantsStream ? undefined : { model }),
     }
   }
 
+  if (stickyOwned && scopedSessionKey !== '') {
+    for (const uid of tried) await pool.unbindSessionIf(scopedSessionKey, uid).catch(() => {})
+  }
+  await releaseStickyLease()
   // ⚠️ 同上：失败也要记用量（模型名带供应商前缀，与成功记录的口径一致）。
   recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), lastError?.kind)
   return {
@@ -2147,6 +2232,55 @@ async function nonStreamingResponse(
 // ─────────────────────── 聚合 provider（跨渠道临期优先） ───────────────────────
 
 /**
+ * 聚合总时限（PR5）：目录 + 余额探测 + 候选派发尝试的总预算。
+ *
+ * ⚠️ 它约束的是「开始生成之前」的全部等待与切换，不掐已开始的流：
+ * 流式响应一旦返回就不再受它管（长生成由流空闲/总时长上限管）；
+ * 非流式若已完整生成成功，即使超过总时限也直接返回、不重跑。
+ */
+export const AGGREGATE_TOTAL_DEADLINE_MS = 120_000
+/** 目录阶段预算（并行限并发后 15s 足够；单家上限 8s）。 */
+export const AGGREGATE_CATALOG_BUDGET_MS = 15_000
+/** 余额探测阶段预算（单家上限 5s）。 */
+export const AGGREGATE_BALANCE_BUDGET_MS = 10_000
+/** 聚合探测并发上限（Workers 出站连接与上游风控的平衡）。 */
+export const AGGREGATE_PROBE_CONCURRENCY = 3
+/** 目录短 TTL 缓存（按 realm+provider+uid，不串账号）。 */
+export const AGGREGATE_CATALOG_TTL_MS = 60_000
+/** 余额短 TTL 缓存（临期排序不需要秒级新鲜，30s 内复用）。 */
+export const AGGREGATE_BALANCE_TTL_MS = 30_000
+
+interface AggregateCacheEntry<T> { expiresAt: number; value: T }
+const aggregateCatalogCache = new Map<string, AggregateCacheEntry<import('../providers/types.js').ProviderModel[]>>()
+const aggregateBalanceCache = new Map<string, AggregateCacheEntry<number>>()
+
+/** 测试用：清聚合缓存（避免跨用例串扰）。 */
+export function clearAggregateCachesForTest(): void {
+  aggregateCatalogCache.clear()
+  aggregateBalanceCache.clear()
+}
+
+/** 限并发 map（保持输入顺序输出）。 */
+export async function runWithConcurrencyLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    for (;;) {
+      const i = next
+      next += 1
+      if (i >= items.length) return
+      out[i] = await fn(items[i] as T, i)
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
+/**
  * 聚合请求的派发。
  *
  * ## 它做什么
@@ -2163,13 +2297,11 @@ async function nonStreamingResponse(
  * 只有**还没开始输出内容就失败**（HTTP ≥ 400）时才换下一个候选。
  * 一旦开始流式输出就不再切换 —— 那会把半截回答换成另一个模型的回答。
  *
- * ## 为什么不缓存目录/到期时刻
+ * ## 缓存（PR5）
  *
- * 参考实现缓存 60 秒。我们**先不缓存**，理由：Workers 的 isolate 随时被回收，
- * 模块级缓存在多 isolate 下命中率低、且会引入「缓存新旧不一致」这类难查问题；
- * 而「临期优先」的正确性恰恰依赖到期时刻够新。代价是每次聚合请求多几次
- * 上游调用 —— 对**本人自用**的规模可接受，且刻意优先正确性。
- * 若将来发现开销明显，再加缓存（届时必须带 TTL 与 `force` 旁路）。
+ * 目录 60s / 余额 30s 短 TTL、按 realm+provider+uid 分键：同 isolate 内
+ * 连续聚合请求不再串行重拉全部渠道；换账号/换 realm 不串缓存。
+ * isolate 被回收只是缓存冷启动，不影响正确性。
  */
 async function handleAggregateChat(input: {
   model: string
@@ -2184,8 +2316,32 @@ async function handleAggregateChat(input: {
   subkey?: SubkeyContext
 }): Promise<GatewayResult> {
   const { model, rawBody, request, env, realm, ctx, sessionKey, subkey } = input
+  const aggregateStartedAt = Date.now()
+  const aggregateDeadlineAt = aggregateStartedAt + AGGREGATE_TOTAL_DEADLINE_MS
+  const deadlineExceeded = (): boolean => Date.now() > aggregateDeadlineAt
+  const deadlineResponse = (): GatewayResult => ({
+    response: jsonError(
+      504,
+      `聚合路由超过总时限（${Math.round(AGGREGATE_TOTAL_DEADLINE_MS / 1000)} 秒），已停止切换渠道。请稍后重试。`,
+      'aggregate_deadline_exceeded',
+      { retryAfterMs: 5_000 },
+    ),
+    decision: { rotate: false, punish: false, dimension: 'soft', clientStatus: 504, acceptedUnknown: true },
+    errorKind: 'aggregate_deadline_exceeded',
+  })
 
-  const virtuals = await loadAggregateCatalog(env, realm)
+  let virtuals: ReturnType<typeof buildVirtualModels>
+  try {
+    virtuals = await loadAggregateCatalog(
+      env, realm, request.signal,
+      Math.min(aggregateStartedAt + AGGREGATE_CATALOG_BUDGET_MS, aggregateDeadlineAt),
+    )
+  } catch (error) {
+    if (request.signal.aborted) {
+      return { response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request') }
+    }
+    throw error
+  }
   if (virtuals.length === 0) {
     return {
       response: jsonError(
@@ -2286,9 +2442,24 @@ async function handleAggregateChat(input: {
     }
   }
 
-  // 探测到期时刻并做临期优先排序。
-  const expiry = await probeExpiries(env, realm, routed, request.signal)
-  const ranked = rankCandidates(routed, (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+  // 探测到期时刻并做临期优先排序（带余额阶段预算与客户端取消）。
+  let probes: Map<string, AggregateProbe>
+  try {
+    probes = await probeExpiries(
+      env, realm, routed, request.signal,
+      Math.min(Date.now() + AGGREGATE_BALANCE_BUDGET_MS, aggregateDeadlineAt),
+      sessionKey,
+    )
+  } catch (error) {
+    if (request.signal.aborted) {
+      return { response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request') }
+    }
+    throw error
+  }
+  const ranked = rankCandidates(
+    routed,
+    (c) => probes.get(`${c.provider}\u0000${c.realId}`)?.expiry ?? EXPIRY_UNUSABLE,
+  )
 
   if (ranked.length === 0) {
     // ⚠️ 如实区分「查不到额度」与「没有候选」—— 用户的下一步动作不同。
@@ -2306,6 +2477,10 @@ async function handleAggregateChat(input: {
   let lastError: { status: number; message: string; decision?: ErrorDecision } | undefined
   const tried: string[] = []
   for (const c of ranked) {
+    if (request.signal.aborted) {
+      return { response: jsonError(499, '请求已被客户端取消（连接已断开）', 'client_closed_request') }
+    }
+    if (deadlineExceeded()) return deadlineResponse()
     // ⚠️ 把请求体里的 `model` 换成**该渠道的真实 id**再派发。
     // 不换会让上游收到规范键（它不认识）⇒ 404 / 落到默认模型。
     const body = rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
@@ -2326,6 +2501,10 @@ async function handleAggregateChat(input: {
         ...(subkey !== undefined ? { subkey } : {}),
         tried: [],
         sessionKey,
+        // PR5：探测时选定的账号就是实际首选账号（探测/选号一致）
+        ...((probes.get(`${c.provider}\u0000${c.realId}`)?.uid ?? '') === ''
+          ? {}
+          : { preferredUid: probes.get(`${c.provider}\u0000${c.realId}`)?.uid }),
       })
     } catch (error) {
       lastError = {
@@ -2357,10 +2536,13 @@ async function handleAggregateChat(input: {
       ...(result.decision === undefined ? {} : { decision: result.decision }),
     }
     tried.push(c.provider)
-    // 确定性错误（参数/上下文/审查/可能已受理超时）不换渠道，直接返回原响应
-    const rotate = result.decision?.rotate
-      ?? (result.response.status !== 499 && result.response.status !== 400)
+    // 确定性错误（参数/上下文/审查/可能已受理超时）不换渠道，直接返回原响应。
+    // acceptedUnknown=true 表示上游可能已受理并生成，换渠道重跑会重复计费。
+    const rotate = result.decision === undefined
+      ? (result.response.status !== 499 && result.response.status !== 400)
+      : result.decision.rotate && !result.decision.acceptedUnknown
     if (!rotate) return result
+    if (deadlineExceeded()) return deadlineResponse()
   }
 
   const detail = lastError === undefined ? '没有候选' : lastError.message
@@ -2380,44 +2562,55 @@ async function handleAggregateChat(input: {
 }
 
 /**
- * 拉一份跨渠道目录并归成虚拟模型。
+ * 拉一份跨渠道目录并归成虚拟模型（PR5：限并发并行 + 阶段预算 + 短 TTL 缓存）。
  *
- * ⚠️ 逐家**串行**：Workers 同时出站连接上限 6，且并行打上游更容易触发风控
- * （与 `/v1/models` 同一条纪律）。
- *
- * ⚠️ 单家失败**只跳过它**（记日志），不让整个聚合不可用 ——
- * 一家凭据过期不该让「用哪家更划算」这件事整个失效。
+ * ⚠️ 单家失败**只跳过它**（记日志），不让整个聚合不可用；
+ * 客户端取消则原样抛出（不吞成「目录为空」）。
  */
-async function loadAggregateCatalog(env: Env, realm: string): Promise<ReturnType<typeof buildVirtualModels>> {
-  const catalogs: ProviderCatalog[] = []
-  for (const providerId of providerIds()) {
-    if (providerId === AGGREGATE_PROVIDER_ID) continue
+async function loadAggregateCatalog(
+  env: Env,
+  realm: string,
+  signal: AbortSignal,
+  deadlineAt: number,
+): Promise<ReturnType<typeof buildVirtualModels>> {
+  const providerList = providerIds().filter((providerId) => {
+    if (providerId === AGGREGATE_PROVIDER_ID) return false
     const provider = findProvider(providerId)
-    if (provider === undefined || !provider.capabilities.listModels) continue
-    try {
-      const models = await listModelsForProvider(env, realm, providerId)
-      if (models.length > 0) catalogs.push({ provider: providerId, models })
-    } catch (error) {
-      console.warn(
-        `[aggregate] 跳过 ${providerId} 的目录：`,
-        error instanceof Error ? error.message : String(error),
-      )
-    }
-  }
-  return buildVirtualModels(catalogs)
+    return provider !== undefined && provider.capabilities.listModels
+  })
+  const catalogs = await runWithConcurrencyLimit(
+    providerList,
+    AGGREGATE_PROBE_CONCURRENCY,
+    async (providerId): Promise<ProviderCatalog | undefined> => {
+      if (signal.aborted) throw new Error('请求已被客户端取消')
+      if (Date.now() > deadlineAt) return undefined
+      try {
+        const models = await listModelsForProvider(env, realm, providerId, signal, deadlineAt)
+        return models.length > 0 ? { provider: providerId, models } : undefined
+      } catch (error) {
+        if (signal.aborted) throw error
+        console.warn(
+          `[aggregate] 跳过 ${providerId} 的目录：`,
+          error instanceof Error ? error.message : String(error),
+        )
+        return undefined
+      }
+    },
+  )
+  return buildVirtualModels(catalogs.filter((c): c is ProviderCatalog => c !== undefined))
 }
 
 /**
- * 取某家在**某 realm** 下一个可用账号的模型目录。
+ * 取某家在**某 realm** 下一个可用账号的模型目录（带短 TTL 缓存）。
  *
- * ⚠️ 走**续期重试**（与 `/v1/models` 同一条路径）：过期令牌不该让整家
- * 从聚合目录里消失。也**同样跳过用户已关闭的供应商** ——
- * 否则「我关了它」在聚合路径上失效。
+ * 缓存键含 uid：换账号不串目录。用户关闭的家不读缓存、直接跳过。
  */
 async function listModelsForProvider(
   env: Env,
   realm: string,
   providerId: string,
+  signal: AbortSignal,
+  deadlineAt: number,
 ): Promise<import('../providers/types.js').ProviderModel[]> {
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
   const accounts = await pool.listAccounts(realm, Date.now())
@@ -2426,25 +2619,28 @@ async function listModelsForProvider(
 
   const provider = findProvider(providerId)
   if (provider === undefined) return []
-
-  // ⚠️ 用户关闭的家在聚合路径上也要跳过（关闭 = 彻底关掉）
   if (await isProviderClosedByUser(env, providerId)) return []
 
   const account = usable[0] as (typeof usable)[number]
+  const cacheKey = `${realm}\u0000${providerId}\u0000${account.uid}`
+  const cached = aggregateCatalogCache.get(cacheKey)
+  if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value
+
   const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
   if (credential === undefined) return []
 
+  const remaining = deadlineAt - Date.now()
+  if (remaining <= 0) return []
   const bound = providerForCall(providerId, provider, () => bindBuddy(env))
-  try {
-    return await bound.listModels(credential, AbortSignal.timeout(20_000))
-  } catch (error) {
-    // ⚠️ 目录拉取失败时**不在这里续期**：续期需要 `putCredential` 回写，
-    // 而那套逻辑在 `index.ts` 的 `withRefreshRetry` 里（私有的）。
-    // 这里**如实抛出**，由 `loadAggregateCatalog` 逐家兜错跳过 ——
-    // 一个令牌过期的家不该让整个聚合目录消失，但也不该在这里假装成功。
-    //（正常路径上令牌由 cron 的主动续期与网关的 401 兜底维护，很少走到这里。）
-    throw error
-  }
+  const models = await bound.listModels(
+    credential,
+    AbortSignal.any([signal, AbortSignal.timeout(Math.min(8_000, remaining))]),
+  )
+  aggregateCatalogCache.set(cacheKey, {
+    expiresAt: Date.now() + AGGREGATE_CATALOG_TTL_MS,
+    value: models,
+  })
+  return models
 }
 
 /**
@@ -2483,84 +2679,112 @@ async function filterDisabledCandidates(
   return candidates.filter((c) => !(off.get(c.provider)?.has(c.realId) ?? false))
 }
 
+/** 聚合探测结果：到期时刻 + 探测时选定的账号（实际派发首选它）。 */
+export interface AggregateProbe {
+  expiry: number
+  uid: string
+}
+
 /**
- * 为每个候选探测「积分最早作废时刻」。
+ * 为每个候选探测「积分最早作废时刻」（PR5：限并发 + 阶段预算 + 短 TTL 缓存）。
  *
- * ⚠️ 用我们既有的 `ProviderBalance.earliestExpiry` —— 它本来就存在
- * （10/12 家已实现），故这里**不需要**参考实现那套 590 行的分渠道折算：
- * 各家的 `balance()` 已经把它算好了。这正是「复用既有能力」的好处。
- *
- * ⚠️ 探测失败 ⇒ `EXPIRY_UNUSABLE`（**不是**「长期」）——
- * 我们**不知道**那个渠道能不能用，不能把流量发过去。
- *
- * ⚠️ 每个供应商**只探一次**（同一家的多个模型共享一份余额）。
- * ⚠️ 逐家串行 + 超时：探测是**额外开销**，必须受限，不能让它拖垮请求。
+ * - 每家只探一次，限并发并行；探测账号用 pool.pick 选（带粘性优先），
+ *   实际派发把同一 uid 作为 preferredUid 传下去，探测/选号一致；
+ * - 余额缓存按 realm+provider+uid 分键 30s；
+ * - 探测失败/不支持查余额 ⇒ EXPIRY_UNUSABLE（保守剔除，口径不变）；
+ * - 客户端取消原样抛出。
  */
 async function probeExpiries(
   env: Env,
   realm: string,
   candidates: readonly AggregateCandidate[],
   signal: AbortSignal,
-): Promise<Map<string, number>> {
-  const out = new Map<string, number>()
-  const seenProviders = new Set<string>()
-
+  deadlineAt: number,
+  sessionKey: string,
+): Promise<Map<string, AggregateProbe>> {
+  const out = new Map<string, AggregateProbe>()
+  const byProvider = new Map<string, AggregateCandidate[]>()
   for (const c of candidates) {
-    const key = `${c.provider}\u0000${c.realId}`
-    if (seenProviders.has(c.provider)) {
-      // 同一家已探过：复用那家的结果（按 provider 记一份）
-      out.set(key, out.get(`${c.provider}\u0000*`) ?? EXPIRY_UNUSABLE)
-      continue
-    }
-    seenProviders.add(c.provider)
-
-    const provider = findProvider(c.provider)
-    if (provider === undefined || provider.balance === undefined) {
-      // 不支持查余额 ⇒ 查不到（不是「长期」）
-      out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-      out.set(key, EXPIRY_UNUSABLE)
-      continue
-    }
-
-    let expiry = EXPIRY_UNUSABLE
-    try {
-      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      const accounts = await pool.listAccounts(realm, Date.now())
-      const account = accounts.find((a) => (a.provider ?? LEGACY_PROVIDER) === c.provider && !a.disabled)
-      if (account === undefined) {
-        out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-        out.set(key, EXPIRY_UNUSABLE)
-        continue
-      }
-      const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
-      if (credential === undefined) {
-        out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-        out.set(key, EXPIRY_UNUSABLE)
-        continue
-      }
-      const bound = providerForCall(c.provider, provider, () => bindBuddy(env))
-      const balanceFn = bound.balance
-      if (balanceFn === undefined) {
-        out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-        out.set(key, EXPIRY_UNUSABLE)
-        continue
-      }
-      const balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
-      // ⚠️ `earliestExpiry` 是**绝对 epoch ms**；`0` = 未知（不是「已过期」）。
-      // 未知 ⇒ 用「长期」还是「查不到」？本项目取**查不到**（保守）：
-      // 我们没能确定它的临期情况，就不该假装它长期有效而去优先烧别家。
-      expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
-    } catch (error) {
-      // ⚠️ 客户端取消必须原样抛出（本项目既有纪律），不能吞成「查不到」
-      if (signal.aborted) throw error
-      expiry = EXPIRY_UNUSABLE
-      console.warn(
-        `[aggregate] 探测 ${c.provider} 的到期时刻失败：`,
-        error instanceof Error ? error.message : String(error),
-      )
-    }
-    out.set(`${c.provider}\u0000*`, expiry)
-    out.set(key, expiry)
+    const list = byProvider.get(c.provider) ?? []
+    list.push(c)
+    byProvider.set(c.provider, list)
   }
+
+  await runWithConcurrencyLimit(
+    [...byProvider.entries()],
+    AGGREGATE_PROBE_CONCURRENCY,
+    async ([providerId, group]): Promise<void> => {
+      const setAll = (probe: AggregateProbe): void => {
+        for (const c of group) out.set(`${c.provider}\u0000${c.realId}`, probe)
+      }
+      if (signal.aborted) throw new Error('请求已被客户端取消')
+      const provider = findProvider(providerId)
+      if (provider === undefined || provider.balance === undefined || Date.now() > deadlineAt) {
+        setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+        return
+      }
+      try {
+        const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+        const now = Date.now()
+        const scoped = sessionKeyForProvider(sessionKey, providerId)
+        const stickyUid = scoped === '' ? '' : (await pool.getSession(scoped, now)) ?? ''
+        const first = group[0] as AggregateCandidate
+        const picked = await pool.pick({
+          realm,
+          provider: providerId,
+          model: first.realId,
+          exclude: [],
+          now,
+          ...(stickyUid === '' ? {} : { preferred: stickyUid }),
+        })
+        if (picked === undefined) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const cacheKey = `${realm}\u0000${providerId}\u0000${picked.uid}`
+        const cached = aggregateBalanceCache.get(cacheKey)
+        if (cached !== undefined && cached.expiresAt > Date.now()) {
+          setAll({ expiry: cached.value, uid: picked.uid })
+          return
+        }
+        const credential = (await pool.getCredential(picked.uid)) as ProviderCredential | undefined
+        if (credential === undefined) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const remaining = deadlineAt - Date.now()
+        if (remaining <= 0) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const bound = providerForCall(providerId, provider, () => bindBuddy(env))
+        const balanceFn = bound.balance
+        if (balanceFn === undefined) {
+          setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+          return
+        }
+        const balance = await balanceFn.call(
+          bound,
+          credential,
+          AbortSignal.any([signal, AbortSignal.timeout(Math.min(5_000, remaining))]),
+        )
+        const expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
+        if (expiry !== EXPIRY_UNUSABLE) {
+          aggregateBalanceCache.set(cacheKey, {
+            expiresAt: Date.now() + AGGREGATE_BALANCE_TTL_MS,
+            value: expiry,
+          })
+        }
+        setAll({ expiry, uid: picked.uid })
+      } catch (error) {
+        if (signal.aborted) throw error
+        console.warn(
+          `[aggregate] 探测 ${providerId} 的到期时刻失败：`,
+          error instanceof Error ? error.message : String(error),
+        )
+        setAll({ expiry: EXPIRY_UNUSABLE, uid: '' })
+      }
+    },
+  )
   return out
 }
