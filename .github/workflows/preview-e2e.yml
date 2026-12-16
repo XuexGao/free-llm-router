@@ -1,16 +1,23 @@
 name: Preview E2E
 
+# PR8：不再用分支名拼 preview URL（fork 同名分支/slug 碰撞会测到别人的
+# preview 假绿）。改为查 GitHub Deployments API 中与本 commit SHA 匹配的
+# Preview 部署；查不到就明确 skip（job 绿但 summary 写明未测），绝不假绿。
+# 手动触发仍可传 URL，但会校验 /healthz 的 version 与所填 SHA 一致（若填）。
+
 on:
   pull_request:
     branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [automation/cloudflare-preview-e2e]
   workflow_dispatch:
     inputs:
       preview_url:
-        description: HTTPS workers.dev Preview URL (never production)
+        description: HTTPS preview URL (never production)
         required: true
+        type: string
+      expected_sha:
+        description: Expected BUILD_SHA in /healthz (optional)
+        required: false
         type: string
 
 permissions:
@@ -28,49 +35,82 @@ jobs:
     timeout-minutes: 12
     outputs:
       preview_url: ${{ steps.resolve.outputs.preview_url }}
+      found: ${{ steps.resolve.outputs.found }}
     steps:
-      - name: Validate branch Preview URL
+      - name: Resolve Preview deployment for this SHA
         id: resolve
         env:
+          GH_TOKEN: ${{ github.token }}
           MANUAL_PREVIEW_URL: ${{ inputs.preview_url || '' }}
-          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           node -e '
-            const manual = process.env.MANUAL_PREVIEW_URL.trim();
-            const branch = process.env.HEAD_BRANCH;
-            const slug = branch.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
-            const candidate = manual || ("https://" + slug + ".preview.xiegao.top");
-            const u = new URL(candidate);
-            if (u.protocol !== "https:" || !u.hostname.endsWith(".preview.xiegao.top") || u.hostname === "api.xiegao.top") {
-              throw new Error("Only HTTPS *.preview.xiegao.top Preview URLs are allowed");
-            }
-            require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "preview_url=" + u.origin + "\n");
+            const fs = require("node:fs");
+            const out = (k, v) => fs.appendFileSync(process.env.GITHUB_OUTPUT, k + "=" + v + "\n");
+            const check = (raw) => {
+              const u = new URL(raw);
+              if (u.protocol !== "https:" || !u.hostname.endsWith(".preview.xiegao.top") || u.hostname === "api.xiegao.top") {
+                throw new Error("Only HTTPS *.preview.xiegao.top Preview URLs are allowed");
+              }
+              return u.origin;
+            };
+            (async () => {
+              const manual = process.env.MANUAL_PREVIEW_URL.trim();
+              if (manual) { out("preview_url", check(manual)); out("found", "true"); return; }
+              const sha = process.env.HEAD_SHA;
+              const api = "https://api.github.com/repos/" + process.env.GITHUB_REPOSITORY + "/deployments?sha=" + sha + "&per_page=20";
+              const res = await fetch(api, { headers: { authorization: "Bearer " + process.env.GH_TOKEN, accept: "application/vnd.github+json" } });
+              if (!res.ok) throw new Error("Deployments API HTTP " + res.status);
+              const deployments = await res.json();
+              for (const d of deployments) {
+                if (d.sha !== sha) continue;
+                const sres = await fetch(d.statuses_url, { headers: { authorization: "Bearer " + process.env.GH_TOKEN, accept: "application/vnd.github+json" } });
+                if (!sres.ok) continue;
+                const statuses = await sres.json();
+                const ok = statuses.find((s) => s.state === "success" && s.environment_url);
+                if (ok) { out("preview_url", check(ok.environment_url)); out("found", "true"); return; }
+              }
+              console.log("::notice::No Preview deployment found for SHA " + sha + "; E2E skipped (not a pass).");
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "Preview E2E skipped: no deployment for " + sha + "\n");
+              out("preview_url", ""); out("found", "false");
+            })().catch((e) => { console.error(e); process.exit(1); });
           '
 
   browser-test:
     needs: resolve-preview
+    if: needs.resolve-preview.outputs.found == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: 22.19.0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
       - run: npm ci
-      - name: Install isolated Playwright runtime
+      # Playwright 锁定精确版本并生成 lockfile 后 ci 安装，传递依赖可复现（PR8）
+      - name: Install isolated Playwright runtime (locked)
         run: |
           mkdir -p "$RUNNER_TEMP/playwright"
-          npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-package-lock playwright@1.58.2
-          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
+          cd "$RUNNER_TEMP/playwright"
+          npm init -y >/dev/null
+          npm install --package-lock-only --ignore-scripts playwright@1.58.2
+          npm ci --ignore-scripts
+          ./node_modules/.bin/playwright install --with-deps chromium
       - name: Run Preview-only browser checks
         env:
           PREVIEW_URL: ${{ needs.resolve-preview.outputs.preview_url }}
+          EXPECTED_SHA: ${{ inputs.expected_sha || github.event.pull_request.head.sha || '' }}
+          # 可选：Preview 环境专用测试子密钥（repo secret PREVIEW_TEST_KEY）。
+          # 绝不要填生产主密钥；未配置时脚本只跑无鉴权检查并在报告注明。
+          PREVIEW_TEST_KEY: ${{ secrets.PREVIEW_TEST_KEY }}
           NODE_PATH: ${{ runner.temp }}/playwright/node_modules
         run: node scripts/e2e-preview.cjs
       - name: Upload HTML report and screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: preview-e2e-report
           path: artifacts/preview-e2e/

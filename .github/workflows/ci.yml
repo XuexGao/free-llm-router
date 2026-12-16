@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master, automation/cloudflare-preview-e2e]
+    branches: [master]
 
 permissions:
   contents: read
@@ -15,18 +15,24 @@ concurrency:
 jobs:
   checks:
     name: Tests, types, and Wrangler dry run
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # actions 全部 pin 到完整 SHA（PR8），注释标版本，dependabot 负责更新
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: 22.19.0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
       - run: npm ci
       - name: Block high and critical dependency advisories
         run: npm audit --audit-level=high
       - run: npm test
+      - name: Coverage report (informational, no gate)
+        run: npm run test:coverage 2>&1 | tail -n 30
       - run: npm run typecheck
-      - name: Wrangler package dry run (does not deploy)
-        run: npm run build:check
+      - run: npm run check:frontend
+      - name: Wrangler package dry run + bundle budget (does not deploy)
+        run: npm run check:bundle
