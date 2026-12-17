@@ -2,16 +2,18 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>登录 · free-llm-router</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#fff5f7">
+<title>登录 · 多LLM管理（自动签到）</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzAwNzFFMyIvPjxnIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIyIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxjaXJjbGUgY3g9IjYiIGN5PSIxOSIgcj0iMiIvPjxjaXJjbGUgY3g9IjE4IiBjeT0iNSIgcj0iMiIvPjxwYXRoIGQ9Ik04IDE5aDZhNCA0IDAgMCAwIDAtOEgxMGE0IDQgMCAwIDEgMC04aDYiLz48L2c+PC9zdmc+">
-<style>html{color-scheme:light dark}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#111827;color:#f9fafb}@media(prefers-color-scheme:light){body{background:#fff;color:#111827}}.boot-loading{padding:24px;text-align:center}</style>
+<style>html{color-scheme:light}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#fff5f7;color:#5a4a52}.boot-loading{padding:24px;text-align:center}</style>
 <link rel="stylesheet" href="/panel/style.css">
+<link rel="stylesheet" href="/panel/sakura-theme.css">
 </head>
 <body class="login-body">
 <noscript><p class="boot-loading">登录需要启用 JavaScript 才能运行，请开启后刷新。</p></noscript>
 <div class="login-card">
-  <h1>free-llm-router</h1>
+  <h1>多LLM管理（自动签到）</h1>
   <p class="hint">请输入 API 密钥以进入管理面板。</p>
 
   <form id="login-form" autocomplete="off">
@@ -26,6 +28,17 @@
     密钥在部署时通过 <code>wrangler secret put API_KEY</code> 设置。<br>
     它只存在本机浏览器（localStorage），每个请求以 <code>Authorization</code> 头发送。
   </p>
+
+  <details class="login-help">
+    <summary>忘记密钥怎么办？</summary>
+    <div class="login-help-body">
+      <p><b>主密钥（登录面板用）</b>：只有服务器主人能重置。在部署目录重新执行：</p>
+      <pre>openssl rand -base64 32 | npx wrangler secret put API_KEY</pre>
+      <p>或修改本地 <code>.dev.vars</code> 里的 <code>API_KEY</code> 后重启服务。<strong>旧密钥会立即失效</strong>，其他设备需要用新密钥重新登录。</p>
+      <p><b>子密钥（聊天页用）</b>：让管理员打开面板 →「API Key」页 → 对相应密钥点「重置密钥」，重新生成后发给你即可（旧密钥同步失效）。</p>
+      <p>管理员也可以直接新建一把子密钥给你，无需找回旧的。</p>
+    </div>
+  </details>
 </div>
 
 <script src="/panel/login.js"></script>

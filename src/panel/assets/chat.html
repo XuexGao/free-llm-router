@@ -3,11 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
-<title>聊天 · free-llm-router</title>
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#fff5f7">
+<title>聊天 · 多LLM管理（自动签到）</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzNiODJmNiIvPjxwYXRoIGQ9Ik02IDVoMTJhMiAyIDAgMCAxIDIgMnY4YTIgMiAwIDAgMS0yIDJIOGwtNCAzdi0zSDZhMiAyIDAgMCAxLTItMlY3YTIgMiAwIDAgMSAyLTJ6IiBmaWxsPSIjZmZmIi8+PC9zdmc+">
-<style>html{color-scheme:light dark}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#fff;color:#16181d}@media(prefers-color-scheme:dark){body{background:rgb(21,21,23);color:rgb(235,238,242)}}.boot-loading{padding:24px;text-align:center}</style>
+<style>html{color-scheme:light}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#fff5f7;color:#5a4a52}.boot-loading{padding:24px;text-align:center}</style>
 <link rel="stylesheet" href="/chat/style.css">
+<link rel="stylesheet" href="/panel/sakura-theme.css">
 </head>
 <body>
 <noscript><p class="boot-loading">聊天需要启用 JavaScript 才能运行，请在浏览器设置中开启后刷新。</p></noscript>
@@ -92,6 +94,10 @@
         <p class="hint">
           ⚠️ 主密钥（登录面板用的那个）也能用，但它拥有全部管理权限 —— 平时请用子密钥。
           密钥只存在这台浏览器，不会发往任何第三方。
+        </p>
+        <p class="hint">
+          忘记或丢失密钥？请联系管理员：在管理面板「API Key」页点「重置密钥」或新建一把子密钥发给你。
+          主密钥丢失则由服务器主人重新设置 <code>API_KEY</code>。
         </p>
       </div>
     </section>

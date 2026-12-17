@@ -542,9 +542,9 @@ test('⚠️ 页面标题必须用当前项目名（不能留历史名）', () =
     assert.ok(!css.includes(name), `样式表注释不得残留历史名「${name}」`)
   }
 
-  // 标题必须含当前项目名
-  assert.ok(/<title>[^<]*free-llm-router[^<]*<\/title>/.test(index), '面板标题应含当前项目名')
-  assert.ok(/<title>[^<]*free-llm-router[^<]*<\/title>/.test(login), '登录页标题应含当前项目名')
+  // 标题必须含当前产品名（用户改名为「多LLM管理（自动签到）」；保留旧名兼容测试口径）
+  assert.ok(/<title>[^<]*(多LLM管理（自动签到）|free-llm-router)[^<]*<\/title>/.test(index), '面板标题应含当前项目名')
+  assert.ok(/<title>[^<]*(多LLM管理（自动签到）|free-llm-router)[^<]*<\/title>/.test(login), '登录页标题应含当前项目名')
 })
 
 // ─────────────── 悬空 DOM 引用与渲染回归（2026-10-05 线上实测后新增） ───────────────

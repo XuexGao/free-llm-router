@@ -38,6 +38,9 @@ import panelCss from './assets/style.css.txt'
 import panelJs from './assets/app.js.txt'
 import loginHtml from './assets/login.html'
 import loginJs from './assets/login.js.txt'
+// 少女漫画风主题（樱花粉 / 网点 / 蕾丝扇边 / 缎带标题），面板、登录页与聊天页共用。
+// 字体以 data: URL 内嵌在该 CSS 里（CSP 的 font-src 需允许 data:）。
+import sakuraThemeCss from './assets/sakura-theme.css.txt'
 
 // ── /chat 的资源 ──
 import chatHtml from './assets/chat.html'
@@ -122,6 +125,7 @@ export const CSP =
   "style-src 'self' 'unsafe-inline'; " +
   "connect-src 'self'; " +
   "img-src 'self' data:; " +
+  "font-src 'self' data:; " +
   "form-action 'none'; " +
   "frame-ancestors 'none'; " +
   "base-uri 'none'"
@@ -144,6 +148,7 @@ export const CSP_LOGIN =
   "style-src 'self' 'unsafe-inline'; " +
   "connect-src 'self'; " +
   "img-src 'self' data:; " +
+  "font-src 'self' data:; " +
   "form-action 'self'; " +
   "frame-ancestors 'none'; " +
   "base-uri 'none'"
@@ -168,6 +173,7 @@ export const CSP_CHAT =
   "style-src 'self' 'unsafe-inline'; " +
   "connect-src 'self'; " +
   "img-src 'self' data:; " +
+  "font-src 'self' data:; " +
   "form-action 'self'; " +
   "frame-ancestors 'none'; " +
   "base-uri 'none'"
@@ -293,14 +299,17 @@ function rewriteAssetRefs(html: string, refs: Array<[string, string]>): string {
 }
 
 const panelStyleName = versionedName('style.css', panelCss)
+const sakuraThemeName = versionedName('sakura-theme.css', sakuraThemeCss)
 const panelAppName = versionedName('app.js', panelJs)
 const panelLoginName = versionedName('login.js', loginJs)
 const panelHtmlBody = rewriteAssetRefs(panelHtml, [
   ['/panel/style.css', `/panel/${panelStyleName}`],
+  ['/panel/sakura-theme.css', `/panel/${sakuraThemeName}`],
   ['/panel/app.js', `/panel/${panelAppName}`],
 ])
 const loginHtmlBody = rewriteAssetRefs(loginHtml, [
   ['/panel/style.css', `/panel/${panelStyleName}`],
+  ['/panel/sakura-theme.css', `/panel/${sakuraThemeName}`],
   ['/panel/login.js', `/panel/${panelLoginName}`],
 ])
 
@@ -318,6 +327,7 @@ const chatAppBody = rewriteAssetRefs(chatApp, [
 const chatAppName = versionedName('app.js', chatAppBody)
 const chatHtmlBody = rewriteAssetRefs(chatHtml, [
   ['/chat/style.css', `/chat/${chatStyleName}`],
+  ['/panel/sakura-theme.css', `/panel/${sakuraThemeName}`],
   ['/chat/app.js', `/chat/${chatAppName}`],
 ])
 
@@ -340,6 +350,8 @@ export function panelAsset(path: string): StaticAsset | undefined {
       return makeAsset(panelHtmlBody, 'text/html; charset=utf-8', HTML_CACHE)
     case '/panel/style.css':
       return makeAsset(panelCss, 'text/css; charset=utf-8', REVALIDATE_CACHE)
+    case '/panel/sakura-theme.css':
+      return makeAsset(sakuraThemeCss, 'text/css; charset=utf-8', REVALIDATE_CACHE)
     case '/panel/app.js':
       return makeAsset(panelJs, 'application/javascript; charset=utf-8', REVALIDATE_CACHE)
     case '/login':
@@ -350,6 +362,7 @@ export function panelAsset(path: string): StaticAsset | undefined {
     default:
       return assetForVersionedPath(path, '/panel', [
         [panelStyleName, panelCss, 'text/css; charset=utf-8'],
+        [sakuraThemeName, sakuraThemeCss, 'text/css; charset=utf-8'],
         [panelAppName, panelJs, 'application/javascript; charset=utf-8'],
         [panelLoginName, loginJs, 'application/javascript; charset=utf-8'],
       ])
