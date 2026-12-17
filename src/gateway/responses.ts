@@ -891,6 +891,25 @@ export function toResponsesSse(
   const emit = (type: string, payload: Record<string, unknown>): string =>
     `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: sequence++, ...payload })}\n\n`
 
+  // 输出先攒字符串、按上游 chunk 批量 encode 一次再 enqueue：
+  // 逐事件 encode+enqueue 是本路径主要 CPU 开销（2000 帧约 18.5ms）。
+  const pending: string[] = []
+  const flushPending = (controller: TransformStreamDefaultController<Uint8Array>): void => {
+    if (pending.length === 0) return
+    controller.enqueue(encoder.encode(pending.join('')))
+    pending.length = 0
+  }
+  // 高频 delta 事件模板拼装（字段顺序与 emit 的对象展开一致，输出字节不变）；
+  // 字符串值仍走 JSON.stringify 保证转义一致，id 为内部生成的十六进制串。
+  const emitTextDelta = (itemId: string, outputIndex: number, contentIndex: number, delta: string): string =>
+    `event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":${sequence++},"item_id":${JSON.stringify(itemId)},"output_index":${outputIndex},"content_index":${contentIndex},"delta":${JSON.stringify(delta)},"logprobs":[]}\n\n`
+  const emitReasoningDelta = (itemId: string, outputIndex: number, delta: string): string =>
+    `event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","sequence_number":${sequence++},"item_id":${JSON.stringify(itemId)},"output_index":${outputIndex},"summary_index":0,"delta":${JSON.stringify(delta)}}\n\n`
+  const emitArgsDelta = (itemId: string, outputIndex: number, delta: string): string =>
+    `event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","sequence_number":${sequence++},"item_id":${JSON.stringify(itemId)},"output_index":${outputIndex},"delta":${JSON.stringify(delta)}}\n\n`
+  const emitRefusalDelta = (itemId: string, outputIndex: number, contentIndex: number, delta: string): string =>
+    `event: response.refusal.delta\ndata: {"type":"response.refusal.delta","sequence_number":${sequence++},"item_id":${JSON.stringify(itemId)},"output_index":${outputIndex},"content_index":${contentIndex},"delta":${JSON.stringify(delta)}}\n\n`
+
   const snapshot = (
     status: string,
     err: Record<string, unknown> | null = null,
@@ -1089,11 +1108,7 @@ export function toResponsesSse(
       const it = reasonItem
       if (it !== undefined) {
         it.text += reasoning
-        out.push(
-          emit('response.reasoning_summary_text.delta', {
-            item_id: it.id, output_index: it.outputIndex, summary_index: 0, delta: reasoning,
-          }),
-        )
+        out.push(emitReasoningDelta(it.id, it.outputIndex, reasoning))
       }
     }
     // delta.content 多为字符串；个别上游发 parts 数组（text/refusal/annotations 在块里）。
@@ -1120,20 +1135,18 @@ export function toResponsesSse(
       if (it !== undefined) {
         if (content !== '') {
           it.text += content
-          out.push(
-            emit('response.output_text.delta', {
-              item_id: it.id, output_index: it.outputIndex, content_index: it.textIndex ?? 0,
-              delta: content, logprobs: [],
-            }),
-          )
+          out.push(emitTextDelta(it.id, it.outputIndex, it.textIndex ?? 0, content))
         }
         // annotations 保留并逐条发 annotation.added；相同条目去重
         //（个别上游每帧重发累积列表，不去重会让引用翻倍）。
-        const seen = new Set((it.annotations ?? []).map((a) => JSON.stringify(a)))
+        // 无 annotations 的普通帧不建 Set（每帧建是纯浪费）。
+        const seen = annotations.length > 0
+          ? new Set((it.annotations ?? []).map((a) => JSON.stringify(a)))
+          : undefined
         for (const annotation of annotations) {
           const key = JSON.stringify(annotation)
-          if (seen.has(key)) continue
-          seen.add(key)
+          if (seen?.has(key)) continue
+          seen?.add(key)
           const list = it.annotations ?? []
           list.push(annotation)
           it.annotations = list
@@ -1150,10 +1163,7 @@ export function toResponsesSse(
       const it = msgItem
       if (it !== undefined) {
         it.refusal = (it.refusal ?? '') + refusal
-        out.push(emit('response.refusal.delta', {
-          item_id: it.id, output_index: it.outputIndex, content_index: it.refusalIndex ?? 0,
-          delta: refusal,
-        }))
+        out.push(emitRefusalDelta(it.id, it.outputIndex, it.refusalIndex ?? 0, refusal))
       }
     }
     if (Array.isArray(delta.tool_calls)) {
@@ -1188,19 +1198,14 @@ export function toResponsesSse(
         const args = typeof fn.arguments === 'string' ? fn.arguments : ''
         if (args !== '') {
           it.args += args
-          out.push(emit('response.function_call_arguments.delta', {
-            item_id: it.id, output_index: it.outputIndex, delta: args,
-          }))
+          out.push(emitArgsDelta(it.id, it.outputIndex, args))
         }
       }
     }
     return out
   }
 
-  const processEvent = (
-    ev: SseEvent,
-    controller: TransformStreamDefaultController<Uint8Array>,
-  ): void => {
+  const processEvent = (ev: SseEvent): void => {
     if (terminal) return
     const data = ev.data.trim()
     if (data === '' || data === '[DONE]') return
@@ -1215,9 +1220,9 @@ export function toResponsesSse(
     const errMsg = detectErrorFrame(parsed)
     if (errMsg !== undefined) {
       terminal = true
-      controller.enqueue(encoder.encode(emit('response.failed', {
+      pending.push(emit('response.failed', {
         response: snapshot('failed', { code: 'upstream_error', message: redactErrorText(errMsg) }),
-      })))
+      }))
       return
     }
     if (isObject(parsed.usage)) usage = parsed.usage
@@ -1229,7 +1234,7 @@ export function toResponsesSse(
       const delta = isObject(c.delta) ? c.delta : undefined
       if (delta === undefined) continue
       sawAny = true
-      for (const out of applyDelta(delta)) controller.enqueue(encoder.encode(out))
+      for (const out of applyDelta(delta)) pending.push(out)
     }
   }
 
@@ -1238,8 +1243,9 @@ export function toResponsesSse(
       start(controller) {
         // `response.created` 与 `response.in_progress` 立刻发 ——
         // 客户端靠 `created` 拿到 response id（后面所有事件都引用它）。
-        controller.enqueue(encoder.encode(emit('response.created', { response: snapshot('in_progress') })))
-        controller.enqueue(encoder.encode(emit('response.in_progress', { response: snapshot('in_progress') })))
+        pending.push(emit('response.created', { response: snapshot('in_progress') }))
+        pending.push(emit('response.in_progress', { response: snapshot('in_progress') }))
+        flushPending(controller)
       },
       transform(chunk, controller) {
         // 终态已发（failed）：后续帧一律忽略，终态事件只发一次。
@@ -1252,16 +1258,18 @@ export function toResponsesSse(
         } catch (error) {
           if (!terminal) {
             terminal = true
-            controller.enqueue(encoder.encode(emit('response.failed', {
+            pending.push(emit('response.failed', {
               response: snapshot('failed', {
                 code: 'upstream_error',
                 message: error instanceof Error ? error.message : String(error),
               }),
-            })))
+            }))
           }
+          flushPending(controller)
           return
         }
-        for (const ev of events) processEvent(ev, controller)
+        for (const ev of events) processEvent(ev)
+        flushPending(controller)
       },
       flush(controller) {
         // 终态已发（processEvent 错误帧置位）：不再补任何事件，终态只发一次。
@@ -1271,9 +1279,12 @@ export function toResponsesSse(
         try {
           const tail = decoder.decode()
           const events = [...parser.push(tail), ...parser.finish()]
-          for (const ev of events) processEvent(ev, controller)
+          for (const ev of events) processEvent(ev)
         } catch { /* 尾帧损坏：按已有内容收尾 */ }
-        if (terminal) return // 尾帧触发 failed 后不再发 completed/incomplete
+        if (terminal) {
+          flushPending(controller) // 尾帧触发的 failed 事件也要发出去
+          return // 尾帧触发 failed 后不再发 completed/incomplete
+        }
         const out: string[] = []
         out.push(...closeReasoning())
         out.push(...closeMessage())
@@ -1288,7 +1299,8 @@ export function toResponsesSse(
         // content_filter / length 走 response.incomplete，其余 response.completed。
         terminal = true
         out.push(emit(`response.${status}`, { response: snapshot(status) }))
-        for (const ev of out) controller.enqueue(encoder.encode(ev))
+        for (const ev of out) pending.push(ev)
+        flushPending(controller)
       },
     }),
   )

@@ -586,9 +586,16 @@ const EMPTY_VALUE_PATTERN = /"(?:reasoning_content|refusal|finish_reason|name)":
  * 正文内容里出现 "error" 字样不会误触发：它在 choices 之后，
  * 且头部判据先命中 choices 时直接放行（error 键在帧头才算）。
  */
+const ERROR_KEY_PATTERN = /"error"|"error_code"|"statusCodeValue"|"stackTrace"|"model_error"/
+/** 错误键的超集提示：命中才做精确匹配；正常帧绝大多数在此被廉价放行。 */
+const ERROR_HINT_PATTERN = /error|stackTrace|statusCodeValue/
+
 export function mayBeErrorFrame(data: string): boolean {
   const head = data.length <= 512 ? data : data.slice(0, 512)
-  if (/"error"|"error_code"|"statusCodeValue"|"stackTrace"|"model_error"/.test(head)) return true
+  // 提示正则是精确模式的超集（五个键都含 error/stackTrace/statusCodeValue 之一），
+  // 提示未命中 ⇒ 精确模式必然未命中，语义与直接跑精确模式完全等价；
+  // 实测 2000 帧 0.89ms → 0.57ms。
+  if (ERROR_HINT_PATTERN.test(head) && ERROR_KEY_PATTERN.test(head)) return true
   if (head.includes('"choices"')) return false
   return true
 }

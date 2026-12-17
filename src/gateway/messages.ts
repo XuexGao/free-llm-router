@@ -998,8 +998,23 @@ export function toAnthropicSse(
   let pingTimer: ReturnType<typeof setTimeout> | undefined
   let streamController: TransformStreamDefaultController<Uint8Array> | undefined
 
-  const emit = (controller: TransformStreamDefaultController<Uint8Array>, event: string, data: unknown): void => {
-    controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+  // 输出先攒字符串、按上游 chunk 批量 encode 一次再 enqueue：
+  // 逐事件 encode+enqueue 是本路径主要 CPU 开销（2000 帧约 11ms）。
+  // 事件顺序不变；心跳只在沉默期发，此时 pending 必为空。
+  const pending: string[] = []
+  const emit = (_controller: TransformStreamDefaultController<Uint8Array>, event: string, data: unknown): void => {
+    pending.push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+  }
+  /** 正文 delta 是最高频事件：模板拼装省对象分配，输出字节与 JSON.stringify 一致。 */
+  const emitTextDelta = (index: number, text: string): void => {
+    pending.push(
+      `event: content_block_delta\ndata: {"type":"content_block_delta","index":${index},"delta":{"type":"text_delta","text":${JSON.stringify(text)}}}\n\n`,
+    )
+  }
+  const flushPending = (controller: TransformStreamDefaultController<Uint8Array>): void => {
+    if (pending.length === 0) return
+    controller.enqueue(encoder.encode(pending.join('')))
+    pending.length = 0
   }
 
   const stopPing = (): void => {
@@ -1017,7 +1032,9 @@ export function toAnthropicSse(
       pingTimer = undefined
       if (terminal || streamController === undefined) return
       try {
+        flushPending(streamController)
         emit(streamController, 'ping', { type: 'ping' })
+        flushPending(streamController)
       } catch {
         // 下游已取消（enqueue 抛错）：停表，不再打扰
         terminal = true
@@ -1195,11 +1212,7 @@ export function toAnthropicSse(
           content_block: { type: 'text', text: '' },
         })
       }
-      emit(controller, 'content_block_delta', {
-        type: 'content_block_delta',
-        index: textIndex,
-        delta: { type: 'text_delta', text: piece },
-      })
+      emitTextDelta(textIndex, piece)
     }
     const toolDeltas = delta !== undefined && Array.isArray(delta.tool_calls) ? delta.tool_calls : []
     for (const td of toolDeltas) {
@@ -1257,6 +1270,7 @@ export function toAnthropicSse(
       streamController = controller
       // 立即发 message_start，不等上游首帧；随后开始心跳计时
       ensureStart(controller)
+      flushPending(controller)
       armPing()
     },
     transform(chunk, controller) {
@@ -1268,6 +1282,7 @@ export function toAnthropicSse(
       } catch (error) {
         failStream(controller, error instanceof Error ? error.message : String(error))
       }
+      flushPending(controller)
     },
     flush(controller) {
       stopPing()
@@ -1277,7 +1292,10 @@ export function toAnthropicSse(
           for (const ev of events) processEvent(ev, controller)
         } catch { /* 尾帧损坏按已有内容收尾 */ }
       }
-      if (terminal) return // 已发 error，不再补 message_stop 伪装成功
+      if (terminal) {
+        flushPending(controller) // 尾帧触发的 error 事件也要发出去
+        return // 已发 error，不再补 message_stop 伪装成功
+      }
       ensureStart(controller)
       closeText(controller)
       // 各工具块独立 stop，按块 index 顺序收尾
@@ -1295,6 +1313,7 @@ export function toAnthropicSse(
       })
       emit(controller, 'message_stop', { type: 'message_stop' })
       terminal = true
+      flushPending(controller)
     },
   }))
 }
@@ -1503,9 +1522,20 @@ export async function handleMessages(
 export function estimateTextTokens(text: string): number {
   let ascii = 0
   let nonAscii = 0
-  for (const ch of text) {
-    if ((ch.codePointAt(0) ?? 0) < 128) ascii += 1
-    else nonAscii += 1
+  // charCodeAt 循环替代 for...of + codePointAt（迭代器协议开销大）；
+  // 计数口径与按码点遍历一致：代理对算 1 个非 ASCII，孤代理也算 1 个。
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 128) {
+      ascii += 1
+    } else {
+      nonAscii += 1
+      // 高代理后跟低代理 ⇒ 同一个码点，跳过低代理避免重复计数
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1)
+        if (next >= 0xdc00 && next <= 0xdfff) i += 1
+      }
+    }
   }
   return Math.ceil(ascii / 3.5) + nonAscii
 }

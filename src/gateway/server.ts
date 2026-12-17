@@ -1284,7 +1284,8 @@ export function streamResponse(
   let upstreamDone = false
   let cancelled = false
   let terminal: StreamTerminal | undefined
-  const queue: Uint8Array[] = []
+  // 输出先攒字符串、drain 时批量 encode 一次（逐帧 encode 是纯浪费）
+  const queue: string[] = []
   let queueHead = 0
 
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined
@@ -1302,7 +1303,7 @@ export function streamResponse(
 
   const failWith = (message: string): void => {
     const clean = redactErrorText(message)
-    queue.push(encoder.encode(errorFrame(clean)))
+    queue.push(errorFrame(clean))
     sendTerminal({
       status: 'error',
       ...(usage === undefined ? {} : { usage }),
@@ -1317,7 +1318,7 @@ export function streamResponse(
     if (terminal !== undefined) return
     if (data === '[DONE]') {
       sawDone = true
-      queue.push(encoder.encode(doneFrame()))
+      queue.push(doneFrame())
       upstreamDone = true
       void reader.cancel().catch(() => {})
       return
@@ -1360,7 +1361,7 @@ export function streamResponse(
       sawContent = true
       hooks.onFirstContent()
     }
-    queue.push(encoder.encode(translator.translate(data)))
+    queue.push(translator.translate(data))
   }
 
   const finishUpstream = (): void => {
@@ -1378,7 +1379,7 @@ export function streamResponse(
       failWith('上游流在产生任何内容前结束（疑似被截断）')
       return
     }
-    if (!sawDone) queue.push(encoder.encode(doneFrame()))
+    if (!sawDone) queue.push(doneFrame())
     sendTerminal({ status: 'success', ...(usage === undefined ? {} : { usage }) })
     upstreamDone = true
   }
@@ -1424,10 +1425,10 @@ export function streamResponse(
       ;(heartbeatTimer as unknown as { unref?: () => void }).unref?.()
     },
     async pull(controller) {
-      // 先把已排队输出按背压吐出
-      while (queueHead < queue.length && (controller.desiredSize ?? 0) > 0) {
-        controller.enqueue(queue[queueHead] as Uint8Array)
-        queueHead += 1
+      // 先把已排队输出按背压吐出（整批一次 encode）
+      if (queueHead < queue.length && (controller.desiredSize ?? 0) > 0) {
+        controller.enqueue(encoder.encode(queue.slice(queueHead).join('')))
+        queueHead = queue.length
       }
       if (queueHead >= queue.length) {
         queue.length = 0
@@ -1468,9 +1469,9 @@ export function streamResponse(
         }
         failWith(`流传输中断：${error instanceof Error ? error.message : String(error)}`)
       }
-      while (queueHead < queue.length && (controller.desiredSize ?? 0) > 0) {
-        controller.enqueue(queue[queueHead] as Uint8Array)
-        queueHead += 1
+      if (queueHead < queue.length && (controller.desiredSize ?? 0) > 0) {
+        controller.enqueue(encoder.encode(queue.slice(queueHead).join('')))
+        queueHead = queue.length
       }
       if (terminal !== undefined && queueHead >= queue.length) {
         try { controller.close() } catch { /* 已关闭 */ }
