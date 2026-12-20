@@ -1,11 +1,24 @@
 # free-llm-router
 
-把多个大模型供应商的账号池，聚合成**一个 OpenAI 兼容的 API**，外加任务自动化
-（签到 / 成长任务 / 自动领奖）。跑在 **Cloudflare Workers** 上，**Free 计划即可**。
+<p align="center">
+  <strong>多家大模型供应商的账号池，聚合成一个 OpenAI / Anthropic 兼容入口</strong><br />
+  网关、聊天应用、任务自动化共用一个账号池，跑在 Cloudflare Workers 上，Free 计划即可。
+</p>
 
-- **API 基址**：`https://<你的域名>/v1`
-- **管理面板**：`https://<你的域名>/panel/`
-- **聊天应用**：`https://<你的域名>/chat/`
+<p align="center">
+  <img src="https://img.shields.io/github/stars/XuexGao/free-llm-router?style=flat-square&logo=github&label=stars" alt="GitHub stars" />
+  <img src="https://img.shields.io/badge/Cloudflare%20Workers-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
+  <img src="https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/OpenAI%20%E5%85%BC%E5%AE%B9-412991?style=flat-square&logo=openai&logoColor=white" alt="OpenAI 兼容" />
+  <img src="https://img.shields.io/badge/Anthropic%20Messages%20API-D97757?style=flat-square" alt="Anthropic Messages API" />
+  <img src="https://img.shields.io/badge/License-MIT-3DA639?style=flat-square" alt="MIT" />
+</p>
+
+<p align="center">
+  <b>API 基址</b> <code>https://&lt;你的域名&gt;/v1</code> ·
+  <b>管理面板</b> <code>/panel/</code> ·
+  <b>聊天应用</b> <code>/chat/</code>
+</p>
 
 ![供应商与账号](docs/images/providers.png)
 
@@ -546,7 +559,9 @@ Free 计划每次调用 CPU 上限 **10 ms**（Paid 才是 30 s）。超了报 `
 | **带真实凭据的高频请求未验过 WAF** | IP 级护栏已实现，但触发条件本身没被真实命中过 |
 | **`/chat` 未配置 `CREDENTIAL_KEY` 时不可用** | 没有服务端密钥就派生不出隔离分区，故**直接 503** —— 绝不退化成「所有用户共用一个分区」 |
 | **`/chat` 的历史不上跨模型共享** | 每个会话记住自己的模型；换模型不会删消息，但上下文窗口取决于所选模型 |
-| **`/chat` 的会话数有上限（500）** | 超出后淘汰**最旧的**并打日志。单会话消息上限 5000，到顶会明确报 409 而不是静默截断 |
+| **`/chat` 的会话数有上限（500）** | 超出后**拒绝新建**并回 507 `conversation_limit_reached`。**不会自动删除任何已有会话** —— 由你自己决定删哪个。单会话消息上限 5000，到顶报 409 而不是静默截断 |
+| **`/chat` 的分区总存储上限 512 MB** | 按真实 UTF-8 字节核算（中文 3 字节、Emoji 4 字节）。写满时**拒绝写入**并回 507，附已用量与上限；同样**不代删**历史。软删除的会话保留 7 天后才物理回收 |
+| **`/chat/api/tools` 有频率上限** | 每个子密钥 2 分钟最多 40 次工具调用，超限回 429 并带 `Retry-After`。`http_get` 是模型可触发的出站通道，这是必要的闸门 |
 
 本服务**绝不用空回复掩盖失败**：上游若返回没有正文、没有思考内容、也没有可识别错误帧的
 响应，会明确报 502 `upstream_error` 并附上游原文片段（唯一例外是只调用工具的响应，
@@ -577,3 +592,27 @@ Free 计划每次调用 CPU 上限 **10 ms**（Paid 才是 30 s）。超了报 `
 ## License
 
 MIT
+
+---
+
+## Star 趋势
+
+<p align="center">
+  <a href="https://star-history.com/#XuexGao/free-llm-router&Date">
+    <picture>
+      <source
+        media="(prefers-color-scheme: dark)"
+        srcset="https://api.star-history.com/svg?repos=XuexGao/free-llm-router&type=Date&theme=dark"
+      />
+      <source
+        media="(prefers-color-scheme: light)"
+        srcset="https://api.star-history.com/svg?repos=XuexGao/free-llm-router&type=Date"
+      />
+      <img
+        alt="Star History Chart"
+        src="https://api.star-history.com/svg?repos=XuexGao/free-llm-router&type=Date"
+        width="720"
+      />
+    </picture>
+  </a>
+</p>
