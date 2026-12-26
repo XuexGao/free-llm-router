@@ -1017,6 +1017,55 @@ html[data-theme='light'] .prov-card .prov-credits { background: #e7f5ec; border-
 .login-foot { font-size: 11px; line-height: 1.6; }
 
 /*
+ * 登录页的「忘记密钥怎么办？」折叠帮助。
+ *
+ * ⚠️ 样式只服务于**可读性**：它是一段文档，不是装饰。故：
+ * - 用 `details/summary` 原生折叠（不用 JS）；
+ * - 背景 `--panel2` 与卡片底色区分，避免「一整块文字糊在一起」；
+ * - `pre` 必须能横向滚动（那行 openssl 命令比卡片宽）；
+ * - 配色只取现有变量（`--line` / `--dim` / `--text` / `--panel2`），
+ *   深浅主题自动跟随。
+ */
+.login-help {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--dim);
+}
+.login-help > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text);
+  /* ⚠️ 保留原生三角标记：那是「可以点开」的唯一视觉线索 */
+}
+.login-help > summary:hover { color: var(--accent-text); }
+.login-help-body {
+  margin-top: 8px;
+  line-height: 1.65;
+}
+.login-help-body p { margin: 0 0 8px; }
+.login-help-body p:last-child { margin-bottom: 0; }
+.login-help-body b { color: var(--text); }
+.login-help-body code {
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--panel2);
+}
+.login-help-body pre {
+  margin: 4px 0 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/*
  * 扫码登录的二维码容器。
  *
  * ⚠️ 必须给白底：二维码在深色主题下若跟着面板底色，对比度不足会**扫不出来**

@@ -147,6 +147,30 @@ test('⚠️ 必须有**独立的登录页**（不在面板顶部塞密钥框）
   assert.notEqual(login, undefined, '应有 /login 页面')
   assert.ok(login?.body.includes('login-form'), '登录页应有表单')
   assert.ok(login?.body.includes('apikey'), '登录页应有密钥输入框')
+  /*
+   * 忘记密钥的帮助必须**在登录页本身**（2026-12-26，参考外部 PR #28 采纳）。
+   *
+   * ⚠️ 这个用例只断言「有帮助、且写明了正确的人该做什么」——
+   * 不是断言 HTML 结构（那会随排版变动假失败）。
+   *
+   * 两件事写错会误导用户：
+   * - 主密钥由**服务器主人**用 `wrangler secret put API_KEY` 重置（旧密钥立即失效）；
+   * - 子密钥由**管理员**在面板「API Key」页重置。
+   */
+  const loginBody = login?.body ?? ''
+  assert.ok(loginBody.includes('login-help'), '登录页应有「忘记密钥」帮助区块')
+  assert.ok(
+    loginBody.includes('wrangler secret put API_KEY'),
+    '帮助里必须写明主密钥怎么重置（否则用户不知道去改哪个 secret）',
+  )
+  assert.ok(
+    /旧密钥.*失效/.test(loginBody),
+    '⚠️ 必须告知「重置后旧密钥会失效」，否则其它设备突然用不了会让人困惑',
+  )
+  assert.ok(
+    /API Key.*重置/.test(loginBody) || loginBody.includes('重置密钥'),
+    '必须写明子密钥由管理员在面板里重置',
+  )
   const loginJs = panelAsset('/panel/login.js')
   assert.notEqual(loginJs, undefined, '应有登录页脚本')
   assert.ok(loginJs?.body.includes('/admin/pool'), '登录页应真实验证密钥')

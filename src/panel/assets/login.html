@@ -26,6 +26,26 @@
     密钥在部署时通过 <code>wrangler secret put API_KEY</code> 设置。<br>
     它只存在本机浏览器（localStorage），每个请求以 <code>Authorization</code> 头发送。
   </p>
+
+  <!--
+    忘记密钥怎么办？
+
+    ⚠️ 用原生 `<details>` 而不是 JS 展开：登录页的脚本只做「验证密钥 → 跳转」，
+    为一个折叠提示加事件监听不值得；而且 `<details>` 在 JS 被禁时也能打开。
+
+    ⚠️ 内容必须与真实行为一致：主密钥改由 `wrangler secret put API_KEY` 重置
+    （旧密钥**立即失效**），子密钥由管理员在面板「API Key」页重置。
+  -->
+  <details class="login-help">
+    <summary>忘记密钥怎么办？</summary>
+    <div class="login-help-body">
+      <p><b>主密钥（登录面板用）</b>：只有服务器主人能重置。在部署目录重新执行：</p>
+      <pre>openssl rand -base64 32 | npx wrangler secret put API_KEY</pre>
+      <p>或修改本地 <code>.dev.vars</code> 里的 <code>API_KEY</code> 后重启服务。<strong>旧密钥会立即失效</strong>，其他设备需要用新密钥重新登录。</p>
+      <p><b>子密钥（聊天页用）</b>：让管理员打开面板 →「API Key」页 → 对相应密钥点「重置密钥」，重新生成后发给你即可（旧密钥同步失效）。</p>
+      <p>管理员也可以直接新建一把子密钥给你，无需找回旧的。</p>
+    </div>
+  </details>
 </div>
 
 <script src="/panel/login.js"></script>
